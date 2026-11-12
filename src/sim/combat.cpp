@@ -857,6 +857,10 @@ static const CombatBpData& CB(Unit* u) {
   return *u->combat;
 }
 
+void PrefetchCombatData(const std::vector<Unit*>& units) {
+  for (Unit* u : units) (void)CB(u);
+}
+
 // ---- weapons: values and predicates ---------------------------------------------------------------
 
 namespace {

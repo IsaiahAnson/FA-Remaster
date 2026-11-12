@@ -3197,6 +3197,9 @@ void Sim::Tick() {
     beamsBefore(0xffffffffu);
     projectilesBefore(0xffffffffu);
     BeatStartSnapshot(*this, motionOrder);
+    // (a weapon slaved to the hull reads its unit's combat data in phase A, on a worker: a unit whose script gave it a target
+    // before its first weapons stage, the Energy Being on its first beat, would be the first to read it, from Lua)
+    PrefetchCombatData(motionOrder);
     std::vector<Quat> prevOris(motionOrder.size());
     std::vector<uint8_t> hows(motionOrder.size(), static_cast<uint8_t>(kTurnReordered));
     std::vector<uint32_t> a1, a2;  // (indices into motionOrder)

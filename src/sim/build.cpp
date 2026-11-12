@@ -3659,7 +3659,9 @@ BuildTask* StartBuildTask(Sim& sim, Unit* u, const UnitCommand& c) {
     case CommandType::OverCharge:
       return StartOverchargeTask(sim, u, c);
     case CommandType::Reclaim:
-      if (!u->bpData || !u->bpData->hasBuilder) return nullptr;
+      // (with or without a builder, as Repair: a unit with RULEUCC_Reclaim and no Economy.BuildableCategory reclaims too; the
+      // mod Reclaim Turret Aggressive's turrets are such units, and this order was dropped at once for them)
+      if (!u->bpData) return nullptr;
       // (an order without a live entity, a place included, makes no task: IssueReclaimTask 0x61ef60; the
       // dispatcher pops it before this, StartHead)
       if (!c.targetId || !sim.FindEntity(c.targetId)) return nullptr;

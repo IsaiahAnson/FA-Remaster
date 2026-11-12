@@ -306,9 +306,12 @@ int l_CreateAnimator(lua_State* L) {
 int l_PlayAnim(lua_State* L) {  // (anim [, looping]) -> SetAnimationResource 0x63fba0
   Animator* a = A(L);
   const char* path = lua_tostring(L, 2);
-  if (!path || !*path) return luaL_error(L, "PlayAnim: invalid animation");
+  // (no name, nil or "": FAF's CConstructionStructureUnit.OnCreate asks for Display.AnimationOpen, which Reclaim Turret
+  // Aggressive's turrets and Ultra Shields' FRL0101 do not have, and FAF logs no error for it; the animator is then
+  // one with no animation, as for a file that cannot be read, and the script goes on)
+  static const ScaAnim kNoAnim;
   a->looping = lua_gettop(L) > 2 && lua_toboolean(L, 3);
-  const ScaAnim& h = ReadSca(*Sim::From(L), path);
+  const ScaAnim& h = path && *path ? ReadSca(*Sim::From(L), path) : kNoAnim;
   a->hasAnim = h.ok;
   a->anim = h.ok ? &h : nullptr;
   a->frames = h.frames;

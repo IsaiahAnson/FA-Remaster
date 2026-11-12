@@ -47,6 +47,8 @@ int ShotEvent(Sim& sim, int impactType, const AiTarget& target, const Entity* hi
 void WeaponImpactEvent(Sim& sim, class UnitWeapon* w, int event);
 // The direction a standing unit turns its body to for a weapon slaved to the body (false: none).
 bool SlavedFaceVector(Sim& sim, Unit* u, Vec3* dir);
+// Every unit's combat data, read from its blueprint in Lua at the first use: on the sim's thread, before the pool's phases use it.
+void PrefetchCombatData(const std::vector<Unit*>& units);
 
 // Weapon blueprint values the engine reads (RUnitBlueprintWeapon), cached per blueprint table.
 struct WeaponBp {
