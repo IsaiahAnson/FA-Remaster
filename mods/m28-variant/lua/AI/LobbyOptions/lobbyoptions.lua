@@ -357,7 +357,7 @@ AIOpts = {
         },
     },
     {
-        default = 2,
+        default = 1,
         label = "M28: Combined AI-Human armies?",
         help = 'Enable to have M28 work more closely as a teammate, and to enable toggling M28AI logic on individual units (game will run slower in large teamgames)',
         key = 'M28CombinedArmy',
