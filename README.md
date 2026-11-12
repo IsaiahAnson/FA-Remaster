@@ -1,5 +1,17 @@
 # FA Remastered
 
+> **This fork** ([IsaiahAnson/FA-Remaster](https://github.com/IsaiahAnson/FA-Remaster), branch `remaster-fixes`) adds fixes
+> from playing the engine with FAF and 17 mods. Each fix is its own commit on top of
+> [invictus-1/FA-Remaster](https://github.com/invictus-1/FA-Remaster):
+>
+> | Fix | What it does |
+> |---|---|
+> | Modded games | Mods' unit icons show on the build bar; Reclaim Turret units keep their reclaim orders; no crash when a Ythotha's Energy Being spawns; new `mods/build-range-x3-fix` gives modded engineers the Build Range x3 bonus. |
+> | Save hang | Saving no longer freezes on "Saving game..."; the game says saves aren't available yet and play goes on. |
+> | M28 AI | "Combined AI-Human armies" is on by default. |
+> | Smoother late games *(being tested)* | When the sim falls behind, units move evenly instead of freezing and jumping, and the speed readout shows the speed actually reached. |
+> | Lag Watch | `tools/lagwatch/lagwatch.py` plays a game with timing logs and hardware samples, then writes a summary of what slowed it down. |
+
 *An open-source 64-bit engine for Supreme Commander: Forged Alliance. Bring your own game files.*
 
 FA Remastered is a new engine for **Supreme Commander: Forged Alliance** that runs the game's own
