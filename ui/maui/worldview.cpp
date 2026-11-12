@@ -1113,14 +1113,17 @@ class WorldView : public Control {
     if (same) return true;
     // While a beat runs on its own thread the picture keeps the scene it last had (the selection's
     // marks and order lines, the rings, the mark under the mouse: at most a beat old, and they
-    // would ask the simulation); only the camera is new.
+    // would ask the simulation); only the camera is new. (So a frame must get here between the beats: the next beat
+    // starts after this drawing, in the host's step. Started before it, the scene was made 4 times in 206 beats.)
     if (sceneMade_ && user->config().beatRunning && user->config().beatRunning()) {
+      ++Times().scenesKept;
       pixels_ = source->Draw(cam, drawW, drawH);
       pictureW_ = w, pictureH_ = h, pictureFrame_ = user->frame(), pictureCamera_ = cam;
       if (const Camera* shown = GetCameraObject(L, cameraName)) pictureLodScale_ = shown->lodScale;
       NoteViewsDrawn(L, views, specs, drawW, drawH);
       return pixels_ != nullptr;
     }
+    ++Times().scenesMade;
     // (Its parts are timed under their own names in the binding profile.)
     const bool timed = BindingProfileOn();
     auto t = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

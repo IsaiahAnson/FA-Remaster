@@ -1343,10 +1343,15 @@ int GameSession::SyncsOwed() const {
 
 // The moment the picture shows: the simulation's tick and the part of the next beat that has passed
 // (while a beat runs on its thread: the tick it will reach).
-double GameSession::PictureTick() const {
+double GameSession::ClockTick() const {
   if (!sim_) return 0.0;
   const double tick = BeatRunning() ? static_cast<double>(beatFrom_) + 1.0 : static_cast<double>(sim_->tick());
   return tick + due_ / 0.1;
+}
+
+double GameSession::PictureTick() const {
+  const double clock = ClockTick();
+  return follow_.on && sim_ ? std::min(clock, follow_.shown + 1.0) : clock;
 }
 
 namespace {
@@ -1921,6 +1926,7 @@ void GameSession::End() {
   syncsToGive_.clear();
   beatSounds_.clear(), beatSoundsDecided_ = false;
   due_ = 0;
+  follow_ = PictureFollow{};
   pace = GamePace();
 }
 
@@ -2376,6 +2382,7 @@ bool GameSession::FinishLoad(std::string* why) {
   armies_ = h.armies.size();
   seed_ = h.seed;
   due_ = 0;
+  follow_ = PictureFollow{};
   if (!recordsOpen_) OpenRecords(session, *sim_);  // (aheadInLoad: opened at the hand-over, the beats in them)
   recordsOpen_ = false;  // (the next game's are its own)
   if (loadAhead_) TakeLoadAhead();
@@ -2869,6 +2876,7 @@ void GameSession::PresentToWindow(const SoftwareTarget& target, const IntRect& c
     // (The picture shows moment - 1, between the beats round it: past the newest beat it stands still.)
     if (sim_) {
       const uint32_t newest = BeatRunning() ? beatFrom_ : sim_->tick();
+      if (follow_.on) ++times.followedPictures;
       if (moment - 1.0 > static_cast<double>(newest) + 1e-6) {
         ++times.heldPictures;
         // (MOHO64UI_HELD_LOG=1: each held frame with where the beats stood, to find what holds them; 2026-10-28)
@@ -3132,6 +3140,52 @@ bool GameSession::CatchingUp() const {
 void GameSession::AdvanceClock(double seconds) {
   due_ = std::min(1.0, due_ + seconds * std::pow(10.0, pace.rate / 10.0));  // (game time: the pace's rate, WLD_GetSimRate 0x88d0b0)
   lastFrameSeconds_ = seconds;
+  StepPictureClock(seconds);
+}
+
+// (PictureFollow) Each frame of a game in a window: where the picture stands when the clock has run past the beats.
+void GameSession::StepPictureClock(double seconds) {
+  if (!sim_ || !beatsOnThread || !paceByClock) return;
+  PictureFollow& f = follow_;
+  const bool running = BeatRunning();
+  const uint32_t newest = running ? beatFrom_ : sim_->tick();
+  constexpr uint32_t kFar = 8;  // (more beats than this at once: a jump, not the game's run)
+  if (!f.seen || newest < f.newest || newest > f.newest + kFar) {
+    f = PictureFollow{};
+    f.seen = true, f.newest = newest;
+    pace.reached = GamePace::kNotReached;
+    return;
+  }
+  f.sinceNewest += seconds;
+  if (newest != f.newest) {  // (a new beat: the frames see it come)
+    const double took = f.sinceNewest / static_cast<double>(newest - f.newest);
+    f.beatSeconds += 0.15 * (std::clamp(took, f.beatSeconds * 0.5, f.beatSeconds * 2.5) - f.beatSeconds);
+    f.averageSeconds += 0.05 * (std::min(took, 1.0) - f.averageSeconds);
+    f.sinceNewest = 0, f.newest = newest;
+  }
+  // The speed the player reads (GetSimRate): the speed the beats really keep, when that is below the pace's. A step
+  // changes only when clearly past it, so that the reading stands still. (Display only: pace.rate runs the clock.)
+  const double steps = 10.0 * std::log10(0.1 / std::max(f.averageSeconds, 0.001));
+  if (std::fabs(steps - f.reachedSteps) > 0.6) f.reachedSteps = static_cast<int>(std::lround(steps));
+  pace.reached = (!running && sim_->Paused()) || f.reachedSteps >= pace.rate ? GamePace::kNotReached : f.reachedSteps;
+
+  const double clockAt = ClockTick() - 1.0;
+  const double top = static_cast<double>(newest);
+  if (!f.on) {
+    if (clockAt <= top + 0.5) return;  // (the beats keep up: the clock's moment, as ever)
+    f.on = true, f.shown = top;        // (where the frames stand already: nothing jumps)
+  }
+  const double beat = std::max(f.beatSeconds, 0.005);
+  const bool past = clockAt > top;
+  // Past the newest: where the rhythm has it, one beat behind the newest when that came and at it when the next is
+  // due. The beats catching up again: the clock's own moment, which it then joins.
+  const double wanted = past ? top - 1.0 + std::min(f.sinceNewest / beat, 1.0) : clockAt;
+  f.shown += std::clamp(1.0 + (wanted - f.shown), 0.5, 2.0) / beat * seconds;
+  f.shown = std::clamp(f.shown, top - 2.0, top);
+  if (!past && f.shown >= clockAt - 0.02) f.on = false;
+  static const bool followLog = std::getenv("MOHO64UI_FOLLOW_LOG") != nullptr;
+  if (followLog)
+    Logf(LogLevel::Info, "moho64ui: follow: shown %.3f newest %u clock %.3f beat %.1f ms %s", f.shown, newest, clockAt, beat * 1000.0, f.on ? "on" : "off");
 }
 
 void GameSession::WaitForBeat() {
@@ -3874,6 +3928,7 @@ void GameSession::Advance(double seconds) {
   if (beatToFinish_) FinishBeat();
   SeekReached();
   const bool catchingUp = CatchingUp();
+  if (catchingUp) follow_.on = false;  // (a jump: no beat to follow until it is over)
   if (catchingUp && back_.to && back_.aheadFrom < 0) back_.aheadFrom = BackSeconds(), back_.aheadTick = sim_->tick();
   if (catchingUp && rewinding_ && window) {
     // A jump back held in a window (Rewind): nothing is drawn meanwhile, so each frame runs as many beats as fit in
@@ -3957,6 +4012,9 @@ void GameSession::StartBeatOnThread() {
     // off the frames; played here at FinishBeat)
     if (decideSounds) DecideBeatSounds(*sim_, &beatSounds_), beatSoundsDecided_ = true;
     workerSoundSeconds_ = std::chrono::duration<double>(Clock::now() - ts2).count();
+    // (MOHO64UI_TEST_BEAT_MS: a test's slow beats, unseen by every measure, as a late game's beats that wait on frames)
+    static const int testBeatMs = std::getenv("MOHO64UI_TEST_BEAT_MS") ? std::atoi(std::getenv("MOHO64UI_TEST_BEAT_MS")) : 0;
+    if (testBeatMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(testBeatMs));
   });
 }
 
@@ -4011,9 +4069,9 @@ void GameSession::FinishBeat() {
   static const bool beatLog = std::getenv("MOHO64UI_BEAT_LOG") != nullptr;
   const auto tHere = std::chrono::steady_clock::now();
   if (beatLog)
-    Logf(LogLevel::Info, "moho64ui: beat %u on its thread: %.1f ms (sim %.1f, picture %.1f); next starts %.1f ms early; held so far %d",
+    Logf(LogLevel::Info, "moho64ui: beat %u on its thread: %.1f ms (sim %.1f, picture %.1f); next starts %.1f ms early; held so far %d; followed so far %d; scenes made %d, kept %d",
          sim_->tick(), (workerSimSeconds_ + workerPictureSeconds_) * 1000.0, workerSimSeconds_ * 1000.0,
-         workerPictureSeconds_ * 1000.0, lead_ / speed * 1000.0, times.heldPictures);
+         workerPictureSeconds_ * 1000.0, lead_ / speed * 1000.0, times.heldPictures, times.followedPictures, times.scenesMade, times.scenesKept);
   NoteBeatHere();
   LongFrames().Note("(beat: after it, here: heights, allies, sounds, shakes)",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tHere).count());

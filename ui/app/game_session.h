@@ -423,7 +423,8 @@ class GameSession {
   void WaitForWorker();
 
   uint32_t tick() const;
-  double PictureTick() const;
+  double PictureTick() const;  // the moment the picture shows (ClockTick, or PictureFollow's when the beats are behind)
+  double ClockTick() const;    // the game's clock: the tick and the part of the next beat that has passed
   size_t unitCount() const;
   // Lines for the host to show or log: the map, the armies, the tick.
   std::vector<std::string> Status() const;
@@ -488,6 +489,22 @@ class GameSession {
   void CopyAllies();
   double leadBeats_ = 0;         // the beats' own share of it (the longest lately, fading)
   double lastFrameSeconds_ = 0;  // the last frame's real time (Advance's `seconds`)
+  // The picture while the beats run behind the clock (ours). The clock runs at the speed the pace says; when the beats
+  // come slower it passes the newest beat and every frame shows that one beat: the world moves only when a beat comes.
+  // Then the picture goes by the beats' real rhythm instead, from the beat before the newest towards the newest, so
+  // that it moves on every frame. Only the picture: the beats, their orders and the clock (due_) are as before.
+  struct PictureFollow {
+    bool seen = false;           // `newest` holds a beat
+    bool on = false;             // the picture shows `shown`, not the clock's moment
+    double shown = 0;            // the beat shown (the picture's moment - 1)
+    uint32_t newest = 0;         // the newest beat there is
+    double sinceNewest = 0;      // seconds since it came
+    double beatSeconds = 0.1;    // the time from beat to beat, lately (for the picture)
+    double averageSeconds = 0.1; // the same, over some 20 beats (GamePace::reached)
+    int reachedSteps = 0;        // that in the speed keys' steps, as last shown
+  };
+  PictureFollow follow_;
+  void StepPictureClock(double seconds);  // (each frame, after the clock)
   void StartBeatOnThread();
   void FinishBeat();
   void DeliverBeatSync();

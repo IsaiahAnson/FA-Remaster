@@ -803,6 +803,9 @@ struct FrameTimes {
   double worldDraw = 0;
   int worldDraws = 0;
   int heldPictures = 0;  // frames whose moment lay past the newest beat there was: the world stood still
+  int followedPictures = 0;  // frames shown by the beats' real rhythm, the beats being behind the clock (GameSession::PictureFollow)
+  // frames whose selection marks, mark under the mouse and building ghost were worked out afresh / kept from before, a beat running (WorldView::EnsurePicture)
+  int scenesMade = 0, scenesKept = 0;
   double simLuaKB = 0;   // the simulation's Lua heap after the last beat (lua_getgccount; the stats overlay)
   // the game's beats: the simulation's own, the picture's per-beat update, the sounds
   double simBeats = 0, pictureBeats = 0, soundBeats = 0;

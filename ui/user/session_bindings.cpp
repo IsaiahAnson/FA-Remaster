@@ -120,7 +120,7 @@ int l_GetGameSpeed(lua_State* L) {
 }
 int l_GetSimRate(lua_State* L) {
   const GamePace* pace = UserState::From(L)->config().pace;
-  lua_pushnumber(L, pace ? pace->rate : 0);
+  lua_pushnumber(L, pace ? pace->ShownRate() : 0);
   return 1;
 }
 // SetGameSpeed(rate) (FA exe 0x88e360): as given, without bounds.

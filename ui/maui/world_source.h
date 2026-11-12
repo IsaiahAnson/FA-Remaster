@@ -188,6 +188,11 @@ struct GamePace {
     const int r = asked < maxSP ? asked : maxSP;
     return replay && r > 50 ? 50 : r;
   }
+  // (ours) The speed the beats really keep in a window, when that is below `rate`: what GetSimRate reads, for the
+  // player. `rate` is measured from each beat's own work and does not see a beat waiting for a frame.
+  static constexpr int kNotReached = 1000;
+  int reached = kNotReached;
+  int ShownRate() const { return rate < reached ? rate : reached; }
   bool adjustable = false;
   bool ended = false;  // SessionEndGame has been asked for (the simulation stands from the next beat on)
 };
