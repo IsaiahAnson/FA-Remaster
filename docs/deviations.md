@@ -407,8 +407,12 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   MOHO64_GC_SCRIPTFULL=now` the collector does exactly what it did before (the log line is the only addition, and only
   at such an event).
 - **Tested** (the heavy replay, 2026-11-25):
-  - The whole replay with both on: full-length figures: see the head run below. (To be filled from the head's
-    full-length run; the earlier figures were from a binary before the ceiling raise.)
+  - The whole replay with both on (`run head-final`, exe of `3e66904d`, in brackets batch 117's run without them):
+    identical on all 46,498 beats. No `moho64 gc:` line: no finish at once, and no ceiling raise (at most 19.6 M
+    objects alive after a cycle, under half the cap, 25.2 M). Objects at the stats lines at most 50.7 M (66.1 M),
+    `lua heap true` 5.4 GB at tick 46,200 (10.1 GB) and at most 10.0 GB (12.9 GB). The price is in the beat-end steps:
+    longest 151 ms (90 ms), beats over 10 / 20 / 50 ms 6,736 / 20 / 8 (10,233 / 10 / 1), mean 3.69 ms (3.58). Time
+    66.15 ms/tick, late 89.59 (66.41, 87.83; the baselines' late noise is 4.56).
   - First 12,000 ticks with `MOHO64_GC_CEILING=9000000` (to reach the ceiling in a short run): with the cap off two
     `ceiling` finishes, 302 and 444 ms, at ticks 10,862 and 11,573; with the cap at 75 none, longest beat-end step
     30 ms. Identical to batch 117's run on all 12,001 beats either way.

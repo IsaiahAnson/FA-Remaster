@@ -257,6 +257,25 @@ times (65.74 ms/tick, late 79.91; Lua heap 3.3 GB at tick 36,000) are not a spee
 run, `tvgfix`, passed the fix through `--mods-file` and was identical to `b117` with every error still there: in
 replay playback the replay header's mod list wins over `--mods`.
 
+**The collector's catch-up cap and hurried script collects, on by default** (`run head-final`, `--no-profile`, exe of
+`3e66904d`, no switch set; deviations.md 14): 46,303 ticks, 66.15 ms/tick, late 89.59 ms/tick, identical to `b117`
+over 46,498 beats, so this is the branch head's full-length proof as well. Against `b117`:
+
+| | `b117` | `head-final` |
+|---|---|---|
+| collector objects, most at a stats line | 66.1 M | 50.7 M |
+| `lua heap true` at tick 46,200 / most | 10.1 / 12.9 GB | 5.4 / 10.0 GB |
+| longest beat-end collector step | 90 ms | 151 ms |
+| beats with a step over 10 / 20 / 50 ms | 10,233 / 10 / 1 | 6,736 / 20 / 8 |
+| mean beat-end step | 3.58 ms | 3.69 ms |
+| cycles finished at once, ceiling raises | 0, - | 0, 0 |
+
+- The heap is about half and the time is inside the baselines' noise (late 86.18 to 90.74).
+- The cap costs a few longer steps here (8 beats over 50 ms against 1). Headless, this replay never reaches the
+  ceiling either way, so the freeze the cap is for (2.9 s in the live game) is not in these numbers; it was
+  reproduced only with a lowered `MOHO64_GC_CEILING` (302 and 444 ms without the cap, none with it).
+- `MOHO64_GC_BEHINDCAP=0 MOHO64_GC_SCRIPTFULL=now` gives `b117`'s collector back.
+
 **2c kept: mimalloc's new and delete in `moho64ui.exe` too** (2026-11-25, runs in `lagwatch\mi5-*`). Five windowed
 Lag Watch runs of this replay to tick 12,000, in the order A, B, mimalloc 1, mimalloc 2, C. Figures are sim beat ms and
 picture-update ms per beat (the game.log `beat N on its thread` line, averaged over beats 6000-12000), then frame-to-frame
