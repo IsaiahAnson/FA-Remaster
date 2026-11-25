@@ -248,6 +248,15 @@ run covers both changes; a full run of the flag alone was not made.
 The same run's stats lines give the first honest heap figure: `lua heap true` is 10.7 GB at tick 36,000 and 10.1 GB
 at 46,200 (the old 32-bit figure read 2.3 GB and 1.7 GB), with 55.2 M and 49.8 M collector objects.
 
+**The TvG veterancy fix** (`run tvgfix2`, `--no-profile`, exe of `10c4bfcd`, the fix mod appended to the replay's own
+mod list with `--extra-mods-file`): the `field 'xp'` and `field 'XpModfier'` errors go from 2,552 to 0, and all
+"attempt to" script errors from 2,655 to 210 (what is left is other mods: 143 `Destroy`, 36 `NotifyOfDroneDeath`, 26
+arithmetic on a boolean). The game is the same as `b117` for 18,294 beats and differs from tick 18,294 on, as
+intended: from there the hits that used to die in the error land. Because it is a different game after that, its
+times (65.74 ms/tick, late 79.91; Lua heap 3.3 GB at tick 36,000) are not a speed comparison with `b117`. A first
+run, `tvgfix`, passed the fix through `--mods-file` and was identical to `b117` with every error still there: in
+replay playback the replay header's mod list wins over `--mods`.
+
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
 beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no
