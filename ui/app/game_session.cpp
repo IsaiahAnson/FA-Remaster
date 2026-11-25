@@ -2258,7 +2258,7 @@ void GameSession::RunLoadAhead(Sim* sim) {
     for (std::string& sync : sim->TakeSync()) a.syncs.push_back(std::move(sync));
     PostPrints(*sim);
     if (a.decideSounds) {
-      DecideBeatSounds(*sim, &beatSounds);
+      DecideBeatSounds(*sim, &beatSounds, false);  // (the loading thread: not the window picture's views)
       // (the running sounds as the sound system will have them once these are played, for the next beat's decision:
       // SoundSystem::SetLoop keeps a loop for a bank and cue, and lets it go for none)
       for (const SoundAction& s : beatSounds) {
@@ -3998,17 +3998,17 @@ const std::vector<UnitView>* GameSession::BeatViews(const Sim& sim) const {
   return nullptr;
 }
 
-// MOHO64UI_PICTURE_TIMES=1: how often the beat's sounds had the picture's unit views (shared) and how often they took
-// them again (own), one line every 1000.
-static void NoteSoundViewsShared(bool shared) {
+// MOHO64UI_PICTURE_TIMES=1: how often the beat's sounds had the picture's unit views (shared), how often they took them
+// again (own), and how often the loading thread's look ahead took its own (load-ahead), one line every 1000.
+static void NoteSoundViewsShared(bool shared, bool loadAhead) {
   static const bool on = std::getenv("MOHO64UI_PICTURE_TIMES") != nullptr;
   if (!on) return;
-  static std::atomic<uint64_t> sharedN{0}, ownN{0};
-  (shared ? sharedN : ownN).fetch_add(1);
-  const uint64_t s = sharedN.load(), o = ownN.load();
-  if ((s + o) % 1000 == 0)
-    Logf(LogLevel::Info, "moho64ui: unit views: sounds shared %llu own %llu", static_cast<unsigned long long>(s),
-         static_cast<unsigned long long>(o));
+  static std::atomic<uint64_t> sharedN{0}, ownN{0}, aheadN{0};
+  (loadAhead ? aheadN : shared ? sharedN : ownN).fetch_add(1);
+  const uint64_t s = sharedN.load(), o = ownN.load(), a = aheadN.load();
+  if ((s + o + a) % 1000 == 0)
+    Logf(LogLevel::Info, "moho64ui: unit views: sounds shared %llu own %llu load-ahead %llu", static_cast<unsigned long long>(s),
+         static_cast<unsigned long long>(o), static_cast<unsigned long long>(a));
 }
 
 // The tick and the picture's copy of it on the beats' thread (the renderer's viewer does the same:
@@ -4222,7 +4222,7 @@ void GameSession::PlayBeatSounds() {
 }
 
 // (the simulation is read, the sound system is not: on the beats' thread right after the beat, or here)
-void GameSession::DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out) {
+void GameSession::DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out, bool sharedViews) {
   out->clear();
   std::vector<SoundEvent> events;
   SoundEvents(sim, &events);
@@ -4245,9 +4245,9 @@ void GameSession::DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out
   auto isFriendly = [&](int army) { return army >= 1 && army <= static_cast<int>(friendly.size()) && friendly[static_cast<size_t>(army - 1)]; };
   // in entity-id order: the picture's of this beat when it has them (one UnitViews a beat), else taken here
   std::vector<UnitView> ownUnits;
-  const std::vector<UnitView>* shared = BeatViews(sim);
+  const std::vector<UnitView>* shared = sharedViews ? BeatViews(sim) : nullptr;
   if (!shared) UnitViews(sim, &ownUnits);
-  NoteSoundViewsShared(shared != nullptr);
+  NoteSoundViewsShared(shared != nullptr, !sharedViews);
   const std::vector<UnitView>& units = shared ? *shared : ownUnits;
   auto isUnit = [&](uint32_t id) {
     auto it = std::lower_bound(units.begin(), units.end(), id, [](const UnitView& u, uint32_t v) { return u.id < v; });

@@ -454,7 +454,8 @@ class GameSession {
     std::string bank, cue;
     float position[3] = {0, 0, 0};
   };
-  void DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out);  // (the session's sim_, or the loading one's)
+  // (the session's sim_, or the loading one's: that with sharedViews false, its own UnitViews, the picture untouched)
+  void DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out, bool sharedViews = true);
   void ApplyBeatSounds(const std::vector<SoundAction>& actions);
   std::vector<SoundAction> beatSounds_;
   bool beatSoundsDecided_ = false;

@@ -907,6 +907,7 @@ void WorldPicture::Impl::ServiceLoads(double budgetMs) {
 
 void WorldPicture::GameStarted(const moho::Sim& sim) {
   Impl& m = *impl_;
+  m.frames.ForgetBeatViews();  // (a new game: its simulation may sit where the last one's did; SimFrames::BeatViews)
   if (m.sessionArmies) {  // [session] (read as the session was prepared, before its first beat: 16 ms at the swap otherwise)
     m.frames.AdoptArmies(*m.sessionArmies);
     m.sessionArmies.reset();

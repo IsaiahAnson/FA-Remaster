@@ -287,15 +287,23 @@ p95 ms (summary.md, whole run):
 | 6000-12000 | 1.90 | 1.69 | 0.20 | 1.00 | 0.25 | 0.47 | 2.55 | 8.07 | 9.63 | 41.40 |
 | 34000-40000 (late) | 3.99 | 3.21 | 0.40 | 1.70 | 0.29 | 0.48 | 1.22 | 11.30 | 13.19 | 82.54 |
 
+- `MOHO64UI_PICTURE_TIMES=1` logs the parts line for every beat, not only for hitch beats as the plan said: the window
+  means need every beat (a stated deviation).
 - The beat line's picture time includes the picture fingerprint's hashing and AskBuildable, which no part counts.
 - The two largest parts, `UnitViews` and `UnitPoses`, come to 7.20 ms late: under the 8 ms bar, so the parallel loops
   (step 3 of Part 5) cannot gain 5 ms and are not built. Sim fingerprint: identical to `b117` for 40,003 beats.
 - One `UnitViews` per beat (`lagwatch\pic8-views`, same replay to tick 12,000): the beat's sounds and the interface's
   units now read the picture's views of the beat. Picture fingerprint identical to `pic8-base` for 12,012 beats, sim
   fingerprint identical to `b117-short` for 12,001 beats; both callers took the shared views every time (units 12,000
-  of 12,000, sounds 11,000 of 11,000 at the last count line). Beats 6000-12000: picture 9.23 ms (was 9.63), views part
-  1.92 (1.90, counted once in the picture), sim 41.20. The saving is the callers' own `UnitViews` (about 1.9 ms each at
-  this point of the game), which no picture timer counts.
+  of 12,000, sounds 11,000 of 11,000 at the last count line). Beats 6000-12000: picture 9.23 ms (was 9.63: within
+  the 1 ms noise line, as expected, since the picture's own work is unchanged), views part 1.92 (1.90), sim 41.20.
+- The saving is not measured. It is estimated from Beat's own views part: about 1.9 ms per caller per beat at beats
+  6000-12000 and about 4 ms late. No timer covers either caller (`DecideBeatSounds`' `workerSoundSeconds_` is not
+  logged, and `DeliverSync`/`RefreshUserUnits` have none), so neither caller's time was measured before or after. The
+  late window (34000-40000) was not rerun after this change.
+- An identical picture fingerprint does not exercise this change: Beat's output is the same with or without it. That
+  the callers get the right views rests on the "shared N own 0" counters and on reading the code (the views are
+  `sim`'s at its tick now, checked under the frames' lock, and the readers run with no beat running).
 
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at

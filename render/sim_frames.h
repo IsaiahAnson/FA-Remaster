@@ -53,8 +53,13 @@ class SimFrames {
   // The units' views (moho::UnitViews) the last Beat took, in entity-id order: for whoever needs them of the same beat
   // (the beat's sounds, the interface's units) in place of taking them again. Two buffers: the next Beat fills the other
   // and swaps them as it ends, so these stay as they are until then. BeatViewsFor: they are `sim`'s at its tick now.
+  // Invariants: read BeatViews() only on the thread that runs Beat, or while no Beat runs (the reader waits for the beat);
+  // BeatViewsFor knows a simulation by its address and tick, so ForgetBeatViews must run before a new game's simulation
+  // (which may sit where the last one did) is asked about: WorldPicture::GameStarted calls it, before that game's first
+  // Beat and before the session hands its picture out.
   const std::vector<moho::UnitView>& BeatViews() const;
   bool BeatViewsFor(const moho::Sim& sim) const;
+  void ForgetBeatViews();
 
   uint32_t FirstTick() const;  // of the beats kept
   uint32_t LastTick() const;   // the newest beat

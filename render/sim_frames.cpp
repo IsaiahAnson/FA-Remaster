@@ -588,6 +588,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
       sightFocus_ = focus;
       sightJobNew_ = sightWasOn_ = true;
     } else if (focus <= 0 && wasOn) {
+      if (fpFile) sightHash.U(0x51647FF0u);  // (MOHO64UI_PICTURE_FP: the sight cleared)
       std::lock_guard<std::mutex> lock(mutex_);
       sight_.clear();
       sightNew_ = true;
@@ -914,6 +915,12 @@ const std::vector<moho::UnitView>& SimFrames::BeatViews() const { return scratch
 bool SimFrames::BeatViewsFor(const moho::Sim& sim) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return viewsSim_ == &sim && viewsTick_ == sim.tick();
+}
+
+void SimFrames::ForgetBeatViews() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  viewsSim_ = nullptr;
+  viewsTick_ = 0;
 }
 
 std::string SimFrames::TakePictureTimes() {
