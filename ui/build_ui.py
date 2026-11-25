@@ -56,7 +56,8 @@ def main():
     tflag = ["-target", target] if target else []
     sdl = (a.sdl or not windows) and not a.headless
     os.makedirs(os.path.join(a.out, "obj"), exist_ok=True)
-    common = ["-O2", "-ffp-contract=off", "-fno-fast-math"] + ([] if a.no_debug else ["-g"])
+    # -mcpu=x86_64_v2 (upstream 2f358a5b): SSE4.2 and POPCNT, every x86-64 processor since about 2009 (README)
+    common = ["-O2", "-ffp-contract=off", "-fno-fast-math", "-mcpu=x86_64_v2"] + ([] if a.no_debug else ["-g"])
     # The profiler build (--tracy): tools/build_zig.py's TRACY_DEFINES on EVERY file (C and C++, Lua's VM and the
     # shared src/ files included: the settings change Tracy's types' layout), Tracy's headers, its client once below.
     if a.tracy:

@@ -61,7 +61,8 @@ def main():
     windows = (target or "").find("windows") >= 0 or (target is None and os.name == "nt")
     tflag = ["-target", target] if target else []
     os.makedirs(os.path.join(a.out, "obj"), exist_ok=True)
-    common = ["-O2", "-ffp-contract=off", "-fno-fast-math"] + ([] if a.no_debug else ["-g"])
+    # -mcpu=x86_64_v2 (upstream 2f358a5b): SSE4.2 and POPCNT, every x86-64 processor since about 2009 (README)
+    common = ["-O2", "-ffp-contract=off", "-fno-fast-math", "-mcpu=x86_64_v2"] + ([] if a.no_debug else ["-g"])
     lua_inc = ["-I", os.path.join(ROOT, "third_party", "lua")]
     zlib_inc = ["-I", os.path.join(ROOT, "third_party", "zlib")]
     mi_inc = ["-I", os.path.join(ROOT, "third_party", "mimalloc", "include")]

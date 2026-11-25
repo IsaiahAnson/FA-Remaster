@@ -371,6 +371,9 @@ The engine is MIT licensed, and anyone who wants to build on it is welcome to.
     py render/build.py               -> build-render/moho64view.exe   viewer: replays, recordings, new games
     py ui/build_ui.py                -> build-ui/moho64ui.exe         the game with its interface
 
+`moho64` and `moho64ui` are built for x86-64-v2 (`-mcpu=x86_64_v2`), so they need a processor with
+SSE4.2 and POPCNT: about 2009 or later.
+
 The simulation alone also builds with CMake (`cmake -B build -G Ninja && cmake --build build`) or
 `./build.sh`. `py tools/build_zig.py --tracy` (CMake `-DMOHO64_TRACY=ON`) is the profiler build, which
 times every part of a beat in the Tracy viewer: [docs/profiling.md](docs/profiling.md). For the Vulkan backend, put `dxcompiler.dll` beside the program; see
