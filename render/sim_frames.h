@@ -45,6 +45,10 @@ class SimFrames {
   // After every beat, on the simulation's thread. For the scripts' effects the simulation must have
   // had `collectEffects` set from before its first beat, and for the scenery's changes `collectProps`.
   void Beat(const moho::Sim& sim);
+  // MOHO64UI_PICTURE_TIMES=1: the last Beat's parts, as one line ("picture: views .. props+effects .."), once; "" when the
+  // switch is off or no Beat ran since the last call. (MOHO64UI_PICTURE_FP=<file>: every Beat's line of hashes of what it
+  // published for drawing, there.) On the thread that runs Beat, or with no Beat running.
+  std::string TakePictureTimes();
 
   uint32_t FirstTick() const;  // of the beats kept
   uint32_t LastTick() const;   // the newest beat
@@ -144,6 +148,7 @@ class SimFrames {
   std::atomic<bool> watchBuildable_{false};    // [spikes] (WatchBuildable)
   std::vector<std::string> buildable_;         // [spikes] not yet taken
   void AskBuildable(const moho::Sim& sim);     // [spikes] (after a beat, on the simulation's thread)
+  std::string pictureTimes_;                   // (MOHO64UI_PICTURE_TIMES: the last Beat's line, not yet taken)
 };
 
 }  // namespace render

@@ -279,6 +279,18 @@ p95 ms (summary.md, whole run):
   exit 0 and no mimalloc message.
 - Save and load were not tried: the engine cannot save yet.
 
+**Picture copy (Part 5), sub-timers** (2026-11-25, `lagwatch\pic8-base`, mimalloc build, windowed Lag Watch run to tick
+40,000 with `MOHO64UI_PICTURE_TIMES=1` and `MOHO64UI_PICTURE_FP`). Means in ms per beat of `SimFrames::Beat`'s parts:
+
+| beats | views | poses | hidden | units | projectiles | entities | props+effects | sum | beat-line picture | sim |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 6000-12000 | 1.90 | 1.69 | 0.20 | 1.00 | 0.25 | 0.47 | 2.55 | 8.07 | 9.63 | 41.40 |
+| 34000-40000 (late) | 3.99 | 3.21 | 0.40 | 1.70 | 0.29 | 0.48 | 1.22 | 11.30 | 13.19 | 82.54 |
+
+- The beat line's picture time includes the picture fingerprint's hashing and AskBuildable, which no part counts.
+- The two largest parts, `UnitViews` and `UnitPoses`, come to 7.20 ms late: under the 8 ms bar, so the parallel loops
+  (step 3 of Part 5) cannot gain 5 ms and are not built. Sim fingerprint: identical to `b117` for 40,003 beats.
+
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
 beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no

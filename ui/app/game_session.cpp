@@ -3982,6 +3982,14 @@ void GameSession::GiveBeatSync() {
   LongFrames().Note("(beat: the sync given to the interface's scripts)", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+#ifdef MOHO64UI_WORLD_PICTURE
+// MOHO64UI_PICTURE_TIMES=1: the parts of the picture's copy of the beat just finished (render/sim_frames.cpp), one line.
+static void LogPictureTimes(render::WorldPicture& picture, uint32_t tick) {
+  const std::string line = picture.TakePictureTimes();
+  if (!line.empty()) Logf(LogLevel::Info, "moho64ui: beat %u %s", tick, line.c_str());
+}
+#endif
+
 // The tick and the picture's copy of it on the beats' thread (the renderer's viewer does the same:
 // render/live_sim.cpp); nothing here touches the simulation until FinishBeat.
 void GameSession::StartBeatOnThread() {
@@ -4072,6 +4080,9 @@ void GameSession::FinishBeat() {
     Logf(LogLevel::Info, "moho64ui: beat %u on its thread: %.1f ms (sim %.1f, picture %.1f); next starts %.1f ms early; held so far %d; followed so far %d; scenes made %d, kept %d",
          sim_->tick(), (workerSimSeconds_ + workerPictureSeconds_) * 1000.0, workerSimSeconds_ * 1000.0,
          workerPictureSeconds_ * 1000.0, lead_ / speed * 1000.0, times.heldPictures, times.followedPictures, times.scenesMade, times.scenesKept);
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (picture_) LogPictureTimes(picture_->picture, sim_->tick());
+#endif
   NoteBeatHere();
   LongFrames().Note("(beat: after it, here: heights, allies, sounds, shakes)",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tHere).count());
@@ -4118,6 +4129,9 @@ void GameSession::NoteBeat() {
   const auto tp = std::chrono::steady_clock::now();
   NotePictureBeat();
   Times().pictureBeats += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (picture_) LogPictureTimes(picture_->picture, sim_->tick());
+#endif
   NoteBeatHere();
 }
 

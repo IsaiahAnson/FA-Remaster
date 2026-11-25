@@ -67,6 +67,38 @@ std::vector<std::string> QuotedList(const std::string& text, const std::string& 
   return list;
 }
 
+// MOHO64UI_PICTURE_FP=<file>: a hash (64-bit FNV-1a, field by field: no padding read) of what each Beat publishes for
+// drawing, one line a beat. Two runs of the same game that draw the same have the same lines.
+struct PictureHash {
+  uint64_t h = 1469598103934665603ull;
+  void Bytes(const void* p, size_t n) {
+    const unsigned char* c = static_cast<const unsigned char*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ c[i]) * 1099511628211ull;
+  }
+  void U(uint32_t v) { Bytes(&v, sizeof v); }
+  void I(int v) { U(static_cast<uint32_t>(v)); }
+  void B(bool v) { U(v ? 1u : 0u); }
+  void F(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof b);
+    U(b);
+  }
+  void Fs(const float* f, int n) {
+    for (int i = 0; i < n; ++i) F(f[i]);
+  }
+  void S(const std::string& s) {
+    U(static_cast<uint32_t>(s.size()));
+    Bytes(s.data(), s.size());
+  }
+};
+FILE* PictureFpFile() {
+  static FILE* const file = [] {
+    const char* path = std::getenv("MOHO64UI_PICTURE_FP");
+    return path && *path ? std::fopen(path, "w") : nullptr;
+  }();
+  return file;
+}
+
 }  // namespace
 
 struct SimFrames::Scratch {
@@ -353,12 +385,33 @@ void SimFrames::TakeLooks(std::vector<BlueprintLook>* out) {
 // Copies what the renderer needs of the beat just computed.
 void SimFrames::Beat(const moho::Sim& sim) {
   Scratch& e = *scratch_;
+  // (MOHO64UI_PICTURE_TIMES=1: the parts' times, TakePictureTimes; AskBuildable and the fingerprint's hashing are in none)
+  using Clock = std::chrono::steady_clock;
+  static const bool timesOn = std::getenv("MOHO64UI_PICTURE_TIMES") != nullptr;
+  FILE* const fpFile = PictureFpFile();
+  enum { kViews, kPoses, kHidden, kUnits, kProjectiles, kEntities, kPropsEffects, kParts };
+  double part[kParts] = {};
+  Clock::time_point mark = timesOn ? Clock::now() : Clock::time_point{};
+  auto lap = [&](int k) {
+    if (!timesOn) return;
+    const Clock::time_point now = Clock::now();
+    part[k] += std::chrono::duration<double, std::milli>(now - mark).count();
+    mark = now;
+  };
+  auto skip = [&] {
+    if (timesOn) mark = Clock::now();
+  };
   moho::UnitViews(sim, &e.views);
+  lap(kViews);
   if (watchBuildable_.load()) AskBuildable(sim);  // [spikes]
+  skip();
   moho::UnitPoses(sim, &e.poses);
+  lap(kPoses);
   moho::HiddenBones(sim, &e.hidden);
+  lap(kHidden);
   moho::ProjectileViews(sim, &e.projectiles);
   moho::BeamViews(sim, &e.beams);
+  lap(kProjectiles);
   moho::EffectEvents(sim, &e.effects);
   std::vector<FrameEffectEvent> events;
   events.reserve(e.effects.size());
@@ -443,6 +496,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
       h.before = v.before;
       combat.health.push_back(h);
     }
+  lap(kPropsEffects);
   e.poseOf.clear();
   for (uint32_t i = 0; i < e.poses.size(); ++i) e.poseOf.emplace(e.poses[i].id, i);
   e.hiddenOf.clear();
@@ -460,6 +514,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     return it->second;
   };
   const int focus = focus_.load();
+  PictureHash sightHash;  // (MOHO64UI_PICTURE_FP: the vision circles handed to TakeSight)
   // what the focus army sees over the map, every beat (and once more, empty, when there is no such army any more)
   {
     int cells;
@@ -519,6 +574,12 @@ void SimFrames::Beat(const moho::Sim& sim) {
           }
           noFog = !covered && (moho::ReconAt(sim, focus, at) & moho::kReconSeenNow) != 0;
         }
+      }
+      if (fpFile) {
+        sightHash.I(focus);
+        sightHash.B(noFog);
+        sightHash.U(static_cast<uint32_t>(circles.size()));
+        sightHash.Fs(circles.data(), static_cast<int>(circles.size()));
       }
       std::lock_guard<std::mutex> lock(mutex_);
       sightCircles_.swap(circles);
@@ -591,6 +652,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     }
     beat.units.push_back(u);
   }
+  lap(kUnits);
   // Whom a script has hidden a thing from (SetVizToFocusPlayer / Allies / Enemies / Neutrals, 2 = 'Never'):
   // is a thing of `army` (from 1; 0: none) hidden from the army the picture is for? With no such army
   // it is as its own army sees it.
@@ -654,6 +716,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
   shellSinceNext_.clear();
   shellBy_.swap(shellByNext_);
   shellByNext_.clear();
+  lap(kProjectiles);
   // what scripts made that has a mesh: shields' bubbles and the like
   moho::EntityViews(sim, &e.entities);
   beat.entities.reserve(e.entities.size());
@@ -674,6 +737,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
                ((moho::ReconOf(sim, focus, v.id) & moho::kReconSeenNow) != 0 && !never(v.army, v.vizFocus, v.vizAllies, v.vizEnemies, v.vizNeutrals));
     beat.entities.push_back(f);
   }
+  lap(kEntities);
   // how the scenery changed (the engine's list is emptied by taking it, which is why the simulation is not const here)
   moho::PropEvents(const_cast<moho::Sim&>(sim), &e.props);
   if (!e.heldProps.empty()) {  // [session] (taken before the first beat: ahead of this beat's own)
@@ -695,6 +759,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     for (int k = 0; k < 3; ++k) f.scale[k] = v.scale[k] * v.drawScale;
     propEvents.push_back(std::move(f));
   }
+  lap(kPropsEffects);
   beat.beams.reserve(e.beams.size());
   for (const moho::BeamView& v : e.beams) {
     FrameBeam b;
@@ -704,6 +769,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     std::memcpy(b.end, v.end, sizeof b.end);
     beat.beams.push_back(b);
   }
+  lap(kProjectiles);
   // how the simulation changed the ground since the last beat (FlattenMapRect under a structure):
   // each rectangle's heights as they are now
   std::vector<FrameGroundChange> ground;
@@ -721,51 +787,129 @@ void SimFrames::Beat(const moho::Sim& sim) {
       ground.push_back(std::move(g));
     }
   }
+  lap(kPropsEffects);
+  if (fpFile) {  // (MOHO64UI_PICTURE_FP: in order, field by field, each list's own hash, then the whole)
+    PictureHash hu, hb, hp, hm, hn, hv, hc, hr, hg;
+    for (const FrameUnit& u : beat.units) {
+      hu.U(u.id), hu.U(u.blueprint), hu.U(u.mesh), hu.U(u.recon);
+      hu.Fs(u.position, 3), hu.Fs(u.orientation, 4);
+      hu.F(u.health), hu.F(u.maxHealth), hu.F(u.fractionComplete), hu.F(u.workProgress);
+      hu.B(u.dead), hu.B(u.beingBuilt), hu.B(u.paused), hu.B(u.hasShield), hu.F(u.shieldRatio);
+      hu.U(u.toggleCaps), hu.U(u.scriptBits), hu.U(u.intelOn), hu.F(u.stealthField);
+      hu.Fs(u.scrollPrev, 2), hu.Fs(u.scroll, 2);
+      hu.U(u.firstBone), hu.U(u.boneCount);
+    }
+    for (const FrameBone& b : beat.bones) hb.U(b.bone), hb.Fs(b.position, 3), hb.Fs(b.orientation, 4), hb.B(b.hidden);
+    for (const FrameProjectile& p : beat.projectiles) {
+      hp.U(p.id), hp.U(p.blueprint), hp.U(p.army), hp.B(p.seen), hp.U(p.launcher);
+      hp.Fs(p.position, 3), hp.Fs(p.orientation, 4), hp.Fs(p.velocity, 3);
+      hp.B(p.sized), hp.B(p.stopped), hp.Fs(p.size, 3), hp.Fs(p.growth, 3), hp.F(p.age);
+    }
+    for (const FrameBeam& b : beat.beams) hp.U(b.id), hp.U(b.army), hp.Fs(b.start, 3), hp.Fs(b.end, 3);
+    for (const FrameEntity& f : beat.entities) {
+      hm.U(f.id), hm.U(f.mesh), hm.U(f.army), hm.Fs(f.position, 3), hm.Fs(f.orientation, 4), hm.Fs(f.scale, 3);
+      hm.B(f.shield), hm.B(f.seen);
+    }
+    for (const std::string& n : fresh) hn.S(n);
+    for (const FrameEffectEvent& f : events) {
+      hv.I(f.kind), hv.U(f.tick), hv.U(f.id), hv.S(f.name), hv.S(f.blueprint), hv.I(f.army), hv.U(f.entity), hv.U(f.entity2);
+      hv.I(f.bone), hv.I(f.bone2), hv.Fs(f.position, 3), hv.B(f.hasPosition2), hv.Fs(f.position2, 3), hv.B(f.seen);
+      hv.U(static_cast<uint32_t>(f.numbers.size())), hv.Fs(f.numbers.data(), static_cast<int>(f.numbers.size()));
+      hv.S(f.text), hv.S(f.text2);
+    }
+    for (const FrameHit& h : combat.hits) {
+      hc.U(h.tick), hc.U(h.target), hc.I(h.targetKind), hc.B(h.shield), hc.U(h.shieldId), hc.U(h.instigator), hc.I(h.army);
+      hc.S(h.weapon), hc.S(h.projectile), hc.B(h.beam), hc.S(h.damageType), hc.F(h.amount), hc.Fs(h.position, 3);
+      hc.F(h.radius), hc.Fs(h.direction, 3), hc.B(h.killing), hc.F(h.overkill), hc.B(h.seen);
+    }
+    for (const FrameImpact& m : combat.impacts) {
+      hc.I(m.kind), hc.U(m.tick), hc.S(m.type), hc.U(m.source), hc.I(m.army), hc.S(m.projectile), hc.S(m.weapon);
+      hc.U(m.entity), hc.Fs(m.position, 3), hc.Fs(m.direction, 3), hc.F(m.speed), hc.B(m.seen);
+    }
+    for (const FrameHealth& h : combat.health) hc.U(h.tick), hc.U(h.entity), hc.I(h.kind), hc.F(h.fraction), hc.F(h.before);
+    for (const FramePropEvent& f : propEvents) {
+      hr.I(f.kind), hr.U(f.tick), hr.U(f.id), hr.I(f.mapIndex), hr.S(f.blueprint), hr.S(f.mesh);
+      hr.Fs(f.position, 3), hr.Fs(f.orientation, 4), hr.Fs(f.scale, 3);
+    }
+    for (const FrameGroundChange& g : ground) {
+      hg.I(g.x0), hg.I(g.z0), hg.I(g.x1), hg.I(g.z1);
+      hg.U(static_cast<uint32_t>(g.heights.size())), hg.Fs(g.heights.data(), static_cast<int>(g.heights.size()));
+    }
+    PictureHash all;
+    const uint64_t parts[] = {hu.h, hb.h, hp.h, hm.h, hn.h, hv.h, hc.h, hr.h, hg.h, sightHash.h};
+    all.U(beat.tick);
+    all.Bytes(parts, sizeof parts);
+    std::fprintf(fpFile, "%u %016llx units %zu %016llx bones %zu %016llx shots %zu+%zu %016llx entities %zu %016llx names %016llx effects %016llx combat %016llx props %016llx ground %016llx sight %016llx\n",
+                 beat.tick, static_cast<unsigned long long>(all.h), beat.units.size(), static_cast<unsigned long long>(hu.h),
+                 beat.bones.size(), static_cast<unsigned long long>(hb.h), beat.projectiles.size(), beat.beams.size(),
+                 static_cast<unsigned long long>(hp.h), beat.entities.size(), static_cast<unsigned long long>(hm.h),
+                 static_cast<unsigned long long>(hn.h), static_cast<unsigned long long>(hv.h), static_cast<unsigned long long>(hc.h),
+                 static_cast<unsigned long long>(hr.h), static_cast<unsigned long long>(hg.h), static_cast<unsigned long long>(sightHash.h));
+    std::fflush(fpFile);
+  }
+  skip();
+  {  // (published)
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (std::string& n : fresh) names_.push_back(std::move(n));
+    for (FrameEffectEvent& f : events) effectEvents_.push_back(std::move(f));
+    for (FrameGroundChange& g : ground) groundChanges_.push_back(std::move(g));
+    combatKept_[0] = sim.collectHits;
+    combatKept_[1] = sim.collectImpacts;
+    combatKept_[2] = sim.collectHealth;
+    {  // (a taker far behind loses the oldest hits and impacts; an entity's health changes not taken yet are one)
+      auto keep = [](auto& list, auto& more) {
+        for (auto& x : more) list.push_back(std::move(x));
+        if (list.size() > kMostCombat) list.erase(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(list.size() - kMostCombat));
+      };
+      keep(combat_.hits, combat.hits);
+      keep(combat_.impacts, combat.impacts);
+      for (const FrameHealth& h : combat.health) {
+        auto waiting = healthWaiting_.find(h.entity);
+        if (waiting != healthWaiting_.end()) {
+          FrameHealth& was = combat_.health[waiting->second];
+          was.tick = h.tick;
+          was.kind = h.kind;
+          was.fraction = h.fraction;
+          continue;
+        }
+        healthWaiting_.emplace(h.entity, combat_.health.size());
+        combat_.health.push_back(h);
+      }
+    }
+    // (a change of a prop that has one waiting, not yet taken, takes its place: a fallen tree sinks a
+    // little every beat, and whoever draws only now and then needs where it is, not where it was)
+    for (FramePropEvent& f : propEvents) {
+      if (f.kind == FramePropEvent::Change) {
+        auto waiting = propWaiting_.find(f.id);
+        if (waiting != propWaiting_.end() && waiting->second < propEvents_.size() && propEvents_[waiting->second].id == f.id &&
+            propEvents_[waiting->second].kind == FramePropEvent::Change) {
+          propEvents_[waiting->second] = std::move(f);
+          continue;
+        }
+        propWaiting_[f.id] = propEvents_.size();
+      } else {
+        propWaiting_.erase(f.id);
+      }
+      propEvents_.push_back(std::move(f));
+    }
+    beats_.push_back(std::move(beat));
+    while (beats_.size() > kBeatsKept) beats_.pop_front();
+  }
+  lap(kPropsEffects);
+  if (timesOn) {
+    char line[256];
+    std::snprintf(line, sizeof line, "picture: views %.2f poses %.2f hidden %.2f units %.2f projectiles %.2f entities %.2f props+effects %.2f",
+                  part[kViews], part[kPoses], part[kHidden], part[kUnits], part[kProjectiles], part[kEntities], part[kPropsEffects]);
+    std::lock_guard<std::mutex> lock(mutex_);
+    pictureTimes_ = line;
+  }
+}
+
+std::string SimFrames::TakePictureTimes() {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (std::string& n : fresh) names_.push_back(std::move(n));
-  for (FrameEffectEvent& f : events) effectEvents_.push_back(std::move(f));
-  for (FrameGroundChange& g : ground) groundChanges_.push_back(std::move(g));
-  combatKept_[0] = sim.collectHits;
-  combatKept_[1] = sim.collectImpacts;
-  combatKept_[2] = sim.collectHealth;
-  {  // (a taker far behind loses the oldest hits and impacts; an entity's health changes not taken yet are one)
-    auto keep = [](auto& list, auto& more) {
-      for (auto& x : more) list.push_back(std::move(x));
-      if (list.size() > kMostCombat) list.erase(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(list.size() - kMostCombat));
-    };
-    keep(combat_.hits, combat.hits);
-    keep(combat_.impacts, combat.impacts);
-    for (const FrameHealth& h : combat.health) {
-      auto waiting = healthWaiting_.find(h.entity);
-      if (waiting != healthWaiting_.end()) {
-        FrameHealth& was = combat_.health[waiting->second];
-        was.tick = h.tick;
-        was.kind = h.kind;
-        was.fraction = h.fraction;
-        continue;
-      }
-      healthWaiting_.emplace(h.entity, combat_.health.size());
-      combat_.health.push_back(h);
-    }
-  }
-  // (a change of a prop that has one waiting, not yet taken, takes its place: a fallen tree sinks a
-  // little every beat, and whoever draws only now and then needs where it is, not where it was)
-  for (FramePropEvent& f : propEvents) {
-    if (f.kind == FramePropEvent::Change) {
-      auto waiting = propWaiting_.find(f.id);
-      if (waiting != propWaiting_.end() && waiting->second < propEvents_.size() && propEvents_[waiting->second].id == f.id &&
-          propEvents_[waiting->second].kind == FramePropEvent::Change) {
-        propEvents_[waiting->second] = std::move(f);
-        continue;
-      }
-      propWaiting_[f.id] = propEvents_.size();
-    } else {
-      propWaiting_.erase(f.id);
-    }
-    propEvents_.push_back(std::move(f));
-  }
-  beats_.push_back(std::move(beat));
-  while (beats_.size() > kBeatsKept) beats_.pop_front();
+  std::string out;
+  out.swap(pictureTimes_);
+  return out;
 }
 
 uint32_t SimFrames::FirstTick() const {

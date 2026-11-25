@@ -223,6 +223,7 @@ class WorldPicture {
   // nothing done: no map being opened behind (or it failed), or a session handed to it already.
   bool PrepareSession(const moho::Sim& sim);
   void Beat(const moho::Sim& sim);
+  std::string TakePictureTimes();  // (SimFrames::TakePictureTimes: MOHO64UI_PICTURE_TIMES)
 
   // The world as `camera` sees it, `width` x `height` pixels, each 0xAARRGGBB, row by row from the
   // top (the form of the interface's moho::ui::Image). Valid until the next Draw.
