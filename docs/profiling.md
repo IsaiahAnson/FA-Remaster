@@ -277,26 +277,35 @@ during a load its steps. The plan:
 ## 8. The collector's whole-cycle finishes (2026-11-25)
 
 The incremental Lua collector (gc_design.md) runs a little at every beat's end; three things make it finish a whole
-cycle at once instead, which on a heavy late game is a freeze of a second or more. Each such finish writes one line to
-the game log, always on (the sim's state; another state's go to stderr), and nothing when none happens:
+cycle at once instead, which on a heavy late game is a freeze of a second or more. Each such finish writes one line,
+always on, and nothing when none happens. The sim's state writes it to the game log with the beat's tick; any other
+incremental state (the interface's) writes it to stderr, without the tick:
 
-    moho64 gc: cycle finished at once: cause <ceiling|script|due>, objects <n>, ceiling <n>, catch-up at <n>, <ms> ms[, by <source>:<line>], tick <t>
+    moho64 gc: cycle finished at once: cause <ceiling|script|due>, objects <n>, ceiling <n>, catch-up at <n>, <ms> ms[, by <source>:<line>][, tick <t>]
 
 - `ceiling`: the object count reached `MOHO64_GC_CEILING` (default 64 M), mid-beat, at the next allocation's check;
   the next one is at twice the count. (The loading's own doublings, before the first beat, are not logged.)
-- `script`: a script's `collectgarbage()`; `by` names the calling script's file and line (none for a host's call).
+- `script`: `collectgarbage()` with `MOHO64_GC_SCRIPTFULL=now`, or one without a Lua caller (a host's call, or
+  `pcall(collectgarbage)`, whose caller is `pcall`); `by` names the calling script's file and line, if any. A host's
+  call before the state's first step (the interface state's collection while a game loads) is not logged: it is no
+  freeze in play.
 - `due`: `MOHO64_GC_DUE` (a check's tool).
 - `objects`: the count when the finish began; `catch-up at`: where the marking counted as behind; `ms`: the finish's
   wall time; `tick`: the beat's.
 
+With the cap on, a cycle that leaves its share of the ceiling or more alive raises the ceiling to twice what is alive
+(otherwise every later cycle would start at once and run behind on every beat), with one line:
+
+    moho64 gc: ceiling raised: alive after the cycle <n>, at or above <cap>% of the ceiling <old>; ceiling now <new>[, tick <t>]
+
 The switches (environment, read at start-up; docs/deviations.md 14):
 
-| Switch | Default | Effect |
-| --- | --- | --- |
-| `MOHO64_GC_BEHINDCAP=<percent>` | `0` (off) | Behind (4 x `MOHO64_GC_MAXSTEP` a beat) from that share of the ceiling too, when lower than `MOHO64_GC_HARD`'s; a cycle also starts there. `75` is the candidate. |
-| `MOHO64_GC_SCRIPTFULL=now\|hurry` | `now` | `hurry`: a script's `collectgarbage()` makes the running (or a new) cycle behind until it ends, and returns at once. |
+| Switch | Default | Effect | Off |
+| --- | --- | --- | --- |
+| `MOHO64_GC_BEHINDCAP=<percent>` | `75` | Behind (4 x `MOHO64_GC_MAXSTEP` a beat) from that share of the ceiling too, when lower than `MOHO64_GC_HARD`'s; a cycle also starts there; the ceiling follows a heap that stays above it. Kept within 0..100. | `0` |
+| `MOHO64_GC_SCRIPTFULL=hurry\|now` | `hurry` | A script's `collectgarbage()` makes the running (or a new) cycle behind until it ends, and returns at once (called during the sweep: until that sweep ends). Every incremental state, the interface's too. | `now` |
 
 To see a `ceiling` finish on a run that does not reach 64 M objects, lower the ceiling (`MOHO64_GC_CEILING=<n>`) to
-below the count the run reaches (`MOHO64_STATS=1`'s "incremental collector: objects" lines).
+below the count the run reaches (`MOHO64_STATS=1`'s "incremental collector: objects" lines), with the cap off.
 `tools/bench/gc_hurry_check.lua` (`moho64 ... --sim-lua tools/bench/gc_hurry_check.lua`) makes one script
-`collectgarbage()` after the ticks: a `script` line with `now`, none with `hurry`.
+`collectgarbage()` after the ticks: a `script` line with `MOHO64_GC_SCRIPTFULL=now`, none with the default.
