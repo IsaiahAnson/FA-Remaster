@@ -189,6 +189,54 @@ second run of the same 3,000 ticks: `compare` says identical 3,001 beats.
   an editor), so use the late window and base-b as the cleaner figure. A timing gain under about 5 ms/tick late is
   not shown by one run; repeat it.
 
+**The full profile** (`run profile-1`, profile on, exe of `5d1ad61a`): 46,303 ticks, 69.28 ms/tick, late 92.54 ms/tick,
+`diverged_at` null, identical to base-b over 46,498 beats (the timer does not change the game). Scripts take 19.5 ms
+of each beat on average; M28 is 87% of that. TvG's `XPOverTime` costs 0.55 ms/beat over the run and 0.60 late, under
+the 3 ms bar, so the XP ticker throttle (part 3b) is not built.
+
+```
+heavy table profile-1: mode time; samples 21674944, sampled 900.7 s of Lua; 46303 ticks (ms/beat over those)
+
+Top 20 functions by self time:
+     self ms  ms/beat   total ms  owner         function
+     48574.2    1.049    48574.2  M28           GetExperimentalsBeingBuiltInThisAndOtherLandZones ...\fa-remaster\mods\m28-variant\lua\ai\m28engineer.lua:12032
+     38989.3    0.842    41715.8  M28           GetCombatThreatRating ...\fa-remaster\mods\m28-variant\lua\ai\m28unitinfo.lua:748
+     35212.9    0.760    86471.6  M28           SendUnitsForRefueling ...jects\fa-remaster\mods\m28-variant\lua\ai\m28air.lua:3215
+     34057.3    0.736    34381.9  M28           GetAirThreatLevel ...\fa-remaster\mods\m28-variant\lua\ai\m28unitinfo.lua:1510
+     24872.2    0.537    24913.2  M28           UpdateForAdjacentLandZone ...ects\fa-remaster\mods\m28-variant\lua\ai\m28land.lua:1656
+     22996.6    0.497    48066.6  M28           RecordClosestAdjacentEnemiesAndGetBestEnemyRange ...ects\fa-remaster\mods\m28-variant\lua\ai\m28land.lua:1617
+     22822.4    0.493    39686.4  M28           UpdateRecordedOrders ...ts\fa-remaster\mods\m28-variant\lua\ai\m28orders.lua:185
+     20026.8    0.433   376881.6  M28           ? ...ects\fa-remaster\mods\m28-variant\lua\ai\m28land.lua:11871
+     19841.0    0.429    24708.2  M28           GetBlueprintThatCanBuildOfCategory ...s\fa-remaster\mods\m28-variant\lua\ai\m28factory.lua:74
+     19599.7    0.423    54810.6  M28           ConsiderActionToAssign ...\fa-remaster\mods\m28-variant\lua\ai\m28engineer.lua:10382
+     17567.8    0.379    50813.8  M28           UpdateUnitPositionsAndLandZone ...ects\fa-remaster\mods\m28-variant\lua\ai\m28land.lua:295
+     17456.3    0.377    85345.6  M28           ConsiderMinorLandZoneEngineerAssignment ...\fa-remaster\mods\m28-variant\lua\ai\m28engineer.lua:17237
+     17287.8    0.373    17287.8  M28           GetUnitAirStagingSize ...jects\fa-remaster\mods\m28-variant\lua\ai\m28air.lua:3205
+     16887.3    0.365    16887.3  FAF base      GetCommandQueue ...gramdata\faforever\gamedata\lua.nx2\lua\sim\unit.lua:5087
+     15853.5    0.342    15853.5  M28           RecordClosestAdjacentRangesAndEnemies ...ects\fa-remaster\mods\m28-variant\lua\ai\m28navy.lua:2516
+     13852.7    0.299    30614.9  M28           FilterToAvailableEngineersByTech ...\fa-remaster\mods\m28-variant\lua\ai\m28engineer.lua:4884
+     13541.9    0.292    14598.9  M28           ManageWaterZoneScouts ...ects\fa-remaster\mods\m28-variant\lua\ai\m28navy.lua:7033
+     13143.4    0.284    17765.7  M28           UpdateUnitLastKnownPosition ...ects\fa-remaster\mods\m28-variant\lua\ai\m28team.lua:1344
+     13013.2    0.281    15504.5  M28           GetAvailableLowFuelAndInUseAirUnits ...jects\fa-remaster\mods\m28-variant\lua\ai\m28air.lua:874
+     12865.7    0.278    49252.5  M28           RecordGroundThreatForLandZone ...ects\fa-remaster\mods\m28-variant\lua\ai\m28land.lua:447
+
+Per owner (self time, which adds up to the sampled Lua):
+  owner           self s  share  ms/beat
+  M28             783.71  87.0%   16.926
+  TvG              26.13   2.9%    0.564
+  BlackOps          0.15   0.0%    0.003
+  Total Mayhem      0.03   0.0%    0.001
+  other mods       14.39   1.6%    0.311
+  FAF base         76.31   8.5%    1.648
+  all             900.72 100.0%   19.453
+  (a mod's hooks are listed under the file they hook, at the lines after it: 45 hooked files placed by the run's "Hooked" log lines; the functions of any other count by their path)
+
+TvG XPOverTime:
+  (? ...gramdata\faforever\gamedata\lua.nx2\lua\sim\unit.lua:5736)
+  whole run:   self 0.030 ms/beat, total 0.554 ms/beat (1379.1 / 25664.5 ms over 46303 ticks)
+  late window: self 0.031 ms/beat, total 0.599 ms/beat (ticks 36000-46303: 322.5 / 6172.1 ms; luatotal.36000.txt minus the end)
+```
+
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
 beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no
