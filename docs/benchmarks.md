@@ -257,6 +257,14 @@ times (65.74 ms/tick, late 79.91; Lua heap 3.3 GB at tick 36,000) are not a spee
 run, `tvgfix`, passed the fix through `--mods-file` and was identical to `b117` with every error still there: in
 replay playback the replay header's mod list wins over `--mods`.
 
+**2c dropped: no measurable change** (mimalloc's new and delete in `moho64ui.exe`, 2026-11-25, exe of `e852eb72`).
+Windowed Lag Watch runs of this replay to tick 12,000, sim beat time (the game.log `beat N on its thread` `sim` ms)
+averaged over beats 6000-12000: baselines `mi5-base-a` 40.67 and `mi5-base-b` 40.87 ms (noise 0.19), mimalloc `mi5-mi`
+41.20 ms, so no gain. Peak working set (psutil `peak_wset`): 13,923 and 14,288 MB, mimalloc 14,196 MB, inside the
+baselines' 365 MB spread. All three are identical to `b117-short` over 12,001 beats. The one mimalloc run's picture
+update was 1.0 ms/beat lower (8.35 against 9.36 and 9.38) and its frame-to-frame p95 45.9 ms (52.4, 53.3): one run, not
+retested.
+
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
 beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no
