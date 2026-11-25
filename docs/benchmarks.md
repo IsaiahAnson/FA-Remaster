@@ -169,11 +169,15 @@ second run of the same 3,000 ticks: `compare` says identical 3,001 beats.
 
 | Run | Ticks | ms/tick (all) | late ms/tick | diverged_at |
 |---|---|---|---|---|
-| base-a (`--no-profile`) | (pending) | (pending) | (pending) | (pending) |
-| base-b (`--no-profile`) | (pending) | (pending) | (pending) | (pending) |
+| base-a (`--no-profile`) | 46,303 | 76.62 | 90.74 | null |
+| base-b (`--no-profile`) | 46,303 | 64.98 | 86.18 | null |
 
-- **compare base-a base-b:** (pending)
-- **Noise** (the difference of the two late ms/tick, the bar every later change has to clear): (pending)
+- **compare base-a base-b:** identical 46,498 beats. The whole replay reproduces beat for beat, and neither run
+  departs from the live game's unit counts (`diverged_at` null up to the live log's last stats tick, 46,200).
+- **Noise** (the difference of the two late ms/tick, the bar every later change has to clear): 4.56 ms/tick, 5%.
+  Over all ticks the two runs differ by 11.64 ms/tick (16%): base-a ran while other work used the machine (agents,
+  an editor), so use the late window and base-b as the cleaner figure. A timing gain under about 5 ms/tick late is
+  not shown by one run; repeat it.
 
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
