@@ -271,12 +271,15 @@ p95 ms (summary.md, whole run):
 | mimalloc 2 | 40.53 | 7.99 | 46.06 | 14,240 |
 
 - Both mimalloc runs beat every baseline on frame p95 by at least 4.9 ms, and on the picture update.
-- Their sim beat time is +0.87 and +0.20 ms against the baselines' mean of 40.33. That is inside the baselines' own
-  1.44 ms spread.
+- Their sim beat time is +0.88 and +0.21 ms against the baselines' mean of 40.32. Mimalloc 1 is 0.33 ms above the
+  slowest baseline (B), within the 1.0 ms allowance.
+- Statistical limits: two runs per arm; frame p95 is over the whole run, loading and exit included; the runs were not
+  interleaved (A, B, M1, M2, C), and the last run was the fastest baseline, so there is run-order drift.
 - Peak working set (psutil `peak_wset`) is unchanged.
 - All five runs are identical to `b117-short` over 12,001 beats.
 - The `--mi-debug` build played a skirmish for 3,102 ticks and this replay to tick 6,000 (identical 6,008 beats), with
-  exit 0 and no mimalloc message.
+  exit 0 and no mimalloc message. In the skirmish its map open took 557 s at the map's "water, decals, mist" step:
+  slow, not a hang.
 - Save and load were not tried: the engine cannot save yet.
 
 **Picture copy (Part 5), sub-timers** (2026-11-25, `lagwatch\pic8-base`, mimalloc build, windowed Lag Watch run to tick

@@ -18,9 +18,11 @@
 - A full headless playback of the heavy replay takes about 1-1.5 hours. Run it in the background. The spec's "three runs before and after" is cut to: two baseline runs (their difference is the noise), one run after each change. A change smaller than the noise counts as no change.
 - Never edit: the owner's mods folder (`...\Supreme Commander Forged Alliance\mods\`), `%LOCALAPPDATA%\Gas Powered Games\...`, `%LOCALAPPDATA%\FA Remastered\Game.prefs`, `speedtest/` (reading and running its init files is fine), the Desktop shortcut.
 - Fix mods live in `mods/` and follow `mods/build-range-x3-fix`.
-- Commits: author email `111707435+IsaiahAnson@users.noreply.github.com`; message ends `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`. Never push.
+- Commits: commit with the fork's no-reply address; message ends `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`. Never push.
 - Work on a new branch `feat/six-improvements` cut from `remaster-fixes`. A step that fails its proof is reverted, not patched over.
-- With `MOHO64_PROFILE` unset and Lag Watch off, behaviour and logs are unchanged.
+- With `MOHO64_PROFILE` unset and Lag Watch off, behaviour and logs are unchanged, with two exceptions: every run logs
+  `moho64: build <commit>` at its start, and the collector writes a `moho64 gc:` line at each of its events (a cycle
+  finished at once, a ceiling raised) with no switch set (docs/profiling.md 8).
 
 ## Owner decisions still open
 
@@ -190,7 +192,7 @@ def test_archive_replay_missing_file():
 - [ ] **Step 2: Prove 2a.** `heavy.py run v2` (full, `--no-profile`, background); `compare v2 base-a` → identical. Speedtest fingerprint equals base. Record `late_ms_per_tick` against the baseline and noise in `docs/benchmarks.md`. Add to `README.md`: the build needs a processor with SSE4.2 and POPCNT (about 2009 or later).
 - [ ] **Step 3: Commit:** `build: -mcpu=x86_64_v2 (upstream 2f358a5b)`.
 - [ ] **Step 4: 2b.** `git cherry-pick -x 06ee9f4a`. Expected: clean (the fork's `third_party/lua` equals that commit's parent, apart from Task 3's counter; resolve by keeping both). Build.
-- [ ] **Step 5: Prove 2b.** `heavy.py run b117` → `compare b117 v2` identical. Then `heavy.py run b117-verify --ticks 12000 --env MOHO64_GC_VERIFYORDER=1 --env MOHO64_GC_VERIFYLOG=<folder>/gcverify.log`: no verify failure in the log. Record timing.
+- [ ] **Step 5: Prove 2b.** `heavy.py run b117` → `compare b117 v2` identical. Then `heavy.py run b117-verify --ticks 12000 --env MOHO64_GC_VERIFYORDER=1 --env MOHO64_GC_VERIFYLOG=1`: no verify failure in the log. Record timing.
 - [ ] **Step 6: Commit** the benchmark note: `bench: batch 117 on the heavy replay`.
 
 A change that shows less than the noise stays in if exact (both are upstream's), and the note says "no measurable change here".
