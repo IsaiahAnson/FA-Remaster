@@ -11,8 +11,8 @@ run: plays the replay (the whole of it unless --ticks) into %LOCALAPPDATA%\\FA R
      profile and past tick 36600, luatotal.36000.txt, the totals as dumped at beat 36000). result.json:
      ticks, sim_seconds and ms_per_tick from moho64's own timing line; late_ms_per_tick, the runner's wall clock from
      the first stats tick (every 600th) at or after tick 36000 to the last one, per tick between; diverged_at, the
-     first stats tick whose unit count is more than 2% off the live game's (null: none); exe_commit, the tree's
-     commit and the program's build time; exit_code, moho64's; and on a failed run "error", what went wrong.
+     first stats tick whose unit count is more than 2% off the live game's (null: none); exe_commit, the program's
+     own build (its log's "moho64: build <commit>" line; else the tree's HEAD, marked "(HEAD)") and its build time; exit_code, moho64's; and on a failed run "error", what went wrong.
      A folder that holds a finished run (result.json with ticks > 0) is kept unless --force. moho64 is stopped
      when run.fp has not grown for 15 minutes (before the first beat too) or on Ctrl+C.
 compare: the beats both runs have, by tools/twocopies.py --compare (exit 0: identical, 1: differs).
@@ -38,10 +38,25 @@ INIT = ROOT / 'speedtest' / 'init_speedtest_faf.lua'
 OUR_MODS = ROOT / 'mods'
 UIDS = Path(__file__).resolve().parent / 'uids_heavy.txt'
 TWOCOPIES = ROOT / 'tools' / 'twocopies.py'
-LAGWATCH = Path(os.environ['LOCALAPPDATA']) / 'FA Remastered' / 'lagwatch'
-BENCH = LAGWATCH / 'bench'
-REPLAY = LAGWATCH / 'replays' / '2026-11-09_heavy.SCFAReplay'
-LIVE_LOG = LAGWATCH / '2026-11-09_10-54-21' / 'game.log'
+
+
+# (the folders under %LOCALAPPDATA% are read when used, not at import: Lag Watch imports this file for its owners)
+def lagwatch_dir():
+    return Path(os.environ['LOCALAPPDATA']) / 'FA Remastered' / 'lagwatch'
+
+
+def bench_dir():
+    return lagwatch_dir() / 'bench'
+
+
+def replay_file():
+    return lagwatch_dir() / 'replays' / '2026-11-09_heavy.SCFAReplay'
+
+
+def live_log():
+    return lagwatch_dir() / '2026-11-09_10-54-21' / 'game.log'
+
+
 LATE_TICK = 36000  # the late window: this tick to the end
 DIVERGE_SHARE = 0.02  # a unit count further than this from the live game's counts as diverged
 STATS_EVERY = 600  # MOHO64_STATS writes its "moho64 stats tick" lines every this many ticks (sim.cpp)
@@ -67,14 +82,20 @@ def first_divergence(run, live):
     return None
 
 
-def exe_commit():
-    """The tree's HEAD (with -dirty when tracked files differ) and the program's build time. moho64.exe does not
-    record its own commit, so the build time tells a rebuilt program from an older one. Raises if git or the
-    program is missing."""
-    git = lambda *a: subprocess.run(['git', *a], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+BUILD_LINE = re.compile(r'moho64: build (\S+)')
+
+
+def exe_commit(log_text=''):
+    """The program's own build, from its log's "moho64: build <commit>[+dirty]" line, and its build time; without that
+    line (an older program, no log yet) the tree's HEAD (with -dirty when tracked files differ), said as "(HEAD)".
+    Raises if git or the program is missing."""
     built = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(MOHO.stat().st_mtime))
+    m = BUILD_LINE.search(log_text)
+    if m:
+        return f"{m.group(1)} (exe built {built})"
+    git = lambda *a: subprocess.run(['git', *a], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     dirty = '-dirty' if git('status', '--porcelain', '--untracked-files=no') else ''
-    return f"{git('rev-parse', '--short=8', 'HEAD')}{dirty} (exe built {built})"
+    return f"{git('rev-parse', '--short=8', 'HEAD')}{dirty} (HEAD; exe built {built})"
 
 
 def write_init(path):
@@ -95,7 +116,7 @@ def finished_ticks(out):
 
 
 def run(args):
-    out = BENCH / args.name
+    out = bench_dir() / args.name
     kept = finished_ticks(out)
     if kept > 0 and not args.force:
         print(f'heavy: {out} holds a finished run ({kept} ticks); give another name, or --force to replace it',
@@ -103,13 +124,13 @@ def run(args):
         return 2
     # Everything needed after the game is read now, so a missing piece fails before the hour of play, not after.
     try:
-        live = unit_counts(LIVE_LOG.read_text(encoding='utf-8', errors='replace'))
-        commit = exe_commit()
+        live = unit_counts(live_log().read_text(encoding='utf-8', errors='replace'))
+        commit = exe_commit()  # (HEAD's, until the run's log names the build)
     except (OSError, subprocess.SubprocessError) as e:
         print(f'heavy: cannot start: {e}', flush=True)
         return 2
     if not live:
-        print(f'heavy: cannot start: no "moho64 stats tick" lines in the live log {LIVE_LOG}', flush=True)
+        print(f'heavy: cannot start: no "moho64 stats tick" lines in the live log {live_log()}', flush=True)
         return 2
 
     out.mkdir(parents=True, exist_ok=True)
@@ -119,7 +140,7 @@ def run(args):
     write_init(init)
 
     command = [str(MOHO), '--init', str(init), '--mods', str(args.mods_file), '--our-mods', str(OUR_MODS),
-               '--sim', str(REPLAY), '--log', str(log), '--ticks', str(args.ticks or WHOLE_REPLAY_TICKS)]
+               '--sim', str(replay_file()), '--log', str(log), '--ticks', str(args.ticks or WHOLE_REPLAY_TICKS)]
     if args.extra_mods_file:
         command += ['--extra-mods', str(args.extra_mods_file)]
     env = {k: v for k, v in os.environ.items() if not k.startswith('MOHO64_')}  # only what this run asks for
@@ -186,6 +207,10 @@ def run(args):
     exit_code = child.returncode
 
     text = log.read_text(encoding='utf-8', errors='replace') if log.exists() else ''
+    try:
+        commit = exe_commit(text)
+    except (OSError, subprocess.SubprocessError):
+        pass  # (keep the one read before the run)
     timing = TIMING.findall(text)
     ticks, sim_seconds, ms_per_tick = (int(timing[-1][0]), float(timing[-1][1]), float(timing[-1][2])) \
         if timing else (None, None, None)
@@ -213,7 +238,7 @@ def run(args):
 
 def compare(args):
     """The beats both runs have, compared by the lockstep tool's own reader."""
-    fa, fb = BENCH / args.a / 'run.fp', BENCH / args.b / 'run.fp'
+    fa, fb = bench_dir() / args.a / 'run.fp', bench_dir() / args.b / 'run.fp'
     return subprocess.run([sys.executable, str(TWOCOPIES), '--compare', str(fa), str(fb)]).returncode
 
 
@@ -241,8 +266,12 @@ def owner_of(function):
     return 'other mods' if '/mods/' in path else 'FAF base'
 
 
-VAULT_MODS = Path(os.environ['USERPROFILE']) / 'OneDrive' / 'Documents' / 'My Games' / 'Gas Powered Games' / \
-    'Supreme Commander Forged Alliance' / 'mods'  # (read only)
+def vault_mods():
+    """The game's own mods folder (read only), read when used."""
+    return Path(os.environ['USERPROFILE']) / 'OneDrive' / 'Documents' / 'My Games' / 'Gas Powered Games' / \
+        'Supreme Commander Forged Alliance' / 'mods'
+
+
 GAMEDATA = Path('C:/ProgramData/FAForever/gamedata')
 
 
@@ -257,7 +286,7 @@ def read_mounted(name, archive=None):
     import zipfile
     if name.startswith('/mods/'):
         folder, _, rest = name[len('/mods/'):].partition('/')
-        for root in (OUR_MODS, VAULT_MODS):
+        for root in (OUR_MODS, vault_mods()):
             p = root / folder / rest
             if p.is_file():
                 return p.read_bytes()
@@ -280,20 +309,22 @@ def read_mounted(name, archive=None):
 def hook_ranges(log, rows):
     """{hooked file: [(first line, last line, hook part)]} for the hooked chunks the totals name: a mod's hook is joined
     to the file it hooks (script_state.cpp LoadScriptWithHooks), so its functions are listed under that file's path at
-    the lines after it. The parts and their order are the log's first "Hooked X with Y" run for X; a file whose parts
-    cannot all be read is left out (its functions stay FAF base)."""
-    order, seen, prev = {}, set(), None
+    the lines after it. The parts and their order are those of the log's "Hooked X with Y" lines for X up to the first
+    part named twice (the file loaded again), whatever lines come between them; a file whose parts cannot all be read
+    is left out (its functions stay FAF base)."""
+    order, done = {}, set()
     for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
         m = re.search(r'Hooked (\S+) with (.+)$', line)
         if not m:
-            prev = None
             continue
         base, part = m.group(1).lower(), m.group(2).strip()
-        if base in seen and prev != base:
-            continue  # (loaded again: the first run of lines is the order)
-        seen.add(base)
-        order.setdefault(base, []).append(part)
-        prev = base
+        if base in done:
+            continue
+        parts = order.setdefault(base, [])
+        if part in parts:
+            done.add(base)  # (loaded again: the first load's parts are the order)
+            continue
+        parts.append(part)
     ranges = {}
     for base, parts in order.items():
         src = next((n.split(' ', 1)[1] for n in rows if ' ' in n
@@ -366,7 +397,7 @@ def owner_totals(path, log=None):
 def table(args):
     """The top 20 functions by self time, the self time per owner, and TvG's XPOverTime per beat (the whole run, and
     the late window when the run has its snapshot)."""
-    out = BENCH / args.name
+    out = bench_dir() / args.name
     path = out / 'luatotal.txt'
     if not path.exists():
         print(f'heavy: no {path} (a run with the profile on writes it)')

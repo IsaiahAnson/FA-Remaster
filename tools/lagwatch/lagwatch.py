@@ -168,19 +168,30 @@ def play(args, out, extra):
 R_BUILD = re.compile(r'moho64: build (\S+?)(\+dirty)?\s*$', re.M)
 R_REPLAY_FILE = re.compile(r"moho64ui: this game's replay is (.+)$", re.M)
 R_MOD = re.compile(r'\[(?:SIM|UI)\] "(.*)"\s+v\S+ \(([^)]+)\) by ')
+R_BP_MOD = re.compile(r'^\S*\s+"(.*)"\s+v\S+ \(([^)]+)\) by ')  # (a line of "Active game mods for blueprint loading:")
 
 
 def run_record(log_text):
-    """The build (from the exe's 'moho64: build <sha>[+dirty]' line), the mods of the last 'Mod list set to:' and the
+    """The build (from the exe's 'moho64: build <sha>[+dirty]' line), the mods of the last 'Mod list set to:' (a replay
+    or a game without the lobby has none: then those of the last 'Active game mods for blueprint loading:') and the
     map(s) played. A key the log does not have is None (an older exe, a replay with no mod list)."""
     rec = {'exe_commit': None, 'exe_dirty': None, 'mods': [], 'map': None}
     m = R_BUILD.search(log_text)
     if m:
         rec['exe_commit'], rec['exe_dirty'] = m.group(1), m.group(2) is not None
-    mods, maps = [], []
+    mods, bp_mods, maps = [], [], []
+    in_bp = False
     for line in log_text.splitlines():
+        if in_bp:
+            got = R_BP_MOD.search(line)
+            if got:
+                bp_mods.append({'name': got.group(1), 'uid': got.group(2)})
+                continue
+            in_bp = False
         if 'Mod list set to:' in line:
             mods = []
+        elif 'Active game mods for blueprint loading:' in line:
+            bp_mods, in_bp = [], True
         elif '] "' in line:
             got = R_MOD.search(line)
             if got:
@@ -189,7 +200,7 @@ def run_record(log_text):
             got = R_START.search(line)
             if got and got.group(1) not in maps:
                 maps.append(got.group(1))
-    rec['mods'] = mods
+    rec['mods'] = mods or bp_mods
     rec['map'] = ', '.join(maps) if maps else None
     return rec
 
@@ -197,7 +208,8 @@ def run_record(log_text):
 def archive_replay(out, source=None, started=0):
     """Copies the game's LastGame.SCFAReplay (`source`, the file the log names; else the newest under
     %LOCALAPPDATA%\\FA Remastered\\replays\\<profile>) into the run folder when it was written after `started` (an older
-    one is an earlier game's). The original is only read. Returns the copy's file name, or None."""
+    one is an earlier game's). The original is only read. A copy already in the folder (a reused --out) is kept: the new
+    one takes the next free name (<run>-2.SCFAReplay, ...). Returns the copy's file name, or None."""
     try:
         if source is None:
             found = sorted(REPLAYS.glob('*/LastGame.SCFAReplay'), key=lambda p: p.stat().st_mtime)
@@ -206,7 +218,10 @@ def archive_replay(out, source=None, started=0):
             source = found[-1]
         if source.stat().st_mtime <= started:
             return None
-        name = f'{out.name}.SCFAReplay'
+        name, n = f'{out.name}.SCFAReplay', 1
+        while (out / name).exists():
+            n += 1
+            name = f'{out.name}-{n}.SCFAReplay'
         shutil.copy2(source, out / name)
         return name
     except OSError:
@@ -467,7 +482,8 @@ def verdict_lines(game, gpu, start_s):
     frames = frame_rows(game)
     lines = ['### Card or frame thread, per 10 minutes\n',
              f'Real time from the game\'s start. **card**: the card\'s median use {CARD_BUSY_PCT:.0f}% or more; **frame thread**: '
-             f'under {CARD_IDLE_PCT:.0f}% with the median long frame over {LONG_FRAME_MS:.0f} ms; else neither.\n']
+             f'under {CARD_IDLE_PCT:.0f}% with the median long frame over {LONG_FRAME_MS:.0f} ms; else neither. '
+             'Card use is nvidia-smi\'s busy %, not saturation.\n']
     a = 0.0
     while a < end:
         b = min(a + STRETCH_S, end)
@@ -484,6 +500,7 @@ def verdict_lines(game, gpu, start_s):
 # ---- the script owners (with --lua-totals) ----
 
 LUA_TOTALS = 'lua_totals.txt'
+BENCH = str(REPO / 'tools' / 'bench')  # (heavy.py's folder: put on sys.path once, at the first owner table)
 
 
 def script_owner_lines(out, ticks):
@@ -492,16 +509,21 @@ def script_owner_lines(out, ticks):
     path = out / LUA_TOTALS
     if not path.exists():
         return []
-    sys.path.insert(0, str(REPO / 'tools' / 'bench'))
-    import heavy
-    head, _, ranges, owners = heavy.owner_totals(path, out / 'game.log')
+    try:
+        if BENCH not in sys.path:
+            sys.path.insert(0, BENCH)
+        import heavy
+        head, _, ranges, owners = heavy.owner_totals(path, out / 'game.log')
+        order = list(heavy.OWNER_ORDER)
+    except Exception as e:  # noqa: BLE001 (the summary's other sections must not be lost to this one)
+        return [f'script owners: unavailable ({type(e).__name__}: {e})', '']
     all_ms = sum(owners.values()) or 1.0
     lines = [f'## Script owners ({LUA_TOTALS})\n',
              f'{head}. Self time, which adds up to the sampled Lua; '
              f'{f"ms/beat over the {ticks} ticks played" if ticks else "no ms/beat (no game ticks in the log)"}. A mod\'s hooks '
              f'count as the mod\'s ({len(ranges)} hooked files placed by the log\'s "Hooked" lines).\n',
              '| Owner | Self s | Share | ms/beat |', '|---|---|---|---|']
-    for o in heavy.OWNER_ORDER:
+    for o in order:
         per = f'{owners[o] / ticks:.3f}' if ticks else '-'
         lines.append(f'| {o} | {owners[o] / 1000:.2f} | {100 * owners[o] / all_ms:.0f}% | {per} |')
     lines.append('')
