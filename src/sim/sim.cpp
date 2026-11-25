@@ -1306,7 +1306,9 @@ void Sim::SetModsGlobal(ScriptState& st) {
   int top = lua_gettop(L);
   if (sessionMods.empty() || !PushSerializedLua(L, sessionMods) || !lua_istable(L, -1)) {
     lua_settop(L, top);
-    SetActiveMods(st, modUids_);
+    std::vector<std::string> all = modUids_;
+    all.insert(all.end(), extraModUids.begin(), extraModUids.end());
+    SetActiveMods(st, all);
     return;
   }
   // The mounted mods (hook folders) come from the uid list: say so if it differs from the session.
@@ -1325,6 +1327,23 @@ void Sim::SetModsGlobal(ScriptState& st) {
   if (uids != modUids_)
     Logf(LogLevel::Warning, "moho64: the session's %zu mods differ from the %zu mounted mods", uids.size(),
          modUids_.size());
+  if (!extraModUids.empty()) {  // --extra-mods: each found mod's table after the session's, in the file's order
+    const int session = lua_gettop(L);
+    int n = static_cast<int>(uids.size());
+    SetActiveMods(st, extraModUids);  // (sets __active_mods to the extra mods alone; replaced below)
+    lua_getglobal(L, "__active_mods");
+    for (size_t i = 0; i < extraModUids.size(); ++i) {
+      lua_rawgeti(L, -1, static_cast<int>(i) + 1);
+      if (lua_istable(L, -1)) {
+        lua_rawseti(L, session, ++n);
+        Logf(LogLevel::Info, "moho64: --extra-mods: %s added after the session's mods", extraModUids[i].c_str());
+      } else {
+        lua_pop(L, 1);
+        Logf(LogLevel::Warning, "moho64: --extra-mods: %s is in no mounted mod_info.lua", extraModUids[i].c_str());
+      }
+    }
+    lua_pop(L, 1);
+  }
   lua_setglobal(L, "__active_mods");
 }
 

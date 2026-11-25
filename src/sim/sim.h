@@ -678,6 +678,9 @@ class Sim {
   // The session's mod list as the lobby sent it (a replay's serialized mods): becomes
   // __active_mods in the rules and sim states. Empty: built from the mod uids instead.
   std::string sessionMods;
+  // moho64 --extra-mods (a headless test): mod uids appended after sessionMods' list, so a replay can be played with a
+  // mod its game did not have (a fix mod). The game then is not the recorded one. Empty: the session's list alone.
+  std::vector<std::string> extraModUids;
   std::string recordSuffix;  // MOHO64_RECORD's file is <file><suffix> (moho64 --together: ".2" for the second copy)
   // The session's scenario info as it was launched (serialized Lua; what the interface's SessionGetScenarioInfo
   // returns). The scripts' own ScenarioInfo grows engine objects during the game and is not for handing out.

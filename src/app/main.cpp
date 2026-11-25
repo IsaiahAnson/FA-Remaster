@@ -1,7 +1,8 @@
 // moho64 -- milestone 1 host: mount the game data the way the original does, then run the
 // rules state (blueprint loading) or compile-check every script.
 //
-//   moho64 --init <init.lua> [--drive c=/host/dir] [--folder NAME=path] [--mods uids.txt] [--our-mods folder[;folder]]...
+//   moho64 --init <init.lua> [--drive c=/host/dir] [--folder NAME=path] [--mods uids.txt] [--extra-mods uids.txt]
+//          [--our-mods folder[;folder]]...
 //          [--log out.log] [--check-lua] [--rules] [--quiet]
 //          [--sim <replay> | --session <game configuration .lua> [--seed N]] [--ticks N] [--view] [--orders file] [--sim-lua file]
 //          [--twice | --together [--together-lag N] [--together-threads <n|cores>]] [--focus N]
@@ -85,6 +86,9 @@ void ShiftLayout(int rounds) {
 struct Options {
   std::string init;
   std::string modsFile;
+  // --extra-mods file: mod uids (one per line) appended to the session's own mod list (a replay's header wins over
+  // --mods: Sim::SetModsGlobal), so a replay can be played with a fix mod its game did not have. Testing only.
+  std::vector<std::string> extraMods;
   std::string logFile;
   std::map<std::string, std::string> folders;  // SHGetFolderPath answers
   bool checkLua = false;
@@ -638,6 +642,7 @@ int RunSession(const Options& o, Vfs& vfs, const std::vector<std::string>& hookD
   const std::string* data = stream_ ? stream_ : &none;
   Sim sim(&vfs, hookDirs, uids);
   sim.sessionMods = header->mods;
+  sim.extraModUids = o.extraMods;
   sim.recordSuffix = outSuffix;
   auto t0 = std::chrono::steady_clock::now();
   if (!sim.LoadRules()) return 1;
@@ -1868,6 +1873,14 @@ int main(int argc, char** argv) {
       size_t eq = v.find('=');
       if (eq != std::string::npos) o.folders[v.substr(0, eq)] = v.substr(eq + 1);
     } else if (a == "--mods") o.modsFile = next();
+    else if (a == "--extra-mods") {
+      std::ifstream f(next());
+      std::string line;
+      while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty() && line[0] != '#') o.extraMods.push_back(line);
+      }
+    }
     else if (a == "--log") o.logFile = next();
     else if (a == "--check-lua") o.checkLua = true;
     else if (a == "--rules") o.rules = true;

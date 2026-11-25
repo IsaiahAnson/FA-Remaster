@@ -2,7 +2,7 @@
 2026-11-09_10-54-21) played headless by build-zig/moho64.exe, with its log, per-beat fingerprint and timing.
 docs/benchmarks.md section H1 has the numbers.
 
-  heavy.py run NAME [--ticks N] [--env K=V]... [--mods-file FILE] [--no-profile] [--force]
+  heavy.py run NAME [--ticks N] [--env K=V]... [--mods-file FILE] [--extra-mods-file FILE] [--no-profile] [--force]
   heavy.py compare NAME_A NAME_B
   heavy.py table NAME
 
@@ -120,6 +120,8 @@ def run(args):
 
     command = [str(MOHO), '--init', str(init), '--mods', str(args.mods_file), '--our-mods', str(OUR_MODS),
                '--sim', str(REPLAY), '--log', str(log), '--ticks', str(args.ticks or WHOLE_REPLAY_TICKS)]
+    if args.extra_mods_file:
+        command += ['--extra-mods', str(args.extra_mods_file)]
     env = {k: v for k, v in os.environ.items() if not k.startswith('MOHO64_')}  # only what this run asks for
     env.update(MOHO64_THREADS='16', MOHO64_FIXES='1', MOHO64_STATS='1', MOHO64_FINGERPRINT=str(fp))
     if not args.no_profile:
@@ -428,6 +430,9 @@ def main():
     p.add_argument('--ticks', type=int, help='stop after N ticks (default: the whole replay)')
     p.add_argument('--env', action='append', default=[], metavar='K=V', help='one more environment variable')
     p.add_argument('--mods-file', type=Path, default=UIDS, help='the mod uids, one per line')
+    p.add_argument('--extra-mods-file', type=Path, default=None,
+                   help="mod uids played in addition to the replay's own (moho64 --extra-mods; the replay header's "
+                        "mod list wins over --mods-file), e.g. a fix mod the game did not have")
     p.add_argument('--no-profile', action='store_true', help='without MOHO64_PROFILE and its Lua totals')
     p.add_argument('--force', action='store_true', help='replace a finished run of the same name')
     p.set_defaults(func=run)
