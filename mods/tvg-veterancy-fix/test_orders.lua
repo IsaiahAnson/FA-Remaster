@@ -8,7 +8,8 @@
 --
 -- <uids file>: without the fix, the one line 6a36be28-2424-44c9-9d39-2ac2cff84fff (TvG Havoc Veterancy lite); with it,
 -- that line and then 7d2f4c1e-3a56-4b8f-9e21-0c6d5a8b4f37 (the hooks follow the file's order, so the fix comes last).
--- Without the fix: the log has "attempt to perform arithmetic on field 'xp'" and the two health lines are equal.
+-- Without the fix: the log has "attempt to perform arithmetic on field `xp'" (Lua 5.0 quotes with a backtick, so grep
+-- the regex "field .xp.") and the two health lines are equal.
 -- With the fix: no such error, and "after" is below "before".
 --
 -- The UNTARGETABLE unit is the instigator: TvG gives the target's xp (its xpPerHp) to the instigator, and an
@@ -41,6 +42,7 @@ if not stormId or table.getn(armies) < 1 then
     LOG('tvgfix: cannot run: ' .. (stormId and 'no army' or 'no UNTARGETABLE unit blueprint'))
 else
     local armyA = armies[1]
+    -- In a one-army session both units share the army; Damage still applies (damage.cpp:179-187 skips only self-damage).
     local armyB = armies[2] or armies[1]
     local w, h = GetMapSize()
     local x, z = w / 2, h / 2
