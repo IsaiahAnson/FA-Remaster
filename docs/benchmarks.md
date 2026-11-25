@@ -118,6 +118,66 @@ The benchmarks:
 - M28 logs four script errors at the start: `IsM28AIPersonality` fails on the two civilian armies, which have no AI
   personality. The errors are M28's, and M28 carries on.
 
+## H1: the heavy modded replay (2026-11-24, 4ca72048, exe built 2026-11-09 06:12)
+
+The game the six late-game improvements are measured on: the owner's 2026-11-09 game on Seton's Clutch (SCMP_009),
+the owner and seven M28 AIx armies, 20 mods (Total Mayhem, BlackOps, TvG veterancy, AI-Uveso, our M28 variant and
+fix mods, and more). It was played in moho64ui under Lag Watch (session `2026-11-09_10-54-21`): 46,274 beats,
+69.5 ms of sim per beat on average, 4,395 units at tick 46200.
+
+- **The replay:** a copy of that game's `LastGame.SCFAReplay` (361,438 bytes) at
+  `%LOCALAPPDATA%\FA Remastered\lagwatch\replays\2026-11-09_heavy.SCFAReplay`.
+- **The mods:** `tools/bench/uids_heavy.txt`, the 20 uids in the replay's own order (another order makes moho64 warn
+  that the session's mods differ from the mounted ones).
+- **The late window:** tick 36000 to the end.
+
+**The runner:** `python tools/bench/heavy.py run NAME [--ticks N] [--env K=V]... [--mods-file FILE] [--no-profile]`
+writes `%LOCALAPPDATA%\FA Remastered\lagwatch\bench\NAME\` (game.log, stderr.txt, run.fp, luatotal.txt, init.lua,
+result.json). It launches, from the repository folder:
+
+    build-zig\moho64.exe --init <NAME>\init.lua --mods tools\bench\uids_heavy.txt --our-mods mods
+        --sim <the replay> --log <NAME>\game.log [--ticks N]
+
+with `MOHO64_THREADS=16 MOHO64_FIXES=1 MOHO64_STATS=1 MOHO64_FINGERPRINT=<NAME>\run.fp`, and unless `--no-profile`
+`MOHO64_PROFILE=1 MOHO64_PROFILE_HITCH=100 MOHO64_PROFILE_LUATOTAL=<NAME>\luatotal.txt`. Every other `MOHO64_`
+variable of the caller's environment is dropped.
+
+- **init.lua** is `speedtest/init_speedtest_faf.lua` (FAF's init, the owner's vault mods) and then the repository's
+  `mods/` folders mounted at `/mods/<folder>`, as moho64ui mounts them. moho64 mounts `--our-mods` only for
+  `--session`, not for a `--sim` replay: without these mounts the M28 variant is missing, its sim callback is
+  unknown ("No callback named: M28SharedArmiesCallback") and the game has 14 units at tick 600 where the live one
+  had 47.
+- **result.json:** `ticks`, `sim_seconds`, `ms_per_tick` from moho64's `moho64: timing:` line; `late_ms_per_tick`,
+  the runner's wall clock from the first stats tick (every 600th) at or after 36000 to the last one, per tick
+  between; `diverged_at`, the first `moho64 stats tick N: units U` whose U is more than 2% off the live log's
+  (null: none); `exe_commit`, HEAD and the exe's build time (moho64.exe records no commit of its own).
+- **The wall clock is read from run.fp, not from the log.** The log goes through a 4 KB buffer: a quiet run writes
+  ~1.2 KB per 600 ticks, so its stats lines reach the disk in clumps ~2000 ticks apart. A fingerprint line is ~570
+  bytes, so run.fp reaches the disk every ~7 ticks.
+- `heavy.py compare A B` runs `tools/twocopies.py --compare` on the two runs' run.fp (the beats both have): exit 0
+  and "identical N beats", or exit 1 and the first differing beat.
+
+**Smoke run** (`run smoke --ticks 3000`, profile on): 3,000 ticks, 50.26 s, 16.75 ms/tick, `diverged_at` null (units
+47 / 152 / 275 / 454 / 683 at ticks 600-3000, as live); 83 s in all with ~25 s of start-up; run.fp 3,003 lines. A
+second run of the same 3,000 ticks: `compare` says identical 3,001 beats.
+
+| Run | Ticks | ms/tick (all) | late ms/tick | diverged_at |
+|---|---|---|---|---|
+| base-a (`--no-profile`) | (pending) | (pending) | (pending) | (pending) |
+| base-b (`--no-profile`) | (pending) | (pending) | (pending) | (pending) |
+
+- **compare base-a base-b:** (pending)
+- **Noise** (the difference of the two late ms/tick, the bar every later change has to clear): (pending)
+
+**Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
+battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
+beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no
+session table for it (run_speedtest.py starts it with `/map`), so it ran through a marks file:
+`twocopies.py --marks <file> --ticks 6000 --out bench\speedtest-base`, the file's run line
+`cd /d <repo> && set "MOHO64_FIXES=0" && set "MOHO64_THREADS=1" && build-zig\moho64.exe --init
+<repo>/speedtest/init_speedtest_faf.lua /map /maps/fa_speedtest/fa_speedtest_scenario.lua /diff 2 --seed 1 --ticks
+6000`. The two copies: identical 1,507 beats.
+
 ## B3 and B8: first baselines (draft, 2026-10-21, main 533e7cc + the order-latency log)
 
 Measured on main 533e7cc in my worktree wt39, with two test-only additions (`fix_profile_order_latency_on_533e7cc.patch`,
