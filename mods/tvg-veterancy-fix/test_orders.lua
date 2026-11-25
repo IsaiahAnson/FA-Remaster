@@ -1,10 +1,14 @@
 -- tvg-veterancy-fix check, for moho64 --sim-lua (run once in the sim state after the ticks; LOG lines go to --log).
--- From the repository's parent folder (the lab), with an init that mounts the FAF game, the vault's mods (TvG) and this
--- repository's mods/ at /mods/<folder> (as tools/bench/heavy.py's write_init builds it), and a game configuration
--- that moho64ui --session-out wrote:
+-- From the repository folder, with an init that mounts the FAF game, the vault's mods (TvG) and this repository's
+-- mods/ at /mods/<folder> (the init.lua tools/bench/heavy.py's write_init writes into each run's folder), on the
+-- speed test's map (/map: the mods are --mods alone; a --session table's own GameMods would win over --mods):
 --
---   fa-remaster/build-zig/moho64.exe --init <that init> --session <session table> --seed 1 --mods <uids file>
---       --ticks 10 --sim-lua fa-remaster/mods/tvg-veterancy-fix/test_orders.lua --log tvgfix.log
+--   MSYS_NO_PATHCONV=1 build-zig/moho64.exe --init <that init> /map /maps/fa_speedtest/fa_speedtest_scenario.lua
+--       /diff 2 --seed 1 --mods <uids file> --ticks 10 --quiet --sim-lua mods/tvg-veterancy-fix/test_orders.lua
+--       --log tvgfix.log
+--
+-- Checked 2026-11-25: without the fix the error is logged and health stays 155; with it, 155 -> 105. The error is
+-- caught in the engine's OnDamage call, so this chunk runs on to its last line either way.
 --
 -- <uids file>: without the fix, the one line 6a36be28-2424-44c9-9d39-2ac2cff84fff (TvG Havoc Veterancy lite); with it,
 -- that line and then 7d2f4c1e-3a56-4b8f-9e21-0c6d5a8b4f37 (the hooks follow the file's order, so the fix comes last).
