@@ -50,10 +50,10 @@ struct TotVal {
   std::string name;
 };
 
-// The Lua timer's counts of one kind of Lua state. Two: g_sim, the sim's state and its threads (lua_gpg_sameglobal
-// with the state InstallLuaTimer was given), counted on the sim's thread only (g_owner, AdoptSimThread); and g_ui,
-// every other state (the interface's, a loading thread's rules state), its time only; a sim registered as not timed
-// (g_skipMain: the replay timeline's scan) is in neither. Those run on more than one
+// The Lua timer's counts of one kind of Lua state. Two: g_sim, the sim's state and its threads (the global state,
+// lua_gpg_global, of the state InstallLuaTimer registered), counted on the sim's thread only (g_owner,
+// AdoptSimThread); and g_ui, every other state (the interface's, a loading thread's rules state), its time only; a
+// sim registered as not timed (g_skipG: the replay timeline's scan) is in neither. Those run on more than one
 // thread (the window's, the loading thread), so g_ui is one per thread and only its total is shared (g_uiNs).
 // (Until 2026-11-25 there was one set of counts, bound to the thread that made the Sim: in moho64ui the beats run on
 // another thread, so the sim's script time went uncounted, and the interface's NextSource / NextLabel and collections
@@ -80,8 +80,10 @@ struct State {
 State g_sim;
 thread_local State g_ui;
 std::atomic<long long> g_uiNs{0};  // every thread's g_ui: the outermost Lua time, in ns
-std::atomic<lua_State*> g_simMain{nullptr};
-std::atomic<lua_State*> g_skipMain{nullptr};  // a sim whose Lua is not timed at all (the replay timeline's scan)
+// The registered sims, by their global state (lua_gpg_global): only compared, never read through, as another thread
+// may close that state right after a hook loaded the key (~Sim forgets it first, then closes it).
+std::atomic<void*> g_simG{nullptr};   // the timed sim (the first registered while none is)
+std::atomic<void*> g_skipG{nullptr};  // a sim whose Lua is not timed at all (the replay timeline's scan)
 std::atomic<std::thread::id> g_owner;
 
 double g_secMs[kSecs] = {};  // the beat breakdown's engine sections (the sim's)
@@ -92,15 +94,15 @@ std::map<lua_State*, std::vector<std::pair<double, std::string>>> g_callStacks; 
 std::map<std::string, std::pair<double, int>> g_fnTime;  // per function: inclusive ms, calls
 
 bool IsSim(lua_State* L) {
-  lua_State* sim = g_simMain.load(std::memory_order_acquire);
-  return sim && (L == sim || lua_gpg_sameglobal(L, sim));
+  void* g = g_simG.load(std::memory_order_acquire);
+  return g && lua_gpg_global(L) == g;
 }
 // The counts a Lua call of L goes to: g_sim for the sim's state on the sim's thread, none for the sim's state on
 // another thread, this thread's g_ui for any other state.
 bool OnSimThread() { return std::this_thread::get_id() == g_owner.load(std::memory_order_relaxed); }
 bool IsSkipped(lua_State* L) {
-  lua_State* skip = g_skipMain.load(std::memory_order_acquire);
-  return skip && (L == skip || lua_gpg_sameglobal(L, skip));
+  void* g = g_skipG.load(std::memory_order_acquire);
+  return g && lua_gpg_global(L) == g;
 }
 State* Pick(lua_State* L) {
   if (!IsSim(L)) return IsSkipped(L) ? nullptr : &g_ui;
@@ -280,29 +282,36 @@ const char* SourceName(int s) {
   return s >= 0 && s < kSources ? names[s] : "?";
 }
 
-void InstallLuaTimer(lua_State* simMain, bool timed) {
-  if (!On() || !simMain) return;
-  if (!timed) {
-    g_skipMain.store(simMain, std::memory_order_release);
-    return;
+bool InstallLuaTimer(lua_State* simMain, bool timed) {
+  if (!On() || !simMain) return false;
+  void* g = lua_gpg_global(simMain);
+  void* none = nullptr;
+  // First wins: a second sim started while one is timed (--together's other copy) is not taken, as the one timed
+  // may be inside a call right now (its depth would stay up and its counts be written from two threads).
+  if (timed && g_simG.compare_exchange_strong(none, g, std::memory_order_acq_rel)) {
+    g_owner.store(std::this_thread::get_id());  // (until the first beat's AdoptSimThread: the sim's loading)
+    lua_gpg_prof_enter = Enter;
+    lua_gpg_prof_exit = Exit;
+    return true;
   }
-  g_simMain.store(simMain, std::memory_order_release);
-  g_owner.store(std::this_thread::get_id());  // (until the first beat's AdoptSimThread: the sim's loading)
-  lua_gpg_prof_enter = Enter;
-  lua_gpg_prof_exit = Exit;
+  none = nullptr;
+  g_skipG.compare_exchange_strong(none, g, std::memory_order_acq_rel);  // (left out of the interface's sum too, if free)
+  return false;
 }
 
 void ForgetLuaState(lua_State* simMain) {
   if (!On() || !simMain) return;
-  lua_State* v = simMain;
-  g_simMain.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
-  v = simMain;
-  g_skipMain.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
+  void* g = lua_gpg_global(simMain);
+  void* v = g;
+  g_simG.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
+  v = g;
+  g_skipG.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
 }
 
+bool IsTimedSim(lua_State* simMain) { return On() && simMain && IsSim(simMain); }
+
 void AdoptSimThread(lua_State* simMain) {
-  if (On() && simMain && simMain == g_simMain.load(std::memory_order_acquire))
-    g_owner.store(std::this_thread::get_id());
+  if (IsTimedSim(simMain)) g_owner.store(std::this_thread::get_id());
 }
 
 void NextSource(lua_State* L, int s) {

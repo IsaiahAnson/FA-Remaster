@@ -243,7 +243,7 @@ LUA_API int   lua_getgcthreshold (lua_State *L);
 LUA_API int   lua_getgccount (lua_State *L);
 LUA_API unsigned int lua_getnextserial (lua_State *L);  /* moho64: objects with a serial made so far */
 LUA_API void  lua_gpg_skipserials (lua_State *L, unsigned int n);  /* moho64: n serials taken without objects */
-LUA_API int   lua_gpg_sameglobal (lua_State *a, lua_State *b);  /* moho64: 1 when both share a global state */
+LUA_API void *lua_gpg_global (lua_State *L);  /* moho64: L's global state as an opaque key (a state and its threads) */
 LUA_API void  lua_gpg_gcbytes (lua_State *L, size_t *inuse, size_t *threshold);  /* moho64: only reads */
 /* moho64 (lgcinc.c): the state's collector, chosen once right after lua_open: 0 classic (the default), 1 incremental.
 ** Returns 1 if the state now runs that collector. lua_gpg_gcstep: the collector's work at the end of a beat (the

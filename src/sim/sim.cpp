@@ -2180,7 +2180,7 @@ struct PhaseTimer {
                            "threads",     "entitypass",       "anim",     "projectiles", "recon",
                            "formations",  "killcleanup",      "advancecoords", "destroy+sync"};
   double total[kN] = {}, lua[kN] = {};        // since the last report
-  bool luaTimed = true;  // the sim's timedLua: false, its Lua is not counted (core/profile.h) and none is listed
+  bool luaTimed = true;  // prof::IsTimedSim: false, its Lua is not counted (core/profile.h; its Lua columns read 0)
   double beatMs[kN] = {}, beatLua[kN] = {};  // this beat's (MOHO64_PROFILE_HITCH)
   double runTotal[kN] = {}, runLua[kN] = {};  // the whole run
   double luaBetween = 0;                      // Lua between the ticks (the command stream, the host)
@@ -2251,6 +2251,9 @@ struct PhaseTimer {
     for (float x : v) sum += x;
     for (int i = 0; i < kN; ++i) luaSum += runLua[i];
     auto pct = [&](double p) { return v[std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size())))]; };
+    if (!luaTimed)  // (the same lines as a timed sim's, its Lua at 0, and no Lua sources, interface line or totals file)
+      fputs("profile: (this sim's Lua is not timed, its Lua columns read 0: the replay timeline's scan beside the "
+            "game, or the copy of --together started second)\n", stderr);
     fprintf(stderr, "profile: %zu ticks, tick time %.1f s: mean %.3f ms, p50 %.3f, p95 %.3f, p99 %.3f, max %.3f; %.1f ticks/s "
                     "(%.1f x game speed); Lua %.1f s = %.1f%% of the tick time (and %.2f s between ticks); peak working set %.0f MB\n",
             v.size(), sum / 1000.0, sum / static_cast<double>(v.size()), pct(0.50), pct(0.95), pct(0.99), v.back(),
@@ -2265,8 +2268,6 @@ struct PhaseTimer {
         fprintf(stderr, "profile: Lua source %-16s %8.2f s\n", prof::SourceName(s), prof::LuaMsTotal(s) / 1000.0);
       fprintf(stderr, "profile: interface Lua %.2f s\n", prof::InterfaceLuaMs() / 1000.0);  // (every other state's)
       prof::DumpLuaTotals();
-    } else {
-      fputs("profile: (this sim's Lua is not timed: the replay timeline's scan beside the game)\n", stderr);
     }
     if (parallel) fputs(parallel->Summary(sum).c_str(), stderr);  // (the parallel stages, core/workers.h; empty when none ran)
   }
@@ -2768,7 +2769,7 @@ void Sim::Tick() {
   if (!phaseTimer) {
     phaseTimer = std::make_shared<PhaseTimer>();
     phaseTimer->parallel = workers_->Stats();  // (shared: the timer reports when it goes, after the pool)
-    phaseTimer->luaTimed = timedLua;
+    phaseTimer->luaTimed = prof::IsTimedSim(state_ ? state_->L() : nullptr);
     MOHO_THREAD_NAME("sim");
   }
   PhaseTimer& phases = *phaseTimer;

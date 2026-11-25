@@ -52,11 +52,14 @@ enum Source : int {
 };
 const char* SourceName(int s);
 
-// Sets the Lua hooks and registers the sim's main state (its threads are the sim's too; the last one registered is
-// the one timed). The calling thread is the one measured until the first AdoptSimThread. timed false: that sim's
-// states are left out of every count (the replay timeline's scan, sim/moments.cpp, plays a second sim beside it).
-void InstallLuaTimer(lua_State* simMain, bool timed = true);
-void ForgetLuaState(lua_State* simMain);  // the sim goes (~Sim): its registration is dropped, if it is still its
+// Sets the Lua hooks and registers the sim's main state (its threads are the sim's too), by its global state. The
+// first sim registered while none is timed is the one timed (with --together, the copy started first); true when
+// this one is. The calling thread is the one measured until the first AdoptSimThread. timed false, or another sim
+// already timed: that sim's states are left out of every count while the one slot for those is free (the replay
+// timeline's scan, sim/moments.cpp, plays a second sim beside the game), else counted with the interface's.
+bool InstallLuaTimer(lua_State* simMain, bool timed = true);
+void ForgetLuaState(lua_State* simMain);  // the sim goes (~Sim, before its state closes): its registration is dropped
+bool IsTimedSim(lua_State* simMain);  // simMain's sim is the one timed (MOHO64_PROFILE on)
 // The calling thread is the one whose sim Lua is measured (Sim::Tick, every beat), when simMain is the timed sim's.
 // The calls below that read or clear the sim's counts (TakeLuaMs, ResetLuaTotals, Depth, AddCall, TakeBeatReport)
 // do nothing (0, empty) on another thread: another sim's beats.

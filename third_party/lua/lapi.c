@@ -1163,10 +1163,11 @@ LUA_API unsigned int lua_getnextserial (lua_State *L) {
   return G(L)->nextserial;
 }
 
-/* moho64: 1 when a and b share a global state (a state and its threads), else 0. Only reads (the profiler,
-** src/core/profile.cpp: the sim's Lua timed apart from the interface's). */
-LUA_API int lua_gpg_sameglobal (lua_State *a, lua_State *b) {
-  return G(a) == G(b);
+/* moho64: L's global state, as an opaque key: the same for a state and all its threads. Only reads L (the profiler,
+** src/core/profile.cpp: the sim's Lua timed apart from the interface's, by comparing keys, so it never reads a
+** registered state that another thread may have closed). */
+LUA_API void *lua_gpg_global (lua_State *L) {
+  return G(L);
 }
 
 /* moho64: the next n serials taken without objects: a host that leaves out objects it made before (an effect nothing
