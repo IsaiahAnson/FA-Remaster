@@ -18,7 +18,7 @@ Same sources and flags as CMakeLists.txt (C++20, -ffp-contract=off -fno-fast-mat
 static link on Windows). Incremental: an object is rebuilt when its source or any header under src/ or
 third_party/ is newer (headers are not tracked per file: touching one header rebuilds everything).
 """
-import argparse, concurrent.futures as cf, glob, os, subprocess, sys
+import argparse, concurrent.futures as cf, glob, os, platform, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # The profiler build's settings (--tracy; docs/profiling.md), the same for every file of the program: Tracy's client
@@ -34,13 +34,24 @@ def zig(*args):
 
 def git_commit(root):
     """The tree's short commit, "+dirty" when tracked files differ from it ("unknown" without git): the program logs it
-    at its start as "moho64: build <commit>" (MOHO64_GIT_COMMIT). ui/build_ui.py does the same."""
+    at its start as "moho64: build <commit>" (MOHO64_GIT_COMMIT). ui/build_ui.py imports this one."""
     try:
         rev = subprocess.run(["git", "-C", root, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", root, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
         return rev + ("+dirty" if dirty else "")
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
+
+
+def cpu_flags(target):
+    """-mcpu=x86_64_v2 (upstream 2f358a5b): SSE4.2 and POPCNT, every x86-64 processor since about 2009 (README); for
+    an x86-64 target only (`target` None: this machine), so that e.g. --target aarch64-macos still builds.
+    ui/build_ui.py imports this one."""
+    if target:
+        x86 = target.split("-")[0] == "x86_64"
+    else:
+        x86 = platform.machine().lower() in ("x86_64", "amd64")
+    return ["-mcpu=x86_64_v2"] if x86 else []
 
 
 def main():
@@ -61,8 +72,7 @@ def main():
     windows = (target or "").find("windows") >= 0 or (target is None and os.name == "nt")
     tflag = ["-target", target] if target else []
     os.makedirs(os.path.join(a.out, "obj"), exist_ok=True)
-    # -mcpu=x86_64_v2 (upstream 2f358a5b): SSE4.2 and POPCNT, every x86-64 processor since about 2009 (README)
-    common = ["-O2", "-ffp-contract=off", "-fno-fast-math", "-mcpu=x86_64_v2"] + ([] if a.no_debug else ["-g"])
+    common = ["-O2", "-ffp-contract=off", "-fno-fast-math"] + cpu_flags(target) + ([] if a.no_debug else ["-g"])
     lua_inc = ["-I", os.path.join(ROOT, "third_party", "lua")]
     zlib_inc = ["-I", os.path.join(ROOT, "third_party", "zlib")]
     mi_inc = ["-I", os.path.join(ROOT, "third_party", "mimalloc", "include")]
@@ -96,7 +106,7 @@ def main():
     commit_define = '-DMOHO64_GIT_COMMIT="' + git_commit(ROOT) + '"'
     add(os.path.join(ROOT, "src", "app", "main.cpp"), netflags + [commit_define], True)
     stamped = {jobs[-1][1]: commit_define}  # object -> the define it was compiled with (in <object>.commit)
-    # the program's own new and delete on mimalloc (src/app/new_delete.cpp; this program only)
+    # the program's own new and delete on mimalloc (src/app/new_delete.cpp; this program; ui/build_ui.py adds it to moho64ui too)
     add(os.path.join(ROOT, "src", "app", "new_delete.cpp"), cxxflags + mi_inc + ["-DMOHO64_MIMALLOC=1"], True)
 
     newest_header = max(os.path.getmtime(h) for pat in ("src/**/*.h", "src/**/*.inc", "third_party/**/*.h", "ui/net/*.h")

@@ -88,7 +88,9 @@ struct Options {
   std::string modsFile;
   // --extra-mods file: mod uids (one per line) appended to the session's own mod list (a replay's header wins over
   // --mods: Sim::SetModsGlobal), so a replay can be played with a fix mod its game did not have. Testing only.
+  // A uid already in the session's list is dropped there. The extras' `requires` are not checked.
   std::vector<std::string> extraMods;
+  std::string extraModsWarning;  // (the file could not be opened or held no uid: logged once the log is open)
   std::string logFile;
   std::map<std::string, std::string> folders;  // SHGetFolderPath answers
   bool checkLua = false;
@@ -1874,12 +1876,16 @@ int main(int argc, char** argv) {
       if (eq != std::string::npos) o.folders[v.substr(0, eq)] = v.substr(eq + 1);
     } else if (a == "--mods") o.modsFile = next();
     else if (a == "--extra-mods") {
-      std::ifstream f(next());
+      std::string path = next();
+      std::ifstream f(path);
       std::string line;
+      size_t before = o.extraMods.size();
       while (std::getline(f, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (!line.empty() && line[0] != '#') o.extraMods.push_back(line);
       }
+      if (!f.is_open()) o.extraModsWarning = "moho64: --extra-mods: cannot open " + path;
+      else if (o.extraMods.size() == before) o.extraModsWarning = "moho64: --extra-mods: no mod uid in " + path;
     }
     else if (a == "--log") o.logFile = next();
     else if (a == "--check-lua") o.checkLua = true;
@@ -1965,6 +1971,7 @@ int main(int argc, char** argv) {
   if (!o.logFile.empty()) LogOpenFile(o.logFile);
   if (o.quiet) LogSetEcho(false);
   Logf(LogLevel::Info, "moho64: build %s", MOHO64_GIT_COMMIT);  // (tools/build_zig.py: the commit, "+dirty" with changes)
+  if (!o.extraModsWarning.empty()) Logf(LogLevel::Warning, "%s", o.extraModsWarning.c_str());
   InstallCrashHandler();  // a crash writes its place and stack to the log (core/crash.h)
   if (o.init.empty()) {
     std::fprintf(stderr, "usage: moho64 --init <init.lua> [--drive c=/dir] [--mods uids.txt] [--check-lua] [--rules]\n");

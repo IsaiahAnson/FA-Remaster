@@ -1304,10 +1304,24 @@ bool Sim::RunString(const std::string& code, const std::string& chunkName) {
 void Sim::SetModsGlobal(ScriptState& st) {
   lua_State* L = st.L();
   int top = lua_gettop(L);
+  // --extra-mods: a uid already in `have` is dropped (one line); the rest, in the file's order
+  auto newExtras = [&](const std::vector<std::string>& have) {
+    std::vector<std::string> out;
+    for (const std::string& uid : extraModUids) {
+      bool dup = false;
+      for (const std::string& h : have) dup = dup || hostfs::ToLower(h) == hostfs::ToLower(uid);
+      if (dup) Logf(LogLevel::Info, "moho64: --extra-mods: %s is already in the session's mods; dropped", uid.c_str());
+      else out.push_back(uid);
+    }
+    return out;
+  };
   if (sessionMods.empty() || !PushSerializedLua(L, sessionMods) || !lua_istable(L, -1)) {
     lua_settop(L, top);
     std::vector<std::string> all = modUids_;
-    all.insert(all.end(), extraModUids.begin(), extraModUids.end());
+    if (!extraModUids.empty()) {
+      std::vector<std::string> extras = newExtras(modUids_);
+      all.insert(all.end(), extras.begin(), extras.end());
+    }
     SetActiveMods(st, all);
     return;
   }
@@ -1327,19 +1341,20 @@ void Sim::SetModsGlobal(ScriptState& st) {
   if (uids != modUids_)
     Logf(LogLevel::Warning, "moho64: the session's %zu mods differ from the %zu mounted mods", uids.size(),
          modUids_.size());
-  if (!extraModUids.empty()) {  // --extra-mods: each found mod's table after the session's, in the file's order
+  std::vector<std::string> extras = extraModUids.empty() ? extraModUids : newExtras(uids);
+  if (!extras.empty()) {  // --extra-mods: each found mod's table after the session's, in the file's order
     const int session = lua_gettop(L);
     int n = static_cast<int>(uids.size());
-    SetActiveMods(st, extraModUids);  // (sets __active_mods to the extra mods alone; replaced below)
+    SetActiveMods(st, extras);  // (sets __active_mods to the extra mods alone; replaced below)
     lua_getglobal(L, "__active_mods");
-    for (size_t i = 0; i < extraModUids.size(); ++i) {
+    for (size_t i = 0; i < extras.size(); ++i) {
       lua_rawgeti(L, -1, static_cast<int>(i) + 1);
       if (lua_istable(L, -1)) {
         lua_rawseti(L, session, ++n);
-        Logf(LogLevel::Info, "moho64: --extra-mods: %s added after the session's mods", extraModUids[i].c_str());
+        Logf(LogLevel::Info, "moho64: --extra-mods: %s added after the session's mods", extras[i].c_str());
       } else {
         lua_pop(L, 1);
-        Logf(LogLevel::Warning, "moho64: --extra-mods: %s is in no mounted mod_info.lua", extraModUids[i].c_str());
+        Logf(LogLevel::Warning, "moho64: --extra-mods: %s is in no mounted mod_info.lua", extras[i].c_str());
       }
     }
     lua_pop(L, 1);

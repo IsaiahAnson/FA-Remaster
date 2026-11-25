@@ -57,6 +57,11 @@ class SimFrames {
   // BeatViewsFor knows a simulation by its address and tick, so ForgetBeatViews must run before a new game's simulation
   // (which may sit where the last one did) is asked about: WorldPicture::GameStarted calls it, before that game's first
   // Beat and before the session hands its picture out.
+  // BeatViews() reads the published buffer without the lock: safe only because no Beat can run while a reader holds
+  // the views. GameSession (ui/app/game_session.cpp) guarantees it: DecideBeatSounds reads them on the beat's own thread
+  // right after Beat (or, from PlayBeatSounds, on the main thread with no beat running); RefreshUserUnits reaches the
+  // sim through LiveSim, which waits for a running beat; and only the main thread starts the next beat
+  // (GameSession::StartBeatOnThread), never while one of those reads is under way.
   const std::vector<moho::UnitView>& BeatViews() const;
   bool BeatViewsFor(const moho::Sim& sim) const;
   void ForgetBeatViews();

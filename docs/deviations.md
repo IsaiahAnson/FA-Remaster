@@ -391,9 +391,10 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   Two switches, read at start-up, **both on by default**:
   - `MOHO64_GC_BEHINDCAP=<percent of the ceiling>` (default `75`, kept within 0..100; `0` switches it off): the
     marking is also behind from that share of the ceiling, and a cycle starts there, so the catch-up (4 x `maxstep` a
-    beat) comes before the emergency. A cycle that leaves that share of the ceiling or more alive raises the ceiling
-    to twice what is alive (as the emergency does after its finish), so that the collector does not start a cycle and
-    run behind on every beat from then on; the log says `moho64 gc: ceiling raised: ...`.
+    beat) comes before the emergency. A cycle that leaves half that share or more alive raises the ceiling to
+    alive x 200 / the percent (never lower), so that the cap sits at twice what is alive and the collector does not
+    start its cycles almost at once and run behind on most beats from then on; the log says
+    `moho64 gc: ceiling raised: ...`.
   - `MOHO64_GC_SCRIPTFULL=hurry` (the default; `now` switches it off: the cycle on the spot, as before): a script's
     `collectgarbage()` sets "behind until this cycle ends" (and starts a cycle) and returns. Called while the cycle
     is already sweeping, the hurry ends with that sweep. It acts on every incremental state, the interface's Lua too,
@@ -406,18 +407,20 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   MOHO64_GC_SCRIPTFULL=now` the collector does exactly what it did before (the log line is the only addition, and only
   at such an event).
 - **Tested** (the heavy replay, 2026-11-25):
-  - The whole replay (46,498 beats) with both on: identical to batch 117's run, no finish at once, objects at most
-    50.7 M at the stats lines (66.1 M without), true heap at tick 46,200 5.4 GB (10.1 GB), late window 87.60 ms a
-    tick (87.83), longest collector step 189 ms.
+  - The whole replay with both on: full-length figures: see the head run below. (To be filled from the head's
+    full-length run; the earlier figures were from a binary before the ceiling raise.)
   - First 12,000 ticks with `MOHO64_GC_CEILING=9000000` (to reach the ceiling in a short run): with the cap off two
     `ceiling` finishes, 302 and 444 ms, at ticks 10,862 and 11,573; with the cap at 75 none, longest beat-end step
     30 ms. Identical to batch 117's run on all 12,001 beats either way.
   - Defaults on (75, hurry), first 12,000 ticks: identical to batch 117's run on all 12,001 beats, no `moho64 gc:`
     line. Both switches off (`0`, `now`), 6,000 ticks: identical, no line. `MOHO64_GC_VERIFY=1` with the defaults,
     6,000 ticks: no failures, identical. Speedtest fingerprint identical to its base.
-  - Ceiling raise, `MOHO64_GC_CEILING=2000000`, 12,000 ticks: one raise at tick 8,689 (alive 1,500,898, ceiling now
-    3,001,796); afterwards no beat-after-beat catch-up (mean beat-end step 2.3 ms, 146 beats over 20 ms, longest 57 ms,
-    against about 30 ms on every beat when stuck). Identical to batch 117's run on all 12,001 beats.
+  - Ceiling raise (at half the cap), `MOHO64_GC_CEILING=2000000`, 12,000 ticks: the first raise at the loading's end
+    (alive 1,352,081, ceiling now 3,605,549, the cap then 2,704,162), then one each time what is alive grew past half
+    the cap (12 more, the last at tick 11,955: alive 1,846,539, ceiling 4,924,104); one `ceiling` finish, at tick 21,
+    none after. Mean beat-end step 0.87 ms, 71 beats over 20 ms, longest 39 ms, 45 cycles (the raise at the cap
+    itself: 2.35 ms, 146, 57 ms, 111 cycles; about 30 ms on every beat when stuck). Identical to batch 117's run on
+    all 12,001 beats.
   - `hurry` is checked with `tools/bench/gc_hurry_check.lua` only (no script of the replay calls `collectgarbage()`
     in those ticks).
 

@@ -101,8 +101,9 @@ replays, B1 and b8 give main's fingerprints (section 6).
   advancecoords, destroy+sync. A paused beat is the zone "paused beat".
 - **Inside the stages:** "path tables: background build", "AI threat map", "AI unit index", "path queues" with a
   "path search" per search step, "path searches ahead", "path searches: prepare", "path search (now)",
-  "path grid made" (its footprint as text), "FindPath (grid)", "recon: blips and intel", "effects", "effects: end of beat",
-  "Lua collector: the beat's step", and "Lua collector" for every collection or incremental step wherever it runs.
+  "path grid made" (its footprint as text), "FindPath (grid)", "recon: blips and intel", "effects",
+  "effects: end of beat", "Lua collector: the beat's step", and "Lua collector" for every collection or incremental
+  step wherever it runs.
 - **The pool** (`core/workers.h`): every parallel stage call is "parallel <stage>" on the sim's thread, each chunk
   "<stage>" on the thread that ran it; the workers are named "worker 1".. in the timeline.
 - **Script threads:** every resume is a zone named by the thread's function, "AI thread <file>:<line>" (red) for AI
@@ -283,8 +284,12 @@ incremental state (the interface's) writes it to stderr, without the tick:
 
     moho64 gc: cycle finished at once: cause <ceiling|script|due>, objects <n>, ceiling <n>, catch-up at <n>, <ms> ms[, by <source>:<line>][, tick <t>]
 
-- `ceiling`: the object count reached `MOHO64_GC_CEILING` (default 64 M), mid-beat, at the next allocation's check;
-  the next one is at twice the count. (The loading's own doublings, before the first beat, are not logged.)
+So with every switch unset the logs are not quite unchanged: these `moho64 gc:` lines (and the raise line below) come
+at their events, and every run of either program logs `moho64: build <commit>` at its start.
+
+- `ceiling`: the object count reached `MOHO64_GC_CEILING` (default 64 M), mid-beat, at the next allocation's check.
+  The ceiling then moves only if the cycle's end raises it (below) or the count after the finish is still at or above
+  it (then twice that count). (The loading's own doublings, before the first beat, are not logged.)
 - `script`: `collectgarbage()` with `MOHO64_GC_SCRIPTFULL=now`, or one without a Lua caller (a host's call, or
   `pcall(collectgarbage)`, whose caller is `pcall`); `by` names the calling script's file and line, if any. A host's
   call before the state's first step (the interface state's collection while a game loads) is not logged: it is no
@@ -293,17 +298,18 @@ incremental state (the interface's) writes it to stderr, without the tick:
 - `objects`: the count when the finish began; `catch-up at`: where the marking counted as behind; `ms`: the finish's
   wall time; `tick`: the beat's.
 
-With the cap on, a cycle that leaves its share of the ceiling or more alive raises the ceiling to twice what is alive
-(otherwise every later cycle would start at once and run behind on every beat), with one line:
+With the cap on, a cycle that leaves half the cap or more alive (the cap: `MOHO64_GC_BEHINDCAP` % of the ceiling)
+raises the ceiling to alive x 200 / `MOHO64_GC_BEHINDCAP`, so that the cap sits at twice what is alive (otherwise the
+later cycles would start almost at once and run behind on most beats); never lower, and one line:
 
-    moho64 gc: ceiling raised: alive after the cycle <n>, at or above <cap>% of the ceiling <old>; ceiling now <new>[, tick <t>]
+    moho64 gc: ceiling raised: alive after the cycle <n>, at or above half the cap (<cap>% of the ceiling <old>); ceiling now <new>[, tick <t>]
 
 The switches (environment, read at start-up; docs/deviations.md 14):
 
 | Switch | Default | Effect | Off |
 | --- | --- | --- | --- |
-| `MOHO64_GC_BEHINDCAP=<percent>` | `75` | Behind (4 x `MOHO64_GC_MAXSTEP` a beat) from that share of the ceiling too, when lower than `MOHO64_GC_HARD`'s; a cycle also starts there; the ceiling follows a heap that stays above it. Kept within 0..100. | `0` |
-| `MOHO64_GC_SCRIPTFULL=hurry\|now` | `hurry` | A script's `collectgarbage()` makes the running (or a new) cycle behind until it ends, and returns at once (called during the sweep: until that sweep ends). Every incremental state, the interface's too. | `now` |
+| `MOHO64_GC_BEHINDCAP=<percent>` | `75` | Behind (4 x `MOHO64_GC_MAXSTEP` a beat) from that share of the ceiling too, when lower than `MOHO64_GC_HARD`'s; a cycle also starts there; the ceiling follows a heap that stays at half of it or more. Kept within 0..100. | `0` |
+| `MOHO64_GC_SCRIPTFULL=hurry\|now` | `hurry` | A script's `collectgarbage()` makes the running (or a new) cycle behind until it ends, and returns at once (called during the sweep: until that sweep ends). Every incremental state, the interface's too. Any case; `off` and `0` are `now`; another value keeps `hurry`, with one warning line on stderr. | `now` |
 
 To see a `ceiling` finish on a run that does not reach 64 M objects, lower the ceiling (`MOHO64_GC_CEILING=<n>`) to
 below the count the run reaches (`MOHO64_STATS=1`'s "incremental collector: objects" lines), with the cap off.

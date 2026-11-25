@@ -29,6 +29,8 @@ import argparse, concurrent.futures as cf, glob, os, subprocess, sys
 
 UI = os.path.abspath(os.path.dirname(__file__))
 ROOT = os.path.dirname(UI)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from build_zig import cpu_flags, git_commit  # (one commit label and one cpu flag for both programs of a tree)
 
 
 def zig(*args):
@@ -56,8 +58,7 @@ def main():
     tflag = ["-target", target] if target else []
     sdl = (a.sdl or not windows) and not a.headless
     os.makedirs(os.path.join(a.out, "obj"), exist_ok=True)
-    # -mcpu=x86_64_v2 (upstream 2f358a5b): SSE4.2 and POPCNT, every x86-64 processor since about 2009 (README)
-    common = ["-O2", "-ffp-contract=off", "-fno-fast-math", "-mcpu=x86_64_v2"] + ([] if a.no_debug else ["-g"])
+    common = ["-O2", "-ffp-contract=off", "-fno-fast-math"] + cpu_flags(target) + ([] if a.no_debug else ["-g"])
     # The profiler build (--tracy): tools/build_zig.py's TRACY_DEFINES on EVERY file (C and C++, Lua's VM and the
     # shared src/ files included: the settings change Tracy's types' layout), Tracy's headers, its client once below.
     if a.tracy:
@@ -109,12 +110,7 @@ def main():
         add(os.path.join(ROOT, "third_party", "tracy", "TracyClient.cpp"), ["-std=c++20", "-w"], True)
     # The commit as tools/build_zig.py writes it ("moho64: build <commit>" at the start): to ui/app/main.cpp only, which
     # compiles again when it changes (its stamp below).
-    try:
-        rev = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
-        commit_define = '-DMOHO64_GIT_COMMIT="' + rev + ("+dirty" if dirty else "") + '"'
-    except (OSError, subprocess.CalledProcessError):
-        commit_define = '-DMOHO64_GIT_COMMIT="unknown"'
+    commit_define = '-DMOHO64_GIT_COMMIT="' + git_commit(ROOT) + '"'
     main_cpp = os.path.join(UI, "app", "main.cpp")
     stamped = {}  # object -> the define it was compiled with (in <object>.commit)
     for f in sorted(glob.glob(os.path.join(UI, "**", "*.cpp"), recursive=True)):
