@@ -8,9 +8,9 @@
 // are membership tests; the maps keyed by a blueprint pointer are only looked up; Lua hashes its own objects by serial.
 // tools/twocopies.py's MOHO64_LAYOUT_SHIFT (main.cpp ShiftLayout) is the test that keeps it so.
 //
-// Only in the engine's program (moho64; tools/build_zig.py and CMakeLists.txt add this file to it alone): the
-// viewer's and the interface's builds, which compile src/core, src/script and src/sim themselves, keep the C
-// runtime's new and delete unless they add it too.
+// In the engine's program (moho64; tools/build_zig.py and CMakeLists.txt) and the game's (moho64ui; ui/build_ui.py,
+// since 2026-11-25: docs/benchmarks.md H1). The viewer's build, which compiles src/core, src/script and src/sim itself,
+// keeps the C runtime's new and delete unless it adds this file too.
 #if MOHO64_MIMALLOC
 #include <mimalloc-new-delete.h>
 #endif

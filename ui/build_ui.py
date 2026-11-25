@@ -102,6 +102,9 @@ def main():
     for d in ("core", "script", "sim", "ai"):
         for f in sorted(glob.glob(os.path.join(ROOT, "src", d, "*.cpp"))):
             add(f, cxxflags, True)
+    # the program's own new and delete on mimalloc too (src/app/new_delete.cpp, as tools/build_zig.py does for moho64;
+    # measured 2026-11-25, docs/benchmarks.md H1: the beat's picture update ~1 ms lower, frame p95 ~5 ms lower)
+    add(os.path.join(ROOT, "src", "app", "new_delete.cpp"), cxxflags + mi_inc + ["-DMOHO64_MIMALLOC=1"], True)
     if a.tracy:  # Tracy's client, unchanged (third_party/tracy), once
         add(os.path.join(ROOT, "third_party", "tracy", "TracyClient.cpp"), ["-std=c++20", "-w"], True)
     # The commit as tools/build_zig.py writes it ("moho64: build <commit>" at the start): to ui/app/main.cpp only, which

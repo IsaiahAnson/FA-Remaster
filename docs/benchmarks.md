@@ -257,13 +257,27 @@ times (65.74 ms/tick, late 79.91; Lua heap 3.3 GB at tick 36,000) are not a spee
 run, `tvgfix`, passed the fix through `--mods-file` and was identical to `b117` with every error still there: in
 replay playback the replay header's mod list wins over `--mods`.
 
-**2c dropped: no measurable change** (mimalloc's new and delete in `moho64ui.exe`, 2026-11-25, exe of `e852eb72`).
-Windowed Lag Watch runs of this replay to tick 12,000, sim beat time (the game.log `beat N on its thread` `sim` ms)
-averaged over beats 6000-12000: baselines `mi5-base-a` 40.67 and `mi5-base-b` 40.87 ms (noise 0.19), mimalloc `mi5-mi`
-41.20 ms, so no gain. Peak working set (psutil `peak_wset`): 13,923 and 14,288 MB, mimalloc 14,196 MB, inside the
-baselines' 365 MB spread. All three are identical to `b117-short` over 12,001 beats. The one mimalloc run's picture
-update was 1.0 ms/beat lower (8.35 against 9.36 and 9.38) and its frame-to-frame p95 45.9 ms (52.4, 53.3): one run, not
-retested.
+**2c kept: mimalloc's new and delete in `moho64ui.exe` too** (2026-11-25, runs in `lagwatch\mi5-*`). Five windowed
+Lag Watch runs of this replay to tick 12,000, in the order A, B, mimalloc 1, mimalloc 2, C. Figures are sim beat ms and
+picture-update ms per beat (the game.log `beat N on its thread` line, averaged over beats 6000-12000), then frame-to-frame
+p95 ms (summary.md, whole run):
+
+| run | sim beat ms | picture ms/beat | frame p95 ms | peak working set MB |
+|---|---|---|---|---|
+| baseline A | 40.67 | 9.36 | 52.40 | 13,923 |
+| baseline B | 40.87 | 9.38 | 53.33 | 14,288 |
+| baseline C | 39.43 | 9.01 | 50.96 | 14,365 |
+| mimalloc 1 | 41.20 | 8.35 | 45.93 | 14,196 |
+| mimalloc 2 | 40.53 | 7.99 | 46.06 | 14,240 |
+
+- Both mimalloc runs beat every baseline on frame p95 by at least 4.9 ms, and on the picture update.
+- Their sim beat time is +0.87 and +0.20 ms against the baselines' mean of 40.33. That is inside the baselines' own
+  1.44 ms spread.
+- Peak working set (psutil `peak_wset`) is unchanged.
+- All five runs are identical to `b117-short` over 12,001 beats.
+- The `--mi-debug` build played a skirmish for 3,102 ticks and this replay to tick 6,000 (identical 6,008 beats), with
+  exit 0 and no mimalloc message.
+- Save and load were not tried: the engine cannot save yet.
 
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
