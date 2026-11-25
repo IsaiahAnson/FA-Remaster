@@ -1412,6 +1412,11 @@ bool Sim::Start(const ReplayHeader& replay) {
     bool incremental = fixes;
     if (const char* m = getenv("MOHO64_GC")) incremental = !std::strcmp(m, "incremental");
     lua_gpg_setgcmode(L, incremental ? 1 : 0);
+    // A cycle the collector finishes at once (the object ceiling, a script's collectgarbage(), MOHO64_GC_DUE) is one
+    // line in the game log, with the beat's tick (docs/profiling.md 8)
+    lua_gpg_setgclog(
+        L, [](void* host, const char* line) { Logf(LogLevel::Info, "%s, tick %u", line, static_cast<Sim*>(host)->tick()); },
+        this);
     // The atomic step's weak tables on the pool (lgcinc.c lua_gpg_setparfor): the mode check reads only, and each
     // table's clearing writes only its own slots and the strings it keeps (marked black with atomic byte operations),
     // so the result is the one of the single thread at any thread count. Chris's big-test game at 40-48 min: ~106,000

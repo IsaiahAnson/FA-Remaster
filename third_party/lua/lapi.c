@@ -1210,7 +1210,17 @@ LUA_API int lua_getgccount (lua_State *L) {
 LUA_API void lua_setgcthreshold (lua_State *L, int newthreshold) {
   lua_lock(L);
   if (G(L)->inc) {  /* moho64: collectgarbage() in an incremental state finishes the cycle now */
-    luaC_incfull(L);
+    /* the calling script's source and line, for the log (level 0 is collectgarbage itself; a host's call has no Lua
+    ** caller). Reads only. With MOHO64_GC_SCRIPTFULL=hurry a script's call hurries the cycle instead (lgcinc.c). */
+    lua_Debug ar;
+    char by[LUA_IDSIZE + 24];
+    int script = lua_getstack(L, 1, &ar) && lua_getinfo(L, "Sl", &ar) && strcmp(ar.what, "C") != 0;
+    if (script && luaC_inchurry(L)) {
+      lua_unlock(L);
+      return;
+    }
+    if (script) snprintf(by, sizeof by, "%s:%d", ar.short_src, ar.currentline);
+    luaC_incfull(L, script ? by : NULL);
     lua_unlock(L);
     return;
   }

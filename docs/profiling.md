@@ -273,3 +273,30 @@ during a load its steps. The plan:
   entitypass, anim, projectiles, recon, formations, killcleanup, advancecoords, destroy+sync), "Lua collector: the
   beat's step", and the load steps ("load: ..."). Headless: `MOHO64_LAYERS=1` logs the whole run's table at the end.
 - Proof: MP2 3000 beats with the overlay off and on, identical fingerprints; the profiler build the same hashes.
+
+## 8. The collector's whole-cycle finishes (2026-11-25)
+
+The incremental Lua collector (gc_design.md) runs a little at every beat's end; three things make it finish a whole
+cycle at once instead, which on a heavy late game is a freeze of a second or more. Each such finish writes one line to
+the game log, always on (the sim's state; another state's go to stderr), and nothing when none happens:
+
+    moho64 gc: cycle finished at once: cause <ceiling|script|due>, objects <n>, ceiling <n>, catch-up at <n>, <ms> ms[, by <source>:<line>], tick <t>
+
+- `ceiling`: the object count reached `MOHO64_GC_CEILING` (default 64 M), mid-beat, at the next allocation's check;
+  the next one is at twice the count. (The loading's own doublings, before the first beat, are not logged.)
+- `script`: a script's `collectgarbage()`; `by` names the calling script's file and line (none for a host's call).
+- `due`: `MOHO64_GC_DUE` (a check's tool).
+- `objects`: the count when the finish began; `catch-up at`: where the marking counted as behind; `ms`: the finish's
+  wall time; `tick`: the beat's.
+
+The switches (environment, read at start-up; docs/deviations.md 14):
+
+| Switch | Default | Effect |
+| --- | --- | --- |
+| `MOHO64_GC_BEHINDCAP=<percent>` | `0` (off) | Behind (4 x `MOHO64_GC_MAXSTEP` a beat) from that share of the ceiling too, when lower than `MOHO64_GC_HARD`'s; a cycle also starts there. `75` is the candidate. |
+| `MOHO64_GC_SCRIPTFULL=now\|hurry` | `now` | `hurry`: a script's `collectgarbage()` makes the running (or a new) cycle behind until it ends, and returns at once. |
+
+To see a `ceiling` finish on a run that does not reach 64 M objects, lower the ceiling (`MOHO64_GC_CEILING=<n>`) to
+below the count the run reaches (`MOHO64_STATS=1`'s "incremental collector: objects" lines).
+`tools/bench/gc_hurry_check.lua` (`moho64 ... --sim-lua tools/bench/gc_hurry_check.lua`) makes one script
+`collectgarbage()` after the ticks: a `script` line with `now`, none with `hurry`.

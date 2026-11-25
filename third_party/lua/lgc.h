@@ -44,7 +44,8 @@ void luaC_incbarrierf (lua_State *L, GCObject *o, GCObject *v);
 void luaC_linkupval (lua_State *L, GCObject *o);
 lu_byte luaC_newmark (lua_State *L, lu_byte classic);
 void luaC_incfree (lua_State *L);
-void luaC_incfull (lua_State *L);
+void luaC_incfull (lua_State *L, const char *by);  /* moho64: by = the calling script's "source:line" (the log) */
+int luaC_inchurry (lua_State *L);  /* moho64: MOHO64_GC_SCRIPTFULL=hurry: 1, the cycle hurried instead */
 void luaC_incdue (lua_State *L);
 int luaC_incroom (lua_State *L, lu_mem objects);  /* moho64: `objects' more new objects keep the emergency off */
 void luaC_incleave (lua_State *L);

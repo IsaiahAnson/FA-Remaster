@@ -379,6 +379,32 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   and no other script error ("Hooked /lua/effectutilitiesuef.lua"). FAF 3840's off-map shell still impacts below 0
   (tests/faf3840_rules.txt scene D, beat 138).
 
+### 14. The collector's whole-cycle finishes (2026-11-25; switches, off by default)
+
+- **What is broken:** the incremental collector (gc_design.md; on with the fixes) finishes a whole cycle at once in
+  three places, and on a heavy late game each is a freeze: the object ceiling's emergency (`MOHO64_GC_CEILING`,
+  64 M objects; the heavy replay's live game reached it and stopped 2.9 s), a script's `collectgarbage()`, and
+  `MOHO64_GC_DUE` (a check's tool only). The catch-up that should prevent the first ("behind" at `MOHO64_GC_HARD`,
+  600 % of the last estimate) starts above the ceiling once the estimate is past about 11 M objects.
+- **What we do** (`third_party/lua/lgcinc.c`, `lapi.c`): every finish at once logs one line, always (profiling.md 8).
+  Two switches, read at start-up, both **off by default** until the full heavy-replay runs show the same game:
+  - `MOHO64_GC_BEHINDCAP=<percent of the ceiling>` (default `0`, off; the candidate is `75`): the marking is also
+    behind from that share of the ceiling, and a cycle starts there, so the catch-up (4 x `maxstep` a beat) comes
+    before the emergency.
+  - `MOHO64_GC_SCRIPTFULL=hurry` (default `now`, the cycle on the spot as before): a script's `collectgarbage()` sets
+    "behind until this cycle ends" (and starts a cycle) and returns. A host's call (no Lua caller) and
+    `collectgarbage("count")`/`gcinfo` are untouched; a classic state never reaches this code.
+- **Why it is safe, what it changes:** only when the collector runs, never what it keeps: the atomic step still runs
+  only on a point beat. Weak entries can vanish at other beats than before, which hooks 7-10 make harmless to the sim's
+  own walks; a script that reads the heap's size (`gcinfo`) sees other numbers. With both switches at their defaults
+  the collector does exactly what it did (the log line is the only addition, and only at such an event).
+- **Tested** (the heavy replay's first 12,000 ticks, 2026-11-25): defaults, identical to batch 117's run on all beats
+  and no line; `MOHO64_GC_CEILING=9000000` (to reach the ceiling in a short run): two `ceiling` finishes, 302 and
+  444 ms, at ticks 10,862 and 11,573; the same with `MOHO64_GC_BEHINDCAP=75`: none, longest beat-end step 30 ms. Both
+  switches on at the default ceiling, and the lowered-ceiling runs, identical to batch 117's on all 12,001 beats;
+  `MOHO64_GC_VERIFY=1` with both on, 6,000 ticks, no failure. `hurry` checked with `tools/bench/gc_hurry_check.lua`
+  only (no script of the replay calls `collectgarbage()` in those ticks).
+
 ## Looked broken, left alone
 
 ### The other weak tables of the sim's scripts (2026-10-21, with 7-10)

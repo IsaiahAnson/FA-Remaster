@@ -260,6 +260,9 @@ typedef void (*lua_GpgTask) (void *ctx, size_t lo, size_t hi);
 typedef void (*lua_GpgParFor) (void *host, const char *stage, size_t n, size_t grain, lua_GpgTask task, void *ctx);
 LUA_API void  lua_gpg_setparfor (lua_State *L, lua_GpgParFor f, void *host, size_t minweak);
 LUA_API void  lua_gpg_gcstep (lua_State *L, int point);
+/* moho64 (lgcinc.c): where the incremental collector writes its "cycle finished at once" lines: f(host, line), the
+** line without a newline; f NULL (the default): stderr. No effect on a classic state. */
+LUA_API void  lua_gpg_setgclog (lua_State *L, void (*f) (void *host, const char *line), void *host);
 /* moho64: reading a table without a call per entry (the engine's helpers, script/fastlib_reclaim.cpp).
 ** lua_gpg_tablepairs: the table at idx's entries with a non-nil value (array part, then the hash part, each in slot
 ** order: lua_next's), up to cap of them into out (an object's address in k / v when collectable, else NULL; kt / vt

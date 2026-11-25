@@ -99,6 +99,11 @@ typedef struct GCInc {
   int pause, stepmul, minstep, maxstep, hard;  /* the tuning (gc_design.md 4); MOHO64_GC_* at the switch */
   lu_mem ceiling;         /* the emergency's absolute object count */
   int finishnow;          /* finish the cycle at the next step (collectgarbage, MOHO64_GC_DUE) */
+  int behindcap;          /* MOHO64_GC_BEHINDCAP: behind from this % of the ceiling too (0: off, the old behaviour) */
+  int scripthurry;        /* MOHO64_GC_SCRIPTFULL=hurry: a script's collectgarbage() sets `hurry' instead */
+  int hurry;              /* behind until this cycle ends (a hurried collectgarbage) */
+  void (*logf) (void *host, const char *line);  /* the host's log (lua_gpg_setgclog; NULL: stderr) */
+  void *loghost;
   int loading;            /* no beat has run yet: while the scripts load, a full cycle each time the objects double */
   lu_mem rebacks;         /* tables a barrier turned gray again in this cycle (statistics) */
   int verify;             /* MOHO64_GC_VERIFY: check at every atomic step that nothing reachable is white */
@@ -1215,6 +1220,7 @@ static lu_mem singlestep (lua_State *L, global_State *g, lu_mem budget, int poin
         inc->prevestimate = inc->estimate;
         inc->estimate = inc->atatomic - inc->freed;
         inc->cycles++;
+        inc->hurry = 0;  /* (a hurried collectgarbage: its cycle is over) */
         inc->state = GCSpause;
       }
       return done ? done : 1;
@@ -1228,6 +1234,41 @@ static lu_mem finishcycle (lua_State *L, global_State *g) {
   if (g->inc->state == GCSpause) startcycle(L, g);
   while (g->inc->state != GCSpause) u += singlestep(L, g, (lu_mem)-1, 1);
   return u;
+}
+
+/* where the marking counts as behind: `hard' % of the larger of the last two estimates, or, with MOHO64_GC_BEHINDCAP,
+** that % of the ceiling if lower (the catch-up then starts before the emergency would finish the cycle at once) */
+static lu_mem catchupat (GCInc *inc) {
+  lu_mem hardbase = inc->estimate > inc->prevestimate ? inc->estimate : inc->prevestimate;
+  lu_mem at = hardbase / 100 * (lu_mem)inc->hard;
+  if (inc->behindcap > 0 && inc->ceiling / 100 * (lu_mem)inc->behindcap < at)
+    at = inc->ceiling / 100 * (lu_mem)inc->behindcap;
+  return at;
+}
+
+/* A cycle finished at once (the ceiling's emergency, a script's collectgarbage(), MOHO64_GC_DUE): one line in the
+** host's log (lua_gpg_setgclog; else stderr), always on. Reads the collector's counts and the clock only. */
+typedef struct FinishNote { lu_mem objects, ceiling, catchup; double t0; } FinishNote;
+
+static void finish_begin (GCInc *inc, FinishNote *n) {
+  n->objects = inc->nobjects;
+  n->ceiling = inc->ceiling;
+  n->catchup = catchupat(inc);
+  n->t0 = nowus();
+}
+
+static void finish_end (GCInc *inc, const FinishNote *n, const char *cause, const char *by) {
+  char line[512];
+  double ms = (nowus() - n->t0) / 1000.0;
+  int k = snprintf(line, sizeof line, "moho64 gc: cycle finished at once: cause %s, objects %llu, ceiling %llu, "
+                   "catch-up at %llu, %.1f ms", cause, (unsigned long long)n->objects, (unsigned long long)n->ceiling,
+                   (unsigned long long)n->catchup, ms);
+  if (by && k > 0 && (size_t)k < sizeof line) snprintf(line + k, sizeof line - (size_t)k, ", by %s", by);
+  if (inc->logf) inc->logf(inc->loghost, line);
+  else {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+  }
 }
 
 
@@ -1269,6 +1310,11 @@ LUA_API int lua_gpg_setgcmode (lua_State *L, int mode) {
   inc->maxstep = envint("MOHO64_GC_MAXSTEP", 60000);  /* (B1: a marking unit ~0.13 us, a sweep unit ~0.08 us) */
   inc->hard = envint("MOHO64_GC_HARD", 600);  /* (twice the pause, as 400 was to 200) */
   inc->ceiling = (lu_mem)envint("MOHO64_GC_CEILING", 64 << 20);
+  inc->behindcap = envint("MOHO64_GC_BEHINDCAP", 0);  /* (0: off; 75 is the candidate, docs/deviations.md 14) */
+  {
+    const char *s = getenv("MOHO64_GC_SCRIPTFULL");  /* now (the default) / hurry */
+    inc->scripthurry = s && !strcmp(s, "hurry");
+  }
   inc->verify = envint("MOHO64_GC_VERIFY", 0);
   inc->phases = envint("MOHO64_GC_PHASES", 0);
   inc->verifyorder = envint("MOHO64_GC_VERIFYORDER", 0);
@@ -1305,12 +1351,16 @@ LUA_API int lua_gpg_setgcmode (lua_State *L, int mode) {
 ** - The step that runs the atomic step ends with it (the sweep starts at the next beat).
 ** - Past `hard' % (of the larger of the last two estimates): the marking is behind; the budget is 4 x `maxstep' until
 **   the cycle ends (no cycle at once: B1's one mid-game such cycle cost 104 ms).
-** - Asked to finish (collectgarbage, MOHO64_GC_DUE): the marking is finished now, and the cycle is completed at the
-**   next point beat. Only the memory emergency (luaC_incemergency) completes a cycle elsewhere. */
+**   MOHO64_GC_BEHINDCAP (% of the ceiling; 0, the default, off): behind from there too if lower, and a cycle starts
+**   there, so that the catch-up comes before the emergency would finish the cycle at once. A hurried
+**   collectgarbage() (MOHO64_GC_SCRIPTFULL=hurry) is behind, and starts a cycle, until its cycle ends.
+** - Asked to finish (MOHO64_GC_DUE): the marking is finished now, and the cycle is completed at the next point beat.
+**   Only the memory emergency (luaC_incemergency) and a script's collectgarbage() with MOHO64_GC_SCRIPTFULL=now (the
+**   default; luaC_incfull) complete a cycle elsewhere. Every such finish logs one line (finish_end). */
 LUA_API void lua_gpg_gcstep (lua_State *L, int point) {
   global_State *g = G(L);
   GCInc *inc = g->inc;
-  lu_mem want, budget, done = 0, hardbase;
+  lu_mem want, budget, done = 0;
   int worked = 0, urgent, behind, st0 = 0;
   lu_mem cyc0 = 0;
   double t0 = 0;
@@ -1326,7 +1376,8 @@ LUA_API void lua_gpg_gcstep (lua_State *L, int point) {
   inc->debt = want - budget;
   inc->made = 0;
   if (inc->state == GCSpause) {
-    if (!inc->finishnow && inc->nobjects < inc->estimate / 100 * (lu_mem)inc->pause) {
+    if (!inc->finishnow && !inc->hurry && inc->nobjects < inc->estimate / 100 * (lu_mem)inc->pause &&
+        !(inc->behindcap > 0 && inc->nobjects >= inc->ceiling / 100 * (lu_mem)inc->behindcap)) {
       inc->debt = 0;
       inc->lastunits = 0;
       return;
@@ -1338,13 +1389,15 @@ LUA_API void lua_gpg_gcstep (lua_State *L, int point) {
   st0 = inc->state;
   cyc0 = inc->cycles;
   if (inc->phases) t0 = nowus();
-  hardbase = inc->estimate > inc->prevestimate ? inc->estimate : inc->prevestimate;
   urgent = inc->finishnow;
-  behind = !urgent && inc->nobjects >= hardbase / 100 * (lu_mem)inc->hard;
+  behind = !urgent && (inc->hurry || inc->nobjects >= catchupat(inc));
   if (urgent && point) {
+    FinishNote n;
+    finish_begin(inc, &n);
     done = finishcycle(L, g);  /* the rest of the cycle now */
     inc->finishnow = 0;
     inc->debt = 0;
+    finish_end(inc, &n, "due", NULL);
   }
   else {
     if (urgent) budget = (lu_mem)-1;  /* the marking now; the atomic step at the next point */
@@ -1371,10 +1424,29 @@ LUA_API void lua_gpg_gcstep (lua_State *L, int point) {
 }
 
 /* lua_setgcthreshold (collectgarbage) and lua_gpg_gcdue in an incremental state: the cycle is finished now / at the
-** next step */
-void luaC_incfull (lua_State *L) {
+** next step. `by': the calling script's "source:line" for the log, or NULL. */
+void luaC_incfull (lua_State *L, const char *by) {
+  FinishNote n;
+  finish_begin(INC(L), &n);
   finishcycle(L, G(L));
   G(L)->GCthreshold = MAX_LUMEM;
+  finish_end(INC(L), &n, "script", by);
+}
+
+/* lua_setgcthreshold from a script with MOHO64_GC_SCRIPTFULL=hurry: behind (and a cycle started) until the cycle ends,
+** instead of the cycle at once; returns 0 (nothing done) without the switch */
+int luaC_inchurry (lua_State *L) {
+  GCInc *inc = INC(L);
+  if (!inc->scripthurry) return 0;
+  inc->hurry = 1;
+  return 1;
+}
+
+LUA_API void lua_gpg_setgclog (lua_State *L, void (*f) (void *host, const char *line), void *host) {
+  GCInc *inc = G(L)->inc;
+  if (!inc) return;
+  inc->logf = f;
+  inc->loghost = host;
 }
 
 void luaC_incdue (lua_State *L) { INC(L)->finishnow = 1; }
@@ -1389,11 +1461,15 @@ int luaC_incroom (lua_State *L, lu_mem objects) {
 /* luaC_checkGC fired in an incremental state: the emergency (the object ceiling, luaC_newmark) */
 void luaC_incemergency (lua_State *L) {
   global_State *g = G(L);
+  FinishNote n;
+  finish_begin(g->inc, &n);
   if (lua_gpg_prof_gc) lua_gpg_prof_gc(L, 0);
   finishcycle(L, g);
   g->GCthreshold = MAX_LUMEM;
   if (g->inc->nobjects >= g->inc->ceiling) g->inc->ceiling = g->inc->nobjects * 2;  /* (not again at once) */
   if (lua_gpg_prof_gc) lua_gpg_prof_gc(L, 1);
+  /* (the ceiling's only: the loading's doublings, before the first beat, are not logged) */
+  if (n.objects >= n.ceiling) finish_end(g->inc, &n, "ceiling", NULL);
 }
 
 /* lua_close: back to lgc.c's marks, so that its closing code (separate udata, call __gc, sweep all) runs as ever */
