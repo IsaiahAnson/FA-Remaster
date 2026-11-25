@@ -139,6 +139,9 @@ class UserState {
     // Whether a beat runs on its own thread now (the host's; unset: never). What asks the
     // simulation every frame for something that can be a beat old answers from before it then.
     std::function<bool()> beatRunning;
+    // The units' views of the beat just through, taken once by the host (GameSession::BeatViews), when they are `sim`'s
+    // at its tick now; nullptr (or unset): RefreshUserUnits takes them itself.
+    std::function<const std::vector<UnitView>*(const Sim& sim)> beatViews;
     // How many beats' syncs are still to come before the one an order written now goes with (the host's
     // GameSession::SyncsOwed; unset: none).
     std::function<int()> syncsOwed;
@@ -275,7 +278,7 @@ class UserState {
   // player's option chose at the start).
   void SetHeadSize(int width, int height);
   // A session's state made on the loading thread (main.cpp: with the simulation, before the load is through) gets
-  // the session's links when it is handed over: `links`' waitForBeat, groundHeight, beatRunning, gameTime,
+  // the session's links when it is handed over: `links`' waitForBeat, groundHeight, beatRunning, beatViews, gameTime,
   // commandSource, ownArmy, world, pace and timeline, and its head size (the window may have been resized meanwhile).
   // Until then it has only the simulation itself (liveSim, for its bindings), which it may look at on that thread.
   void LinkSession(const Config& links);

@@ -103,6 +103,7 @@ FILE* PictureFpFile() {
 
 struct SimFrames::Scratch {
   std::vector<moho::UnitView> views;
+  std::vector<moho::UnitView> published;  // (BeatViews: the last Beat's views, swapped with `views` as it ends)
   std::vector<moho::UnitPose> poses;
   std::vector<moho::UnitHiddenBones> hidden;
   std::unordered_map<uint32_t, uint32_t> hiddenOf;  // unit id -> index in hidden, this beat
@@ -894,6 +895,9 @@ void SimFrames::Beat(const moho::Sim& sim) {
     }
     beats_.push_back(std::move(beat));
     while (beats_.size() > kBeatsKept) beats_.pop_front();
+    e.published.swap(e.views);  // (BeatViews)
+    viewsSim_ = &sim;
+    viewsTick_ = sim.tick();
   }
   lap(kPropsEffects);
   if (timesOn) {
@@ -903,6 +907,13 @@ void SimFrames::Beat(const moho::Sim& sim) {
     std::lock_guard<std::mutex> lock(mutex_);
     pictureTimes_ = line;
   }
+}
+
+const std::vector<moho::UnitView>& SimFrames::BeatViews() const { return scratch_->published; }
+
+bool SimFrames::BeatViewsFor(const moho::Sim& sim) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return viewsSim_ == &sim && viewsTick_ == sim.tick();
 }
 
 std::string SimFrames::TakePictureTimes() {

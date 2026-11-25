@@ -5772,8 +5772,20 @@ void RefreshUserUnits(lua_State* L) {
   Sim* sim = TheSim(L);
   if (!sim) return;
   UnitStore& store = Store(L);
-  std::vector<UnitView> views;
-  UnitViews(*sim, &views);
+  // (the host's views of this beat when it took them already: one UnitViews a beat; else taken here)
+  std::vector<UnitView> ownViews;
+  const auto& beatViews = UserState::From(L)->config().beatViews;
+  const std::vector<UnitView>* shared = beatViews ? beatViews(*sim) : nullptr;
+  if (!shared) UnitViews(*sim, &ownViews);
+  static const bool timesOn = std::getenv("MOHO64UI_PICTURE_TIMES") != nullptr;  // (count: shared or taken again)
+  if (timesOn) {
+    static uint64_t sharedN = 0, ownN = 0;
+    ++(shared ? sharedN : ownN);
+    if ((sharedN + ownN) % 1000 == 0)
+      Logf(LogLevel::Info, "moho64ui: unit views: units shared %llu own %llu", static_cast<unsigned long long>(sharedN),
+           static_cast<unsigned long long>(ownN));
+  }
+  const std::vector<UnitView>& views = shared ? *shared : ownViews;
   CategorySets(*sim, store.categorySets.size(), &store.categorySets);  // (only the new ones: the table only grows)
   for (auto& [id, u] : store.units) u->gone = true;
   // (A unit whose id went to another unit is kept aside until the selection has let go of it: the

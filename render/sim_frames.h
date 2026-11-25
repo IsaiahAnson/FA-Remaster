@@ -19,6 +19,7 @@ namespace moho {
 class Sim;
 class Vfs;
 struct PropEvent;
+struct UnitView;
 }  // namespace moho
 
 namespace render {
@@ -49,6 +50,11 @@ class SimFrames {
   // switch is off or no Beat ran since the last call. (MOHO64UI_PICTURE_FP=<file>: every Beat's line of hashes of what it
   // published for drawing, there.) On the thread that runs Beat, or with no Beat running.
   std::string TakePictureTimes();
+  // The units' views (moho::UnitViews) the last Beat took, in entity-id order: for whoever needs them of the same beat
+  // (the beat's sounds, the interface's units) in place of taking them again. Two buffers: the next Beat fills the other
+  // and swaps them as it ends, so these stay as they are until then. BeatViewsFor: they are `sim`'s at its tick now.
+  const std::vector<moho::UnitView>& BeatViews() const;
+  bool BeatViewsFor(const moho::Sim& sim) const;
 
   uint32_t FirstTick() const;  // of the beats kept
   uint32_t LastTick() const;   // the newest beat
@@ -149,6 +155,8 @@ class SimFrames {
   std::vector<std::string> buildable_;         // [spikes] not yet taken
   void AskBuildable(const moho::Sim& sim);     // [spikes] (after a beat, on the simulation's thread)
   std::string pictureTimes_;                   // (MOHO64UI_PICTURE_TIMES: the last Beat's line, not yet taken)
+  const moho::Sim* viewsSim_ = nullptr;        // (BeatViews: whose, and of which tick)
+  uint32_t viewsTick_ = 0;
 };
 
 }  // namespace render

@@ -29,6 +29,7 @@ class Sim;
 class Fingerprint;
 class SimBlueprints;
 class Vfs;
+struct UnitView;
 }  // namespace moho
 
 namespace moho {
@@ -407,6 +408,9 @@ class GameSession {
   // (1 when unset: the headless tests' way, many at once). A game in a window takes the machine's cores (main.cpp).
   int simThreads = 0;
   bool BeatRunning() const;
+  // The units' views the window's picture took of the beat just through (render::WorldPicture::BeatViews), when they are
+  // `sim`'s at its tick now; else nullptr (no picture, another simulation, or no beat of this tick copied yet).
+  const std::vector<UnitView>* BeatViews(const Sim& sim) const;
   // The beats begun whose syncs the interface's scripts have not had yet: one on its thread, or through there but not
   // finished (FinishBeat: also after a script waited for it, WaitForWorker), and the syncs taken but not given. An
   // order written now goes with the beat after them (the interface's copy of the queues: ui::NoteIssued).

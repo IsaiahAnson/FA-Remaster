@@ -984,6 +984,7 @@ int main(int argc, char** argv) {
     gameCfg.waitForBeat = [&session]() { session.WaitForWorker(); };
     gameCfg.groundHeight = [&session](float x, float z) { return session.TerrainHeight(x, z); };
     gameCfg.beatRunning = [&session]() { return session.BeatRunning(); };
+    gameCfg.beatViews = [&session](const Sim& sim) { return session.BeatViews(sim); };
     gameCfg.syncsOwed = [&session]() { return session.SyncsOwed(); };
     gameCfg.gameTime = [&session]() { return session.ClockTick() * 0.1; };
     gameCfg.commandSource = session.commandSource();

@@ -290,6 +290,12 @@ p95 ms (summary.md, whole run):
 - The beat line's picture time includes the picture fingerprint's hashing and AskBuildable, which no part counts.
 - The two largest parts, `UnitViews` and `UnitPoses`, come to 7.20 ms late: under the 8 ms bar, so the parallel loops
   (step 3 of Part 5) cannot gain 5 ms and are not built. Sim fingerprint: identical to `b117` for 40,003 beats.
+- One `UnitViews` per beat (`lagwatch\pic8-views`, same replay to tick 12,000): the beat's sounds and the interface's
+  units now read the picture's views of the beat. Picture fingerprint identical to `pic8-base` for 12,012 beats, sim
+  fingerprint identical to `b117-short` for 12,001 beats; both callers took the shared views every time (units 12,000
+  of 12,000, sounds 11,000 of 11,000 at the last count line). Beats 6000-12000: picture 9.23 ms (was 9.63), views part
+  1.92 (1.90, counted once in the picture), sim 41.20. The saving is the callers' own `UnitViews` (about 1.9 ms each at
+  this point of the game), which no picture timer counts.
 
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at

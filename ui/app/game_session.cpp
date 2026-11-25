@@ -3990,6 +3990,27 @@ static void LogPictureTimes(render::WorldPicture& picture, uint32_t tick) {
 }
 #endif
 
+const std::vector<UnitView>* GameSession::BeatViews(const Sim& sim) const {
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (picture_) return picture_->picture.BeatViews(sim);
+#endif
+  (void)sim;
+  return nullptr;
+}
+
+// MOHO64UI_PICTURE_TIMES=1: how often the beat's sounds had the picture's unit views (shared) and how often they took
+// them again (own), one line every 1000.
+static void NoteSoundViewsShared(bool shared) {
+  static const bool on = std::getenv("MOHO64UI_PICTURE_TIMES") != nullptr;
+  if (!on) return;
+  static std::atomic<uint64_t> sharedN{0}, ownN{0};
+  (shared ? sharedN : ownN).fetch_add(1);
+  const uint64_t s = sharedN.load(), o = ownN.load();
+  if ((s + o) % 1000 == 0)
+    Logf(LogLevel::Info, "moho64ui: unit views: sounds shared %llu own %llu", static_cast<unsigned long long>(s),
+         static_cast<unsigned long long>(o));
+}
+
 // The tick and the picture's copy of it on the beats' thread (the renderer's viewer does the same:
 // render/live_sim.cpp); nothing here touches the simulation until FinishBeat.
 void GameSession::StartBeatOnThread() {
@@ -4222,8 +4243,12 @@ void GameSession::DecideBeatSounds(const Sim& sim, std::vector<SoundAction>* out
     friendly[static_cast<size_t>(a.index - 1)] = a.index == focus || ally;
   }
   auto isFriendly = [&](int army) { return army >= 1 && army <= static_cast<int>(friendly.size()) && friendly[static_cast<size_t>(army - 1)]; };
-  std::vector<UnitView> units;  // in entity-id order
-  UnitViews(sim, &units);
+  // in entity-id order: the picture's of this beat when it has them (one UnitViews a beat), else taken here
+  std::vector<UnitView> ownUnits;
+  const std::vector<UnitView>* shared = BeatViews(sim);
+  if (!shared) UnitViews(sim, &ownUnits);
+  NoteSoundViewsShared(shared != nullptr);
+  const std::vector<UnitView>& units = shared ? *shared : ownUnits;
   auto isUnit = [&](uint32_t id) {
     auto it = std::lower_bound(units.begin(), units.end(), id, [](const UnitView& u, uint32_t v) { return u.id < v; });
     return it != units.end() && it->id == id;

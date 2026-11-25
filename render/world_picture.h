@@ -38,6 +38,7 @@
 namespace moho {
 class Sim;
 class Vfs;
+struct UnitView;
 }  // namespace moho
 
 namespace render {
@@ -224,6 +225,8 @@ class WorldPicture {
   bool PrepareSession(const moho::Sim& sim);
   void Beat(const moho::Sim& sim);
   std::string TakePictureTimes();  // (SimFrames::TakePictureTimes: MOHO64UI_PICTURE_TIMES)
+  // The units' views the last Beat took (SimFrames::BeatViews) when they are `sim`'s at its tick now; else nullptr.
+  const std::vector<moho::UnitView>* BeatViews(const moho::Sim& sim) const;
 
   // The world as `camera` sees it, `width` x `height` pixels, each 0xAARRGGBB, row by row from the
   // top (the form of the interface's moho::ui::Image). Valid until the next Draw.
