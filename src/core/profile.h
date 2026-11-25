@@ -2,9 +2,12 @@
 // variable is set, and none of it reads or writes simulation state: it only reads the clock.
 //
 // Lua time is taken at the Lua API's two entry points, lua_pcall and lua_resume (hooks in third_party/lua), and only at
-// the outermost one on the thread that installed the timer: Lua's own pcall, coroutine.resume and a binding that calls
-// back into Lua count inside their caller. So "Lua time" is the VM plus the engine functions the scripts call from
-// there (a binding's C++ work counts as Lua), and everything else is the engine's.
+// the outermost one: Lua's own pcall, coroutine.resume and a binding that calls back into Lua count inside their
+// caller. So "Lua time" is the VM plus the engine functions the scripts call from there (a binding's C++ work counts
+// as Lua), and everything else is the engine's. The sim's Lua (its state and its threads) is counted on the thread
+// that runs the beats (AdoptSimThread: moho64ui runs them on a thread of their own, catch-up beats on the window's)
+// and is what every figure below is; the Lua of every other state (the interface's) is only summed, apart
+// (InterfaceLuaMs).
 //
 // The beat breakdown, MOHO64_PROFILE_HITCH=<ms> (with MOHO64_PROFILE; docs/benchmarks.md B9): a beat that takes at
 // least <ms> writes its breakdown to the log, as lines "profile hitch tick <N> ..." (sim.cpp PhaseTimer). It lists
@@ -49,10 +52,19 @@ enum Source : int {
 };
 const char* SourceName(int s);
 
-void InstallLuaTimer();  // sets the Lua hooks; the calling thread is the one measured (once per process)
-void NextSource(int s);  // the source of the next outermost Lua call
-double TakeLuaMs();      // outermost Lua time since the last call (for the phase laps)
+// Sets the Lua hooks and registers the sim's main state (its threads are the sim's too; the last one registered is
+// the one timed). The calling thread is the one measured until the first AdoptSimThread. timed false: that sim's
+// states are left out of every count (the replay timeline's scan, sim/moments.cpp, plays a second sim beside it).
+void InstallLuaTimer(lua_State* simMain, bool timed = true);
+void ForgetLuaState(lua_State* simMain);  // the sim goes (~Sim): its registration is dropped, if it is still its
+// The calling thread is the one whose sim Lua is measured (Sim::Tick, every beat), when simMain is the timed sim's.
+// The calls below that read or clear the sim's counts (TakeLuaMs, ResetLuaTotals, Depth, AddCall, TakeBeatReport)
+// do nothing (0, empty) on another thread: another sim's beats.
+void AdoptSimThread(lua_State* simMain);
+void NextSource(lua_State* L, int s);  // the source of the next outermost Lua call (only when L is the sim's)
+double TakeLuaMs();      // the sim's outermost Lua time since the last call (for the phase laps)
 double LuaMsTotal(int s);  // the whole run's Lua time of one source
+double InterfaceLuaMs();   // the outermost Lua time of every other state, all threads (since ResetLuaTotals)
 void ResetLuaTotals();    // forget what was counted so far (the start-up's Lua, and the beat breakdown's counts)
 
 double PeakWorkingSetMB();  // the process's peak working set so far (0 where unknown)
@@ -62,7 +74,7 @@ bool Hitch();      // MOHO64_PROFILE and MOHO64_PROFILE_HITCH are set (read once
 double HitchMs();  // its threshold in ms (0 when off)
 double NowMs();    // the clock, in ms
 int Depth();       // outermost Lua calls running now (0, or 1 inside one)
-void NextLabel(const std::string& label);  // the name the next outermost Lua call is listed by
+void NextLabel(lua_State* L, const std::string& label);  // the name the next outermost Lua call is listed by (the sim's)
 void AddCall(std::string label, double ms);  // a nested engine callback's time (a Lua call inside a Lua call)
 
 // The engine's sections a hitch beat lists: the time and count of each (sections may hold others).
@@ -108,7 +120,7 @@ class SectionTimer {
 };
 
 // The debug hooks on a sim Lua state or script thread (MOHO64_PROFILE_LUASAMPLE / _LUACALLS), and the collector's
-// timer: only when Hitch(); the hooks only when their variable is set.
+// timer: only when Hitch(); the hooks only when their variable is set. Nothing for a state that is not the sim's.
 void InstallLuaHooks(lua_State* L);
 // MOHO64_PROFILE_LUATOTAL=<file>: write the whole run's Lua by function (see profile.cpp)
 void DumpLuaTotals();

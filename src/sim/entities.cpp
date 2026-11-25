@@ -1667,7 +1667,7 @@ bool Sim::CallMethod(lua_State* L, ScriptObject* obj, const char* method, int na
       src = e->kind == Entity::Kind::Unit ? prof::kCallUnit : e->kind == Entity::Kind::Projectile ? prof::kCallProjectile : prof::kCallEntity;
     else if (dynamic_cast<const UnitWeapon*>(obj)) src = prof::kCallWeapon;
     else if (dynamic_cast<const AiBrain*>(obj)) src = prof::kCallBrain;
-    prof::NextSource(src);
+    prof::NextSource(L, src);
   }
   std::string hitchLabel;  // MOHO64_PROFILE_HITCH: the callback's name in the beat breakdown (core/profile.h)
   const bool hitchNested = prof::Hitch() && prof::Depth() > 0;
@@ -1677,7 +1677,7 @@ bool Sim::CallMethod(lua_State* L, ScriptObject* obj, const char* method, int na
     if (const Entity* e = dynamic_cast<const Entity*>(obj); e && e->blueprint) hitchLabel += " " + e->blueprint->id;
     else if (const UnitWeapon* w = dynamic_cast<const UnitWeapon*>(obj); w && w->unit && w->unit->blueprint)
       hitchLabel += " (a weapon of " + w->unit->blueprint->id + ")";
-    if (!hitchNested) prof::NextLabel("callback " + hitchLabel);
+    if (!hitchNested) prof::NextLabel(L, "callback " + hitchLabel);
   }
 #if defined(TRACY_ENABLE)  // the profiler build (core/trace.h): the callback is a zone "callback <method>"
   const bool traced = trace::Connected();

@@ -3,6 +3,7 @@
 #include "core/profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -31,58 +32,120 @@ namespace moho::prof {
 
 namespace {
 using Clock = std::chrono::steady_clock;
-std::thread::id g_owner;
-int g_depth = 0;
-int g_next = -1;
-int g_source = kEngine;
-Clock::time_point g_t0;
-double g_sinceTake = 0;
-double g_bySource[kSources] = {};
 
-// the beat breakdown's counts for the beat that runs (TakeBeatReport clears them)
-double g_beatBySource[kSources] = {};
-std::vector<std::pair<double, std::string>> g_beatCalls;  // (ms, name) of the calls that took 0.2 ms or more
-double g_secMs[kSecs] = {};
+// ---- MOHO64_PROFILE_LUATOTAL=<file> (with MOHO64_PROFILE): the whole run's Lua by function (measuring only) ----
+// MOHO64_PROFILE_LUATOTAL_MODE=time (default): a count hook every MOHO64_PROFILE_LUATOTAL_N (default 2000) VM
+// instructions; the wall time since the previous sample (or since Lua was entered) is given to the running Lua function
+// (self: it includes the engine functions it called in between) and to every function on the stack once (total).
+// MOHO64_PROFILE_LUATOTAL_MODE=calls: a call hook counting the calls of every Lua and C function. Written at the end of
+// the run and every 3000 beats. The sim's Lua only.
+struct TotKey {
+  const void* src;
+  int line;
+  bool operator<(const TotKey& o) const { return src != o.src ? src < o.src : line < o.line; }
+};
+struct TotVal {
+  double self = 0, incl = 0;
+  uint64_t samples = 0, calls = 0;
+  std::string name;
+};
+
+// The Lua timer's counts of one kind of Lua state. Two: g_sim, the sim's state and its threads (lua_gpg_sameglobal
+// with the state InstallLuaTimer was given), counted on the sim's thread only (g_owner, AdoptSimThread); and g_ui,
+// every other state (the interface's, a loading thread's rules state), its time only; a sim registered as not timed
+// (g_skipMain: the replay timeline's scan) is in neither. Those run on more than one
+// thread (the window's, the loading thread), so g_ui is one per thread and only its total is shared (g_uiNs).
+// (Until 2026-11-25 there was one set of counts, bound to the thread that made the Sim: in moho64ui the beats run on
+// another thread, so the sim's script time went uncounted, and the interface's NextSource / NextLabel and collections
+// were written into the counts from the window's thread.)
+struct State {
+  int depth = 0;  // outermost Lua calls running now (0 or 1: the nested ones count inside)
+  int next = -1;  // NextSource's
+  int source = kEngine;
+  Clock::time_point t0;
+  double sinceTake = 0;
+  double bySource[kSources] = {};
+  // the beat breakdown's counts for the beat that runs (TakeBeatReport clears them)
+  double beatBySource[kSources] = {};
+  std::vector<std::pair<double, std::string>> beatCalls;  // (ms, name) of the calls that took 0.2 ms or more
+  std::string nextLabel, curLabel;
+  double gcT0 = 0;  // the running collection's start
+  // MOHO64_PROFILE_LUATOTAL
+  double totLastT = 0;  // the time of the last sample or Lua entry
+  std::map<TotKey, TotVal> tot;
+  std::map<std::pair<const TotVal*, const TotVal*>, double> totEdges;  // (caller, callee): the time with that call on the stack
+  double totSampledMs = 0;
+  uint64_t totSamples = 0;
+};
+State g_sim;
+thread_local State g_ui;
+std::atomic<long long> g_uiNs{0};  // every thread's g_ui: the outermost Lua time, in ns
+std::atomic<lua_State*> g_simMain{nullptr};
+std::atomic<lua_State*> g_skipMain{nullptr};  // a sim whose Lua is not timed at all (the replay timeline's scan)
+std::atomic<std::thread::id> g_owner;
+
+double g_secMs[kSecs] = {};  // the beat breakdown's engine sections (the sim's)
 int g_secN[kSecs] = {};
-std::string g_nextLabel, g_curLabel;
-double g_gcT0 = 0;
 std::map<std::string, int> g_samples;  // MOHO64_PROFILE_LUASAMPLE: per function, the samples it was on the stack for
 int g_sampleTotal = 0;
 std::map<lua_State*, std::vector<std::pair<double, std::string>>> g_callStacks;  // MOHO64_PROFILE_LUACALLS
 std::map<std::string, std::pair<double, int>> g_fnTime;  // per function: inclusive ms, calls
-double g_totLastT = 0;  // MOHO64_PROFILE_LUATOTAL: the time of the last sample or Lua entry
 
-void Enter(lua_State*, int kind) {
-  if (std::this_thread::get_id() != g_owner) return;
-  if (g_depth++ != 0) return;
-  g_source = g_next >= 0 ? g_next : (kind == 1 ? kThreadOther : kEngine);
-  g_next = -1;
-  if (Hitch()) {
-    g_curLabel.swap(g_nextLabel);
-    g_nextLabel.clear();
-  }
-  g_t0 = Clock::now();
-  g_totLastT = NowMs();  // (MOHO64_PROFILE_LUATOTAL: the time before this entry is not Lua's)
+bool IsSim(lua_State* L) {
+  lua_State* sim = g_simMain.load(std::memory_order_acquire);
+  return sim && (L == sim || lua_gpg_sameglobal(L, sim));
+}
+// The counts a Lua call of L goes to: g_sim for the sim's state on the sim's thread, none for the sim's state on
+// another thread, this thread's g_ui for any other state.
+bool OnSimThread() { return std::this_thread::get_id() == g_owner.load(std::memory_order_relaxed); }
+bool IsSkipped(lua_State* L) {
+  lua_State* skip = g_skipMain.load(std::memory_order_acquire);
+  return skip && (L == skip || lua_gpg_sameglobal(L, skip));
+}
+State* Pick(lua_State* L) {
+  if (!IsSim(L)) return IsSkipped(L) ? nullptr : &g_ui;
+  return OnSimThread() ? &g_sim : nullptr;
 }
 
-void Exit(lua_State*) {
-  if (std::this_thread::get_id() != g_owner) return;
-  if (--g_depth != 0) return;
-  const double ms = std::chrono::duration<double, std::milli>(Clock::now() - g_t0).count();
-  g_sinceTake += ms;
-  g_bySource[g_source] += ms;
+void Enter(lua_State* L, int kind) {
+  State* s = Pick(L);
+  if (!s || s->depth++ != 0) return;
+  s->t0 = Clock::now();
+  if (s != &g_sim) return;
+  s->source = s->next >= 0 ? s->next : (kind == 1 ? kThreadOther : kEngine);
+  s->next = -1;
   if (Hitch()) {
-    g_beatBySource[g_source] += ms;
-    if (ms >= 0.2) g_beatCalls.emplace_back(ms, g_curLabel.empty() ? std::string(SourceName(g_source)) : g_curLabel);
+    s->curLabel.swap(s->nextLabel);
+    s->nextLabel.clear();
   }
+  s->totLastT = NowMs();  // (MOHO64_PROFILE_LUATOTAL: the time before this entry is not Lua's)
 }
 
-void GcHook(lua_State*, int end) {
-  if (!end) {
-    g_gcT0 = NowMs();
+void Exit(lua_State* L) {
+  State* s = Pick(L);
+  if (!s || s->depth == 0 || --s->depth != 0) return;
+  const auto dt = Clock::now() - s->t0;
+  if (s != &g_sim) {
+    g_uiNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count(), std::memory_order_relaxed);
     return;
   }
-  AddSection(kSecLuaGC, NowMs() - g_gcT0);
+  const double ms = std::chrono::duration<double, std::milli>(dt).count();
+  s->sinceTake += ms;
+  s->bySource[s->source] += ms;
+  if (Hitch()) {
+    s->beatBySource[s->source] += ms;
+    if (ms >= 0.2) s->beatCalls.emplace_back(ms, s->curLabel.empty() ? std::string(SourceName(s->source)) : s->curLabel);
+  }
+}
+
+void GcHook(lua_State* L, int end) {
+  State* s = Pick(L);
+  if (!s) return;
+  if (!end) {
+    s->gcT0 = NowMs();
+    return;
+  }
+  if (s == &g_sim) AddSection(kSecLuaGC, NowMs() - s->gcT0);  // (another state's collections are not the beat's)
 }
 
 void SampleHook(lua_State* L, lua_Debug* ar) {
@@ -117,26 +180,6 @@ void CallHook(lua_State* L, lua_Debug* ar) {
   }
 }
 
-// ---- MOHO64_PROFILE_LUATOTAL=<file> (with MOHO64_PROFILE): the whole run's Lua by function (measuring only) ----
-// MOHO64_PROFILE_LUATOTAL_MODE=time (default): a count hook every MOHO64_PROFILE_LUATOTAL_N (default 2000) VM
-// instructions; the wall time since the previous sample (or since Lua was entered) is given to the running Lua function
-// (self: it includes the engine functions it called in between) and to every function on the stack once (total).
-// MOHO64_PROFILE_LUATOTAL_MODE=calls: a call hook counting the calls of every Lua and C function. Written at the end of
-// the run and every 3000 beats.
-struct TotKey {
-  const void* src;
-  int line;
-  bool operator<(const TotKey& o) const { return src != o.src ? src < o.src : line < o.line; }
-};
-struct TotVal {
-  double self = 0, incl = 0;
-  uint64_t samples = 0, calls = 0;
-  std::string name;
-};
-std::map<TotKey, TotVal> g_tot;
-std::map<std::pair<const TotVal*, const TotVal*>, double> g_totEdges;  // (caller, callee): the time with that call on the stack
-double g_totSampledMs = 0;
-uint64_t g_totSamples = 0;
 const char* TotFile() {
   static const char* f = On() ? std::getenv("MOHO64_PROFILE_LUATOTAL") : nullptr;
   return f;
@@ -153,7 +196,7 @@ TotVal& TotEntry(lua_State* L, lua_Debug* d, bool needInfo) {
     k = TotKey{reinterpret_cast<const void*>(lua_tocfunction(L, -1)), -1};
     lua_pop(L, 1);
   }
-  TotVal& v = g_tot[k];
+  TotVal& v = g_sim.tot[k];
   if (v.name.empty()) {
     lua_getinfo(L, "n", d);
     v.name = std::string(d->name ? d->name : "?") + " " + (k.line == -1 ? std::string("[C]") : std::string(d->short_src) + ":" + std::to_string(d->linedefined));
@@ -161,18 +204,18 @@ TotVal& TotEntry(lua_State* L, lua_Debug* d, bool needInfo) {
   return v;
 }
 void TotHook(lua_State* L, lua_Debug* ar) {
-  if (std::this_thread::get_id() != g_owner) return;
+  if (Pick(L) != &g_sim) return;
   if (ar->event == LUA_HOOKCALL) {
     ++TotEntry(L, ar, true).calls;
     return;
   }
   if (ar->event != LUA_HOOKCOUNT) return;
   const double now = NowMs();
-  double dt = now - g_totLastT;
-  g_totLastT = now;
+  double dt = now - g_sim.totLastT;
+  g_sim.totLastT = now;
   if (dt < 0 || dt > 100) dt = 0;  // (a gap with no Lua: not counted)
-  g_totSampledMs += dt;
-  ++g_totSamples;
+  g_sim.totSampledMs += dt;
+  ++g_sim.totSamples;
   std::vector<TotVal*> seen;
   std::vector<std::pair<const TotVal*, const TotVal*>> seenEdges;
   lua_Debug d;
@@ -195,7 +238,7 @@ void TotHook(lua_State* L, lua_Debug* ar) {
       const std::pair<const TotVal*, const TotVal*> e{&v, callee};
       if (std::find(seenEdges.begin(), seenEdges.end(), e) == seenEdges.end()) {
         seenEdges.push_back(e);
-        g_totEdges[e] += dt;
+        g_sim.totEdges[e] += dt;
       }
     }
     callee = &v;
@@ -204,20 +247,20 @@ void TotHook(lua_State* L, lua_Debug* ar) {
 }  // namespace
 
 void DumpLuaTotals() {
-  if (!TotFile() || g_tot.empty()) return;
+  if (!TotFile() || g_sim.tot.empty()) return;
   FILE* f = std::fopen(TotFile(), "w");
   if (!f) return;
   std::vector<const TotVal*> v;
-  for (auto& [k, e] : g_tot) v.push_back(&e);
+  for (auto& [k, e] : g_sim.tot) v.push_back(&e);
   std::stable_sort(v.begin(), v.end(), [](const TotVal* a, const TotVal* b) { return a->self != b->self ? a->self > b->self : a->calls > b->calls; });
   std::fprintf(f, "# mode %s; samples %llu, sampled %.1f s of Lua\n# self_ms\ttotal_ms\tsamples\tcalls\tfunction\n",
-               TotCalls() ? "calls" : "time", static_cast<unsigned long long>(g_totSamples), g_totSampledMs / 1000.0);
+               TotCalls() ? "calls" : "time", static_cast<unsigned long long>(g_sim.totSamples), g_sim.totSampledMs / 1000.0);
   for (const TotVal* e : v)
     std::fprintf(f, "%.1f\t%.1f\t%llu\t%llu\t%s\n", e->self, e->incl, static_cast<unsigned long long>(e->samples),
                  static_cast<unsigned long long>(e->calls), e->name.c_str());
   std::fprintf(f, "# edges: caller -> callee, ms with that call on the stack (top 5000)\n");
   std::vector<std::pair<double, std::pair<const TotVal*, const TotVal*>>> ev;
-  for (auto& [k, ms] : g_totEdges) ev.emplace_back(ms, k);
+  for (auto& [k, ms] : g_sim.totEdges) ev.emplace_back(ms, k);
   std::stable_sort(ev.begin(), ev.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
   for (size_t i = 0; i < ev.size() && i < 5000; ++i)
     std::fprintf(f, "E\t%.1f\t%s\t->\t%s\n", ev[i].first, ev[i].second.first->name.c_str(), ev[i].second.second->name.c_str());
@@ -237,32 +280,57 @@ const char* SourceName(int s) {
   return s >= 0 && s < kSources ? names[s] : "?";
 }
 
-void InstallLuaTimer() {
-  if (!On() || lua_gpg_prof_enter) return;
-  g_owner = std::this_thread::get_id();
+void InstallLuaTimer(lua_State* simMain, bool timed) {
+  if (!On() || !simMain) return;
+  if (!timed) {
+    g_skipMain.store(simMain, std::memory_order_release);
+    return;
+  }
+  g_simMain.store(simMain, std::memory_order_release);
+  g_owner.store(std::this_thread::get_id());  // (until the first beat's AdoptSimThread: the sim's loading)
   lua_gpg_prof_enter = Enter;
   lua_gpg_prof_exit = Exit;
 }
 
-void NextSource(int s) { g_next = s; }
+void ForgetLuaState(lua_State* simMain) {
+  if (!On() || !simMain) return;
+  lua_State* v = simMain;
+  g_simMain.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
+  v = simMain;
+  g_skipMain.compare_exchange_strong(v, nullptr, std::memory_order_acq_rel);
+}
+
+void AdoptSimThread(lua_State* simMain) {
+  if (On() && simMain && simMain == g_simMain.load(std::memory_order_acquire))
+    g_owner.store(std::this_thread::get_id());
+}
+
+void NextSource(lua_State* L, int s) {
+  if (Pick(L) == &g_sim) g_sim.next = s;
+}
 
 double TakeLuaMs() {
-  const double v = g_sinceTake;
-  g_sinceTake = 0;
+  if (!OnSimThread()) return 0;  // (another sim's phase timer: the timeline's scan)
+  const double v = g_sim.sinceTake;
+  g_sim.sinceTake = 0;
   return v;
 }
 
-double LuaMsTotal(int s) { return s >= 0 && s < kSources ? g_bySource[s] : 0.0; }
+double LuaMsTotal(int s) { return s >= 0 && s < kSources ? g_sim.bySource[s] : 0.0; }
+
+double InterfaceLuaMs() { return static_cast<double>(g_uiNs.load(std::memory_order_relaxed)) / 1e6; }
 
 void ResetLuaTotals() {
-  g_sinceTake = 0;
-  for (double& v : g_bySource) v = 0;
+  if (!OnSimThread()) return;  // (another sim's first beat)
+  g_sim.sinceTake = 0;
+  for (double& v : g_sim.bySource) v = 0;
+  g_uiNs = 0;
   // ... and the beat breakdown's counts: the start-up's sections, calls, samples and call times are not the
   // first beat's (they were listed in beat 1's hitch report: a "CreateUnit (all) x51", calls of 28 s)
-  for (double& v : g_beatBySource) v = 0;
+  for (double& v : g_sim.beatBySource) v = 0;
   for (double& v : g_secMs) v = 0;
   for (int& v : g_secN) v = 0;
-  g_beatCalls.clear();
+  g_sim.beatCalls.clear();
   g_samples.clear();
   g_sampleTotal = 0;
   g_fnTime.clear();
@@ -288,10 +356,12 @@ double HitchMs() {
 }
 bool Hitch() { return HitchMs() > 0; }
 double NowMs() { return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count(); }
-int Depth() { return g_depth; }
-void NextLabel(const std::string& label) { g_nextLabel = label; }
+int Depth() { return OnSimThread() ? g_sim.depth : 0; }
+void NextLabel(lua_State* L, const std::string& label) {
+  if (Pick(L) == &g_sim) g_sim.nextLabel = label;
+}
 void AddCall(std::string label, double ms) {
-  if (ms >= 0.2) g_beatCalls.emplace_back(ms, "  (nested) " + std::move(label));
+  if (ms >= 0.2 && OnSimThread()) g_sim.beatCalls.emplace_back(ms, "  (nested) " + std::move(label));
 }
 void AddSection(int s, double ms) {
   g_secMs[s] += ms;
@@ -310,6 +380,7 @@ void SectionTimer::To(int s) {
 }
 
 void InstallLuaHooks(lua_State* L) {
+  if (!IsSim(L)) return;  // (the sim's state and its threads only: the interface's scheduler makes threads too)
   if (TotFile()) {  // (MOHO64_PROFILE_LUATOTAL: instead of the beat's hooks)
     static const int n = std::getenv("MOHO64_PROFILE_LUATOTAL_N") ? std::atoi(std::getenv("MOHO64_PROFILE_LUATOTAL_N")) : 2000;
     if (TotCalls()) lua_sethook(L, TotHook, LUA_MASKCALL, 0);
@@ -325,6 +396,8 @@ void InstallLuaHooks(lua_State* L) {
 }
 
 std::string TakeBeatReport(uint32_t tick, double beatMs, bool* hitch) {
+  *hitch = false;
+  if (!OnSimThread()) return {};  // (another sim's beat: the counts are the timed sim's)
   *hitch = Hitch() && beatMs >= HitchMs();
   std::string r;
   if (*hitch) {
@@ -339,8 +412,8 @@ std::string TakeBeatReport(uint32_t tick, double beatMs, bool* hitch) {
     std::snprintf(b, sizeof b, "profile hitch tick %u lua by source:", tick);
     r = b;
     for (int s = 0; s < kSources; ++s)
-      if (g_beatBySource[s] >= 0.05) {
-        std::snprintf(b, sizeof b, " %s %.2f", SourceName(s), g_beatBySource[s]);
+      if (g_sim.beatBySource[s] >= 0.05) {
+        std::snprintf(b, sizeof b, " %s %.2f", SourceName(s), g_sim.beatBySource[s]);
         r += b;
       }
     std::snprintf(b, sizeof b, "\nprofile hitch tick %u engine sections:", tick);
@@ -350,11 +423,12 @@ std::string TakeBeatReport(uint32_t tick, double beatMs, bool* hitch) {
         std::snprintf(b, sizeof b, " %s x%d %.2f ms;", kSecNames[s], g_secN[s], g_secMs[s]);
         r += b;
       }
-    std::stable_sort(g_beatCalls.begin(), g_beatCalls.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
-    for (size_t i = 0; i < g_beatCalls.size() && i < 16; ++i) {
-      std::snprintf(b, sizeof b, "\nprofile hitch tick %u call %7.2f ms ", tick, g_beatCalls[i].first);
+    auto& calls = g_sim.beatCalls;
+    std::stable_sort(calls.begin(), calls.end(), [](const auto& a, const auto& c) { return a.first > c.first; });
+    for (size_t i = 0; i < calls.size() && i < 16; ++i) {
+      std::snprintf(b, sizeof b, "\nprofile hitch tick %u call %7.2f ms ", tick, calls[i].first);
       r += b;
-      r += g_beatCalls[i].second;
+      r += calls[i].second;
     }
     if (g_sampleTotal > 0) {
       std::vector<std::pair<int, std::string>> v;
@@ -378,10 +452,10 @@ std::string TakeBeatReport(uint32_t tick, double beatMs, bool* hitch) {
       }
     }
   }
-  for (double& v : g_beatBySource) v = 0;
+  for (double& v : g_sim.beatBySource) v = 0;
   for (double& v : g_secMs) v = 0;
   for (int& v : g_secN) v = 0;
-  g_beatCalls.clear();
+  g_sim.beatCalls.clear();
   g_samples.clear();
   g_sampleTotal = 0;
   g_fnTime.clear();

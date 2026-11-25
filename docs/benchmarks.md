@@ -21,8 +21,9 @@ recordings are the same bytes (the check is below). At the end of a run it print
 - **The tick's time:** the mean, p50, p95 and p99, the longest tick, ticks per second, and the game-speed multiple
   (ticks per second / 10, since normal speed is ten beats a second).
 - **The Lua share:** the time inside the Lua VM. It is measured at the Lua API's two entry points (`lua_pcall`,
-  `lua_resume`): small hooks in `third_party/lua`, NULL unless the profile is on. Only the outermost call on the
-  sim's thread is timed.
+  `lua_resume`): small hooks in `third_party/lua`, NULL unless the profile is on. Only the outermost call of the
+  sim's Lua state (and its threads) on the thread running the beats is timed; every other state's Lua (moho64ui's
+  interface) is summed apart and printed as `profile: interface Lua <s> s` (docs/profiling.md, section 3).
   - Lua's own nested calls (pcall, `coroutine.resume`, a binding that calls back into Lua) count inside their
     caller.
   - The C++ work of a binding called from a script counts as Lua: it is the script's cost.
@@ -162,6 +163,15 @@ variable of the caller's environment is dropped.
   bytes, so run.fp reaches the disk every ~7 ticks.
 - `heavy.py compare A B` runs `tools/twocopies.py --compare` on the two runs' run.fp (the beats both have): exit 0
   and "identical N beats", or exit 1 and the first differing beat.
+- `heavy.py table NAME` reads the run's luatotal.txt: the top 20 functions by self time, the self time per owner
+  (M28, TvG, BlackOps, Total Mayhem, other mods, FAF base, by the function's path) and TvG's `XPOverTime` in ms per
+  beat, over the whole run and over ticks 36000 to the end (from `luatotal.36000.txt`, the copy `run` keeps of the
+  totals file as dumped at beat 36000). A mod's hooks are joined to the file they hook into one chunk named by that
+  file (`LoadScriptWithHooks`), so their functions are listed under that file's path at the lines after it: the
+  table places them by the run's "Hooked X with Y" log lines and the files' lengths (the base file from FAF's
+  gamedata archive, the hooks from `mods/` or the vault), and a hooked file whose parts it cannot all read stays FAF
+  base. `XPOverTime` is a thread's function, listed as `? ...\lua\sim\unit.lua:<line>`; the table finds it by its
+  line in TvG's hook.
 
 **Smoke run** (`run smoke --ticks 3000`, profile on): 3,000 ticks, 50.26 s, 16.75 ms/tick, `diverged_at` null (units
 47 / 152 / 275 / 454 / 683 at ticks 600-3000, as live); 83 s in all with ~25 s of start-up; run.fp 3,003 lines. A

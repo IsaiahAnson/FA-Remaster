@@ -286,6 +286,7 @@ bool ScanReplayMoments(const ScanArgs& args, Moments* out, std::atomic<int>* tic
   Sim sim(&vfs, hookDirs, args.modUids);
   sim.sessionMods = header->mods;
   sim.recordSuffix = ".scan";  // (MOHO64_RECORD, if set, is the watched game's)
+  sim.timedLua = false;  // (MOHO64_PROFILE's Lua timer, core/profile.h: the watched game's sim is the one timed)
   if (!sim.LoadRules()) return fail("the blueprints could not be loaded (see the log)");
   sim.collectHits = sim.collectImpacts = args.observe;
   if (!sim.Start(session)) return fail("the session could not be started (see the log)");

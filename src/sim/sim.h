@@ -763,6 +763,7 @@ class Sim {
   // for MOHO64_AI_RATINGS); the game itself never reads them
   std::shared_ptr<void> aiRatingsState, aiIndexState;
   std::shared_ptr<struct PhaseTimer> phaseTimer;  // sim/sim.cpp: MOHO64_PROFILE's phase times (measuring only)
+  bool timedLua = true;  // MOHO64_PROFILE: this sim's Lua is the one timed (set before Start; the timeline's scan: false)
   std::shared_ptr<struct OrderLatency> orderLatency;  // sim/sim.cpp: MOHO64_PROFILE's order latency (ProfileTrackOrder)
   // Counts for the debug and stats lines (MOHO64_DEBUG_COMBAT, MOHO64_STATS); nothing in the simulation reads them
   uint64_t firesSeen = 0, projectilesMade = 0, impactsSeen = 0;

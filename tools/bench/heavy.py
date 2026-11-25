@@ -7,7 +7,8 @@ docs/benchmarks.md section H1 has the numbers.
   heavy.py table NAME
 
 run: plays the replay (the whole of it unless --ticks) into %LOCALAPPDATA%\\FA Remastered\\lagwatch\\bench\\NAME\\
-     (game.log, stderr.txt, run.fp, luatotal.txt, result.json, and init.lua, the init it gives moho64). result.json:
+     (game.log, stderr.txt, run.fp, luatotal.txt, result.json, and init.lua, the init it gives moho64; with the
+     profile and past tick 36600, luatotal.36000.txt, the totals as dumped at beat 36000). result.json:
      ticks, sim_seconds and ms_per_tick from moho64's own timing line; late_ms_per_tick, the runner's wall clock from
      the first stats tick (every 600th) at or after tick 36000 to the last one, per tick between; diverged_at, the
      first stats tick whose unit count is more than 2% off the live game's (null: none); exe_commit, the tree's
@@ -15,12 +16,17 @@ run: plays the replay (the whole of it unless --ticks) into %LOCALAPPDATA%\\FA R
      A folder that holds a finished run (result.json with ticks > 0) is kept unless --force. moho64 is stopped
      when run.fp has not grown for 15 minutes (before the first beat too) or on Ctrl+C.
 compare: the beats both runs have, by tools/twocopies.py --compare (exit 0: identical, 1: differs).
-table: the script-owner table of a run's luatotal.txt (not built yet).
+table: a run's luatotal.txt: the top 20 functions by self time, the self time per owner (M28, TvG, BlackOps, Total
+     Mayhem, other mods, FAF base: by the function's path; a mod's hooks are listed under the file they hook, at the
+     lines after it, and are placed by the run's "Hooked" log lines and the files' lengths), and TvG's XPOverTime
+     (its line in TvG's hook) in ms per beat (the whole run, and ticks 36000 to the end when the run has
+     luatotal.36000.txt).
 """
 import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -43,7 +49,7 @@ STATS_EVERY = 600  # MOHO64_STATS writes its "moho64 stats tick" lines every thi
 # moho64 stops at the end of the replay's command stream (main.cpp RunSession).
 WHOLE_REPLAY_TICKS = 1_000_000_000
 STALL_SECONDS = 15 * 60  # run.fp not growing this long (from the launch, then from its last growth) is a hang
-OUTPUTS = ('game.log', 'stderr.txt', 'run.fp', 'luatotal.txt', 'result.json', 'init.lua')
+OUTPUTS = ('game.log', 'stderr.txt', 'run.fp', 'luatotal.txt', f'luatotal.{LATE_TICK}.txt', 'result.json', 'init.lua')
 
 STATS = re.compile(r'moho64 stats tick (\d+): units (\d+)')
 TIMING = re.compile(r'moho64: timing: .*?(\d+) ticks ([\d.]+) s \(([\d.]+) ms/tick\)')
@@ -130,6 +136,7 @@ def run(args):
     # every ~7 ticks. run.fp's growth is also the sign of life: none for STALL_SECONDS and moho64 is stopped.
     started = time.perf_counter()
     late = []  # (tick, wall seconds)
+    snapped = False
     offset, pending, grew = 0, b'', started
     error = None
     with open(out / 'stderr.txt', 'wb') as err:
@@ -155,6 +162,11 @@ def run(args):
                         tick = int(words[1])
                         if tick >= LATE_TICK and (not late or tick > late[-1][0]):
                             late.append((tick, now))
+                        # (luatotal.txt is dumped every 3000 beats: the one of beat LATE_TICK is kept for table's
+                        # late window, copied well after that dump and well before the next)
+                        if tick >= LATE_TICK + STATS_EVERY and not snapped and luatotal.exists():
+                            shutil.copyfile(luatotal, out / f'luatotal.{LATE_TICK}.txt')
+                            snapped = True
                         print(f'heavy: tick {tick} at {now - started:.1f} s', flush=True)
                 if done:
                     break
@@ -203,9 +215,200 @@ def compare(args):
     return subprocess.run([sys.executable, str(TWOCOPIES), '--compare', str(fa), str(fb)]).returncode
 
 
+# table: a function's owner by its source path (lower case, / for \). The folders are the real ones of the mods in
+# uids_heavy.txt; a short_src cut to "...<end of a folder>/..." is matched by that end.
+OWNERS = [('M28', ('m28-variant',)),
+          ('TvG', ('tvg_havocveterancy_lite',)),
+          ('BlackOps', ('blackopsfaf-acus', 'blackopsfaf-exunits', 'blackopsfaf-unleashed')),
+          ('Total Mayhem', ('totalmayhem',))]
+OWNER_ORDER = [o for o, _ in OWNERS] + ['other mods', 'FAF base']
+SNAPSHOT = f'luatotal.{LATE_TICK}.txt'  # run's copy of luatotal.txt as dumped at beat LATE_TICK (for the late window)
+
+
+def owner_of(function):
+    """The owner of a luatotal.txt function ("name short_src:line" or "name [C]")."""
+    path = function.split(' ', 1)[1].lower().replace('\\', '/') if ' ' in function else ''
+    for owner, folders in OWNERS:
+        if any(f'/{d}/' in path for d in folders):
+            return owner
+    if path.startswith('...') and '/' in path:  # (the folder's start cut off)
+        cut = path[3:].split('/', 1)[0]
+        for owner, folders in OWNERS:
+            if len(cut) >= 4 and any(d.endswith(cut) for d in folders):
+                return owner
+    return 'other mods' if '/mods/' in path else 'FAF base'
+
+
+VAULT_MODS = Path(os.environ['USERPROFILE']) / 'OneDrive' / 'Documents' / 'My Games' / 'Gas Powered Games' / \
+    'Supreme Commander Forged Alliance' / 'mods'  # (read only)
+GAMEDATA = Path('C:/ProgramData/FAForever/gamedata')
+
+
+def lines_of(data):
+    """The lines a part adds to a hooked chunk (LoadScriptWithHooks adds a newline where a file lacks one)."""
+    return data.count(b'\n') + (1 if data and not data.endswith(b'\n') else 0)
+
+
+def read_mounted(name, archive=None):
+    """A file of the game's file system as bytes, or None: /mods/<folder>/... from our mods or the vault, an absolute
+    path (the engine's own fixes) as it is, any other path from FAF's gamedata archives (`archive` first)."""
+    import zipfile
+    if name.startswith('/mods/'):
+        folder, _, rest = name[len('/mods/'):].partition('/')
+        for root in (OUR_MODS, VAULT_MODS):
+            p = root / folder / rest
+            if p.is_file():
+                return p.read_bytes()
+        return None
+    if re.match(r'^[a-z]:[\\/]', name, re.I):
+        p = Path(name)
+        return p.read_bytes() if p.is_file() else None
+    archives = sorted(GAMEDATA.glob('*'), key=lambda p: p.name.lower() != (archive or '').lower())
+    for a in archives:
+        try:
+            with zipfile.ZipFile(a) as z:
+                for n in z.namelist():
+                    if '/' + n.lower() == name.lower():
+                        return z.read(n)
+        except (zipfile.BadZipFile, OSError):
+            continue
+    return None
+
+
+def hook_ranges(log, rows):
+    """{hooked file: [(first line, last line, hook part)]} for the hooked chunks the totals name: a mod's hook is joined
+    to the file it hooks (script_state.cpp LoadScriptWithHooks), so its functions are listed under that file's path at
+    the lines after it. The parts and their order are the log's first "Hooked X with Y" run for X; a file whose parts
+    cannot all be read is left out (its functions stay FAF base)."""
+    order, seen, prev = {}, set(), None
+    for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+        m = re.search(r'Hooked (\S+) with (.+)$', line)
+        if not m:
+            prev = None
+            continue
+        base, part = m.group(1).lower(), m.group(2).strip()
+        if base in seen and prev != base:
+            continue  # (loaded again: the first run of lines is the order)
+        seen.add(base)
+        order.setdefault(base, []).append(part)
+        prev = base
+    ranges = {}
+    for base, parts in order.items():
+        src = next((n.split(' ', 1)[1] for n in rows if ' ' in n
+                    and n.split(' ', 1)[1].lower().replace('\\', '/').rsplit(':', 1)[0].endswith(base)), None)
+        if src is None:
+            continue
+        m = re.search(r'[\\/]([^\\/]+\.(?:nx2|faf|scd|zip))[\\/]', src, re.I)
+        data = read_mounted(base, m.group(1) if m else None)
+        if data is None:
+            continue
+        at, spans = lines_of(data), []
+        for part in parts:
+            d = read_mounted(part)
+            if d is None:
+                spans = None
+                break
+            spans.append((at + 1, at + lines_of(d), part, d))
+            at += lines_of(d)
+        if spans:
+            ranges[base] = spans
+    return ranges
+
+
+def place_of(function, ranges):
+    """(hooked file, line, hook part or None) of a function listed under a hooked file, else None."""
+    if ' ' not in function:
+        return None
+    where = function.split(' ', 1)[1].lower().replace('\\', '/')
+    path, _, line = where.rpartition(':')
+    if not line.isdigit():
+        return None
+    for base, spans in ranges.items():
+        if path.endswith(base):
+            n = int(line)
+            return base, n, next((p for a, b, p, _ in spans if a <= n <= b), None)
+    return None
+
+
+def read_totals(path):
+    """(header line, {function: (self_ms, total_ms)}) of a luatotal.txt (functions only, not its edges)."""
+    head, rows = '', {}
+    for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        if line.startswith('#'):
+            head = head or line.lstrip('# ')
+            continue
+        parts = line.split('\t')
+        if len(parts) == 5 and parts[0] != 'E':
+            a, b = rows.get(parts[4], (0.0, 0.0))  # (two functions can print alike: summed)
+            rows[parts[4]] = (a + float(parts[0]), b + float(parts[1]))
+    return head, rows
+
+
 def table(args):
-    print(f'heavy: the script-owner table is not built yet (Task 2); the raw totals: {BENCH / args.name / "luatotal.txt"}')
-    return 2
+    """The top 20 functions by self time, the self time per owner, and TvG's XPOverTime per beat (the whole run, and
+    the late window when the run has its snapshot)."""
+    out = BENCH / args.name
+    path = out / 'luatotal.txt'
+    if not path.exists():
+        print(f'heavy: no {path} (a run with the profile on writes it)')
+        return 2
+    head, rows = read_totals(path)
+    ticks = finished_ticks(out)
+    log = out / 'game.log'
+    ranges = hook_ranges(log, rows) if log.exists() else {}
+
+    def own(name):  # by path; a function in a hooked chunk's hook lines by the hook's path
+        place = place_of(name, ranges)
+        return owner_of('? ' + place[2]) if place and place[2] else owner_of(name)
+    per = lambda ms, n: f'{ms / n:8.3f}' if n else '       -'
+    print(f'heavy table {args.name}: {head}; {ticks or "?"} ticks (ms/beat over those)')
+    print('\nTop 20 functions by self time:')
+    print(f'  {"self ms":>10} {"ms/beat":>8} {"total ms":>10}  {"owner":<12}  function')
+    for name, (self_ms, total_ms) in sorted(rows.items(), key=lambda kv: -kv[1][0])[:20]:
+        print(f'  {self_ms:10.1f} {per(self_ms, ticks)} {total_ms:10.1f}  {own(name):<12}  {name}')
+    owners = {o: 0.0 for o in OWNER_ORDER}
+    for name, (self_ms, _) in rows.items():
+        owners[own(name)] += self_ms
+    all_ms = sum(owners.values()) or 1.0
+    print('\nPer owner (self time, which adds up to the sampled Lua):')
+    print(f'  {"owner":<12} {"self s":>9} {"share":>6} {"ms/beat":>8}')
+    for o in OWNER_ORDER:
+        print(f'  {o:<12} {owners[o] / 1000:9.2f} {100 * owners[o] / all_ms:5.1f}% {per(owners[o], ticks)}')
+    print(f'  {"all":<12} {all_ms / 1000:9.2f} {100.0:5.1f}% {per(all_ms, ticks)}')
+    print(f'  (a mod\'s hooks are listed under the file they hook, at the lines after it: {len(ranges)} hooked files '
+          'placed by the run\'s "Hooked" log lines; the functions of any other count by their path)')
+
+    # TvG's XPOverTime: a thread's function (named "?" in the totals), at its line in TvG's hook of /lua/sim/unit.lua
+    xp_at = set()
+    for base, spans in ranges.items():
+        for a, _, part, data in spans:
+            if '/tvg_havocveterancy_lite/' in part.lower():
+                for i, text in enumerate(data.decode('utf-8', 'replace').splitlines()):
+                    if re.match(r'\s*XPOverTime\s*=\s*function', text):
+                        xp_at.add((base, a + i))
+
+    def xp(rows_):
+        hits = {n: v for n, v in rows_.items() if n.split(' ', 1)[0] == 'XPOverTime'
+                or (place_of(n, ranges) or (None, None))[:2] in xp_at}
+        return hits, sum(v[0] for v in hits.values()), sum(v[1] for v in hits.values())
+    hits, xs, xt = xp(rows)
+    print('\nTvG XPOverTime' + (':' if hits else ': not in the totals'))
+    for n in hits:
+        print(f'  ({n})')
+    if hits:
+        print(f'  whole run:   self {per(xs, ticks).strip()} ms/beat, total {per(xt, ticks).strip()} ms/beat '
+              f'({xs:.1f} / {xt:.1f} ms over {ticks or "?"} ticks)')
+    snap = out / SNAPSHOT
+    if hits and snap.exists() and ticks > LATE_TICK:
+        _, early = read_totals(snap)
+        _, es, et = xp(early)
+        n = ticks - LATE_TICK
+        print(f'  late window: self {per(xs - es, n).strip()} ms/beat, total {per(xt - et, n).strip()} ms/beat '
+              f'(ticks {LATE_TICK}-{ticks}: {xs - es:.1f} / {xt - et:.1f} ms; {SNAPSHOT} minus the end)')
+    elif hits:
+        print(f'  late window: none (the run has no {SNAPSHOT}: it ended before tick {LATE_TICK + STATS_EVERY}, or ran '
+              'without the profile)')
+    return 0
 
 
 def main():

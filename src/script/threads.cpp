@@ -313,8 +313,8 @@ void ThreadScheduler::Step(Thread& t) {
   int nargs = t.started ? 0 : t.pendingArgs;
   t.started = true;
   g_threadError.clear();
-  if (t.profSource >= 0) prof::NextSource(t.profSource);  // (MOHO64_PROFILE only)
-  if (prof::Hitch() && t.profLabel) prof::NextLabel(*t.profLabel);
+  if (t.profSource >= 0) prof::NextSource(t.co, t.profSource);  // (MOHO64_PROFILE only; the sim's threads only)
+  if (prof::Hitch() && t.profLabel) prof::NextLabel(t.co, *t.profLabel);
 #if defined(TRACY_ENABLE)
   const TracyCZoneCtx zone = ___tracy_emit_zone_begin(static_cast<const ___tracy_source_location_data*>(t.traceZone),
                                                       t.traceZone != nullptr);

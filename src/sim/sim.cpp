@@ -1028,7 +1028,6 @@ Sim::Sim(Vfs* vfs, std::vector<std::string> hookDirs, std::vector<std::string> m
       navSpec_(std::make_unique<Speculation<NavAhead>>("NAV")),
       commandIds(std::make_shared<CommandIdPool>()) {
   snapshots_ = std::make_unique<SyncSnapshots>();  // (sim/sim_snapshot.h)
-  prof::InstallLuaTimer();  // MOHO64_PROFILE only (core/profile.h): the Lua timer on the sim's thread
   // (MOHO64_PAR_MOTION / AIM / NAV: read here as given; Start(SessionDescription) settles their default, ParDefault)
   if (workers_->Threads() > 1 || workers_->Check().mode != ParCheck::kOff)
     Logf(LogLevel::Info, "moho64: the sim's worker pool: %d thread(s)%s", workers_->Threads(),
@@ -1065,6 +1064,7 @@ Sim::~Sim() {
   ReleaseAnimators(*this);
   armies_.clear();
   threads_.reset();
+  if (state_) prof::ForgetLuaState(state_->L());  // (MOHO64_PROFILE: the sim's state goes, the timer forgets it first)
   state_.reset();
   // per-sim tables kept by address: last, as the teardown above may still use them
   LandNavForget(*this);
@@ -1384,6 +1384,7 @@ bool Sim::Start(const ReplayHeader& replay) {
   state_ = std::make_unique<ScriptState>(ScriptState::Kind::Sim, vfs_);
   state_->gameVersion = gameVersion;  // (GetVersion: the session's, Start(SessionDescription))
   lua_State* L = state_->L();
+  prof::InstallLuaTimer(L, timedLua);  // MOHO64_PROFILE only (core/profile.h): the Lua timer, this state as the sim's
   // The collector (third_party/lua/lgcinc.c, gc_design.md). With the fixes the incremental one: stepped only at the
   // beat's end, by object counts, so its moments are the same on every machine and a collection never stops a beat
   // for long. Without them Lua 5.0's classic one, exactly the collector the original's replays were compared with.
@@ -2179,6 +2180,7 @@ struct PhaseTimer {
                            "threads",     "entitypass",       "anim",     "projectiles", "recon",
                            "formations",  "killcleanup",      "advancecoords", "destroy+sync"};
   double total[kN] = {}, lua[kN] = {};        // since the last report
+  bool luaTimed = true;  // the sim's timedLua: false, its Lua is not counted (core/profile.h) and none is listed
   double beatMs[kN] = {}, beatLua[kN] = {};  // this beat's (MOHO64_PROFILE_HITCH)
   double runTotal[kN] = {}, runLua[kN] = {};  // the whole run
   double luaBetween = 0;                      // Lua between the ticks (the command stream, the host)
@@ -2208,7 +2210,7 @@ struct PhaseTimer {
     if (!on) return;
     const float ms = std::chrono::duration<float, std::milli>(t - tickStart).count();
     tickMs.push_back(ms);
-    if (tickMs.size() % 3000 == 0) prof::DumpLuaTotals();  // (MOHO64_PROFILE_LUATOTAL only)
+    if (luaTimed && tickMs.size() % 3000 == 0) prof::DumpLuaTotals();  // (MOHO64_PROFILE_LUATOTAL only)
     if (prof::Hitch()) {  // MOHO64_PROFILE_HITCH: the beat's breakdown when it took long enough (core/profile.h)
       bool hitch = false;
       const std::string rest = prof::TakeBeatReport(tick, ms, &hitch);
@@ -2258,9 +2260,14 @@ struct PhaseTimer {
       fprintf(stderr, "profile: phase %-16s %8.2f s (%5.1f%%), Lua %8.2f s (%5.1f%% of the phase)\n", names[i],
               runTotal[i] / 1000.0, 100.0 * runTotal[i] / sum, runLua[i] / 1000.0,
               runTotal[i] > 0 ? 100.0 * runLua[i] / runTotal[i] : 0.0);
-    for (int s = 0; s < prof::kSources; ++s)
-      fprintf(stderr, "profile: Lua source %-16s %8.2f s\n", prof::SourceName(s), prof::LuaMsTotal(s) / 1000.0);
-    prof::DumpLuaTotals();
+    if (luaTimed) {
+      for (int s = 0; s < prof::kSources; ++s)
+        fprintf(stderr, "profile: Lua source %-16s %8.2f s\n", prof::SourceName(s), prof::LuaMsTotal(s) / 1000.0);
+      fprintf(stderr, "profile: interface Lua %.2f s\n", prof::InterfaceLuaMs() / 1000.0);  // (every other state's)
+      prof::DumpLuaTotals();
+    } else {
+      fputs("profile: (this sim's Lua is not timed: the replay timeline's scan beside the game)\n", stderr);
+    }
     if (parallel) fputs(parallel->Summary(sum).c_str(), stderr);  // (the parallel stages, core/workers.h; empty when none ran)
   }
 };
@@ -2753,6 +2760,7 @@ void Sim::Tick() {
       if (!told.exchange(true)) Logf(LogLevel::Info, "moho64: %s%s", place::Describe().c_str(), pinned ? "" : " (the sim's thread not pinned)");
     }
   }
+  if (state_) prof::AdoptSimThread(state_->L());  // (MOHO64_PROFILE only: the sim's Lua is timed on this beat's thread)
   if (rec_) RecorderBeat();  // labhook's AdvanceBeat entry: the state after the previous tick
   beatStarted_ = true;
   ++tick_;
@@ -2760,6 +2768,7 @@ void Sim::Tick() {
   if (!phaseTimer) {
     phaseTimer = std::make_shared<PhaseTimer>();
     phaseTimer->parallel = workers_->Stats();  // (shared: the timer reports when it goes, after the pool)
+    phaseTimer->luaTimed = timedLua;
     MOHO_THREAD_NAME("sim");
   }
   PhaseTimer& phases = *phaseTimer;

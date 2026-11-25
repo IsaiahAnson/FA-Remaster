@@ -117,6 +117,20 @@ replays, B1 and b8 give main's fingerprints (section 6).
   "load: AI unit ratings".
 - **The host** (`moho64`): "commands in" (the command stream before each beat) and "host: after the beat".
 
+**`MOHO64_PROFILE`'s Lua timer is kept per Lua state** (2026-11-25, `src/core/profile.cpp`). Its figures (the Lua
+share, the phases' Lua, the Lua by source, the hitch beat's script calls, `MOHO64_PROFILE_LUATOTAL`'s file) are the
+sim's Lua only: the sim's main state and its threads (`lua_gpg_sameglobal`, the same global state), counted on the
+thread that runs the beats (`prof::AdoptSimThread` at the start of each `Sim::Tick`: moho64ui runs the beats on a
+thread of their own, catch-up beats and `MOHO64UI_BEATS_HERE=1` on the window's). The Lua of every other state (the
+interface's, the front end's, the loading thread's rules) is only summed, from any thread, and printed apart at the
+end as `profile: interface Lua <s> s`. A replay in moho64ui plays a second sim beside the game, the timeline's scan
+(`sim/moments.cpp`, `Sim::timedLua = false`): its Lua is in no count (its phase block prints without the Lua lines,
+and it writes no totals file; its rules state's loading is in the interface's sum), and with two timed sims
+(`--together`) the last one started is the one timed. The debug hooks (`MOHO64_PROFILE_LUASAMPLE`, `_LUACALLS`) and the collector's
+timer go on the sim's states only. Before this, moho64ui's interface Lua and the sim's shared one counter and one
+owner thread: the interface's scripts filled the totals file, the sim's Lua read as ~0.6% of the threads phase, and a
+profiled windowed replay could crash while the sim's scripts loaded (the label string written from two threads).
+
 ## 4. Lua function zones: `MOHO64_TRACY_LUA`
 
 `MOHO64_TRACY_LUA=all` (or `=<n>`: the outer n levels of Lua calls on each thread) makes a zone of every Lua and C
