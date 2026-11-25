@@ -344,6 +344,23 @@ def read_totals(path):
     return head, rows
 
 
+def owner_in(name, ranges):
+    """A function's owner: by its path; a function in a hooked chunk's hook lines by the hook's path."""
+    place = place_of(name, ranges)
+    return owner_of('? ' + place[2]) if place and place[2] else owner_of(name)
+
+
+def owner_totals(path, log=None):
+    """(header, rows, ranges, {owner: self ms} in OWNER_ORDER) of a Lua totals file (MOHO64_PROFILE_LUATOTAL's), the
+    hooks placed by `log`'s "Hooked" lines when it exists. Lag Watch's summary uses it too."""
+    head, rows = read_totals(path)
+    ranges = hook_ranges(log, rows) if log is not None and log.exists() else {}
+    owners = {o: 0.0 for o in OWNER_ORDER}
+    for name, (self_ms, _) in rows.items():
+        owners[owner_in(name, ranges)] += self_ms
+    return head, rows, ranges, owners
+
+
 def table(args):
     """The top 20 functions by self time, the self time per owner, and TvG's XPOverTime per beat (the whole run, and
     the late window when the run has its snapshot)."""
@@ -352,23 +369,15 @@ def table(args):
     if not path.exists():
         print(f'heavy: no {path} (a run with the profile on writes it)')
         return 2
-    head, rows = read_totals(path)
+    head, rows, ranges, owners = owner_totals(path, out / 'game.log')
     ticks = finished_ticks(out)
-    log = out / 'game.log'
-    ranges = hook_ranges(log, rows) if log.exists() else {}
-
-    def own(name):  # by path; a function in a hooked chunk's hook lines by the hook's path
-        place = place_of(name, ranges)
-        return owner_of('? ' + place[2]) if place and place[2] else owner_of(name)
+    own = lambda name: owner_in(name, ranges)
     per = lambda ms, n: f'{ms / n:8.3f}' if n else '       -'
     print(f'heavy table {args.name}: {head}; {ticks or "?"} ticks (ms/beat over those)')
     print('\nTop 20 functions by self time:')
     print(f'  {"self ms":>10} {"ms/beat":>8} {"total ms":>10}  {"owner":<12}  function')
     for name, (self_ms, total_ms) in sorted(rows.items(), key=lambda kv: -kv[1][0])[:20]:
         print(f'  {self_ms:10.1f} {per(self_ms, ticks)} {total_ms:10.1f}  {own(name):<12}  {name}')
-    owners = {o: 0.0 for o in OWNER_ORDER}
-    for name, (self_ms, _) in rows.items():
-        owners[own(name)] += self_ms
     all_ms = sum(owners.values()) or 1.0
     print('\nPer owner (self time, which adds up to the sampled Lua):')
     print(f'  {"owner":<12} {"self s":>9} {"share":>6} {"ms/beat":>8}')

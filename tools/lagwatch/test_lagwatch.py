@@ -64,6 +64,108 @@ def test_archive_replay_copies_only_a_newer_file():
     assert src.read_bytes() == b"replay"  # (the original is only copied)
 
 
+def test_verdict_card_when_gpu_pegged():
+    gpu = [{"t": t, "util": 98} for t in range(0, 600, 2)]
+    frames = [{"t": t, "ms": 40.0, "showing": 30.0} for t in range(0, 600)]
+    assert lagwatch.limit_verdict(gpu, frames, 0, 600) == "card"
+
+
+def test_verdict_thread_when_gpu_idle():
+    gpu = [{"t": t, "util": 35} for t in range(0, 600, 2)]
+    frames = [{"t": t, "ms": 40.0, "showing": 4.0} for t in range(0, 600)]
+    assert lagwatch.limit_verdict(gpu, frames, 0, 600) == "frame thread"
+
+
+def test_verdict_neither_between_70_and_90():
+    gpu = [{"t": t, "util": 80} for t in range(0, 600, 2)]
+    frames = [{"t": t, "ms": 40.0, "showing": 4.0} for t in range(0, 600)]
+    assert lagwatch.limit_verdict(gpu, frames, 0, 600) == "neither"
+
+
+def test_verdict_boundaries_90_is_card_70_is_not_thread():
+    frames = [{"t": t, "ms": 40.0, "showing": 4.0} for t in range(0, 600)]
+    assert lagwatch.limit_verdict([{"t": t, "util": 90} for t in range(0, 600, 2)], frames, 0, 600) == "card"
+    assert lagwatch.limit_verdict([{"t": t, "util": 70} for t in range(0, 600, 2)], frames, 0, 600) == "neither"
+
+
+def test_verdict_idle_card_short_frames_is_neither():
+    gpu = [{"t": t, "util": 35} for t in range(0, 600, 2)]
+    frames = [{"t": t, "ms": 33.0, "showing": 4.0} for t in range(0, 600)]  # (33 is not over 33)
+    assert lagwatch.limit_verdict(gpu, frames, 0, 600) == "neither"
+
+
+def test_verdict_empty_rows_is_neither():
+    assert lagwatch.limit_verdict([], [], 0, 600) == "neither"
+    # no card samples: an idle card cannot be told, however long the frames
+    assert lagwatch.limit_verdict([], [{"t": 5, "ms": 200.0, "showing": 1.0}], 0, 600) == "neither"
+
+
+def test_verdict_counts_only_the_stretch():
+    gpu = [{"t": t, "util": 98} for t in range(0, 600, 2)] + [{"t": t, "util": 20} for t in range(600, 1200, 2)]
+    frames = [{"t": t, "ms": 50.0, "showing": 2.0} for t in range(0, 1200)]
+    assert lagwatch.limit_verdict(gpu, frames, 0, 600) == "card"
+    assert lagwatch.limit_verdict(gpu, frames, 600, 1200) == "frame thread"
+    assert lagwatch.limit_verdict(gpu, frames, 1200, 1800) == "neither"  # (a stretch with no samples)
+
+
+GPU_CSV = '''gpu_pct, memory_pct, memory_used_mb, temperature_c, clock_mhz, pstate
+25, 24, 1168, 53.12, 210, P8
+13, 1, 1198, 54.09, 1665, P0
+[N/A], 1, 1198, 54.16, 540, P0
+23, 1, 1198, 54.16, 345, P0
+'''
+
+
+def test_read_gpu_rows_two_seconds_apart():
+    d = Path(tempfile.mkdtemp())
+    (d / "gpu.csv").write_text(GPU_CSV, encoding="ascii")
+    rows = lagwatch.read_gpu(d / "gpu.csv")
+    # (a row that is not a number keeps its place in time but is left out)
+    assert rows == [{"t": 0.0, "util": 25.0}, {"t": 2.0, "util": 13.0}, {"t": 6.0, "util": 23.0}]
+    assert lagwatch.read_gpu(d / "none.csv") == []
+
+
+LONG_LINE = ("info: moho64ui: long frame {n} ({at:.1f} s): 45.0 ms: before 0.0, wait 0.0, input 0.3, scripts 2.6, drawing 6.4 "
+             "(recording 1.9), host 0.5, showing 30.0 (the world's picture 30.0)\n")
+
+
+def test_verdict_lines_on_the_game_clock():
+    # the window's clock runs 11 s behind the launch's (as in the 2026-11-09 run); the game starts at launch 100 s
+    log = MAP_LINE
+    for wall in range(0, 1300):
+        log += f"info: LAGWATCH sample wall={wall}.00 sim={wall}.00 rate=0 asked=0 paused=false\n"
+        log += LONG_LINE.format(n=wall, at=89 + wall + 0.5)
+    d = Path(tempfile.mkdtemp())
+    (d / "game.log").write_text(log, encoding="utf-8")
+    _, games, _, _ = lagwatch.read_log(d / "game.log")
+    gpu = [{"t": float(t), "util": 97.0 if t < 700 else 30.0} for t in range(0, 1500, 2)]
+    lines = lagwatch.verdict_lines(games[0], gpu, 100.0)
+    text = "\n".join(lines)
+    assert "0:00-10:00: **card**" in text, text
+    assert "10:00-20:00: **frame thread**" in text, text
+    assert "20:00-21:39" in text, text  # (the last, short stretch, to the game's last sample)
+
+
+TOTALS = '''# mode time; samples 10, sampled 1.0 s of Lua
+# self_ms\ttotal_ms\tsamples\tcalls\tfunction
+600.0\t700.0\t6\t0\tGetCombatThreatRating ...\\fa-remaster\\mods\\m28-variant\\lua\\ai\\m28unitinfo.lua:748
+300.0\t300.0\t3\t0\tOnCreate /lua/sim/unit.lua:100
+100.0\t100.0\t1\t0\tFoo /mods/somemod/lua/foo.lua:5
+E\t1\t2\t3\tedge
+'''
+
+
+def test_script_owner_lines_from_the_totals():
+    d = Path(tempfile.mkdtemp())
+    (d / "lua_totals.txt").write_text(TOTALS, encoding="utf-8")
+    (d / "game.log").write_text("info: nothing hooked\n", encoding="utf-8")
+    text = "\n".join(lagwatch.script_owner_lines(d, 1000))
+    assert "| M28 | 0.60 | 60% | 0.600 |" in text, text
+    assert "| FAF base | 0.30 | 30% | 0.300 |" in text, text
+    assert "| other mods | 0.10 | 10% | 0.100 |" in text, text
+    assert lagwatch.script_owner_lines(Path(tempfile.mkdtemp()), 1000) == []  # (no totals: no table)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

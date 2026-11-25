@@ -6,8 +6,10 @@ Usage (from a shortcut, with pythonw, or a terminal):
 
 Each run gets a folder under %LOCALAPPDATA%\\FA Remastered\\lagwatch\\<date_time>: game.log (the game's log with the timing lines),
 system.csv (once a second: process, threads, memory, disk, cores), gpu.csv, stdout.txt, stderr.txt (the end-of-run profile), run.json (with
-the exe's commit, the mods, the map), <run>.SCFAReplay (a copy of the game's LastGame replay when the run wrote one), and summary.md, which
-is written when the game closes, a crash included. Nothing else on the PC is changed.
+the exe's commit, the mods, the map), <run>.SCFAReplay (a copy of the game's LastGame replay when the run wrote one), lua_totals.txt (with
+--lua-totals), and summary.md, which is written when the game closes, a crash included. The summary says for each 10 minutes of a game
+whether the card or the frame thread held the frame rate, and with --lua-totals the Lua time per script owner (tools/bench/heavy.py's
+owners). Nothing else on the PC is changed.
 """
 import argparse
 import csv
@@ -15,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -121,7 +124,7 @@ def start_gpu_log(out):
 def play(args, out, extra):
     env = dict(os.environ, MOHO64_PROFILE='1', MOHO64_PROFILE_HITCH=f'{args.hitch_ms:g}', MOHO64UI_LONG_FRAMES=f'{args.long_frame_ms:g}', MOHO64UI_BEAT_LOG='1', MOHO64_STATS='1')
     if args.lua_totals:
-        env['MOHO64_PROFILE_LUATOTAL'] = str(out / 'lua_totals.txt')
+        env['MOHO64_PROFILE_LUATOTAL'] = str(out / LUA_TOTALS)
     cmd = [str(EXE), '--init', INIT] + ([] if args.no_window else ['--window']) + ['--log', str(out / 'game.log'), '--quiet', '--game-lua', str(SAMPLER)] + extra
     started = datetime.now()
     started_s = time.time()
@@ -281,7 +284,9 @@ def read_log(path):
             if 'long frame' in line:
                 m = R_LONG.search(line)
                 if m:
-                    cur.longs.append(parse_long(m))
+                    v = parse_long(m)
+                    v['wall'] = cur.samples[-1][0] if cur.samples else None  # (the game's clock at its last sample)
+                    cur.longs.append(v)
                     continue
             if 'for the beat at' in line:
                 m = R_WAIT.search(line)
@@ -395,6 +400,114 @@ def number(text):
         return None
 
 
+# ---- the card or the frame thread ----
+
+GPU_EVERY_S = 2.0  # (nvidia-smi's -l 2, start_gpu_log)
+STRETCH_S = 600.0
+CARD_BUSY_PCT = 90.0  # the card's median use at or above this: the card held the frame rate
+CARD_IDLE_PCT = 70.0  # under this, with long frames over LONG_FRAME_MS: the frame thread did
+LONG_FRAME_MS = 33.0
+
+
+def read_gpu(path):
+    """gpu.csv as [{'t': seconds from the launch, 'util': the card's use, %}]. nvidia-smi writes a row every 2 s from
+    its start (just after the game's launch) with no time of its own, so row i is at 2*i s; a row whose use is not a
+    number ("[N/A]") is left out."""
+    if not path.exists():
+        return []
+    rows = []
+    with open(path, newline='', encoding='ascii', errors='replace') as f:
+        reader = csv.reader(f, skipinitialspace=True)
+        next(reader, None)
+        for i, row in enumerate(reader):
+            util = number(row[0]) if row else None
+            if util is not None:
+                rows.append({'t': i * GPU_EVERY_S, 'util': util})
+    return rows
+
+
+def stretch_numbers(gpu_rows, frame_rows, start_s, end_s):
+    """(the card's median use or None, the median long frame in ms or None, how many long frames) in [start_s, end_s)."""
+    util = [r['util'] for r in gpu_rows if start_s <= r['t'] < end_s]
+    ms = [r['ms'] for r in frame_rows if start_s <= r['t'] < end_s]
+    return (statistics.median(util) if util else None), (statistics.median(ms) if ms else None), len(ms)
+
+
+def limit_verdict(gpu_rows, frame_rows, start_s, end_s):
+    """What held the frame rate in [start_s, end_s): "card" when the card's median use is 90% or more; "frame thread"
+    when it is under 70% and the median long frame is over 33 ms; else "neither" (no card samples in it included)."""
+    util, ms, _ = stretch_numbers(gpu_rows, frame_rows, start_s, end_s)
+    if util is None:
+        return 'neither'
+    if util >= CARD_BUSY_PCT:
+        return 'card'
+    if util < CARD_IDLE_PCT and ms is not None and ms > LONG_FRAME_MS:
+        return 'frame thread'
+    return 'neither'
+
+
+def frame_rows(game):
+    """The game's long frames as [{'t', 'ms', 'showing'}] on the game's clock (real seconds from its start). A long
+    frame's time is the window's clock, which starts some seconds after the launch; it is moved to the game's by the
+    median gap between a frame's time and the game's last sample before it (to within the samples' second)."""
+    gaps = [f['at_s'] - f['wall'] for f in game.longs if f.get('wall') is not None]
+    if not gaps:
+        return []
+    off = statistics.median(gaps)
+    return [{'t': f['at_s'] - off, 'ms': f['ms'], 'showing': f['showing']} for f in game.longs]
+
+
+def verdict_lines(game, gpu, start_s):
+    """One verdict per 10 minutes of real time from the game's start to its last sample. start_s: the game's start
+    on the launch's clock (gpu.csv's)."""
+    if not gpu or not game.samples:
+        return []
+    end = game.samples[-1][0]
+    cards = [{'t': r['t'] - start_s, 'util': r['util']} for r in gpu]
+    frames = frame_rows(game)
+    lines = ['### Card or frame thread, per 10 minutes\n',
+             f'Real time from the game\'s start. **card**: the card\'s median use {CARD_BUSY_PCT:.0f}% or more; **frame thread**: '
+             f'under {CARD_IDLE_PCT:.0f}% with the median long frame over {LONG_FRAME_MS:.0f} ms; else neither.\n']
+    a = 0.0
+    while a < end:
+        b = min(a + STRETCH_S, end)
+        util, ms, n = stretch_numbers(cards, frames, a, b)
+        verdict = limit_verdict(cards, frames, a, b)
+        util_text = f'{util:.0f}%' if util is not None else 'no samples'
+        ms_text = f', median {ms:.0f} ms' if ms is not None else ''
+        lines.append(f'- {clock(a)}-{clock(b)}: **{verdict}** (card use median {util_text}; {n} long frame{"" if n == 1 else "s"}{ms_text})')
+        a += STRETCH_S
+    lines.append('')
+    return lines
+
+
+# ---- the script owners (with --lua-totals) ----
+
+LUA_TOTALS = 'lua_totals.txt'
+
+
+def script_owner_lines(out, ticks):
+    """The Lua self time per owner (M28, TvG, BlackOps, Total Mayhem, other mods, FAF base) from the run's totals
+    file, by tools/bench/heavy.py's owners (a mod's hooks placed by the log's "Hooked" lines). [] without the file."""
+    path = out / LUA_TOTALS
+    if not path.exists():
+        return []
+    sys.path.insert(0, str(REPO / 'tools' / 'bench'))
+    import heavy
+    head, _, ranges, owners = heavy.owner_totals(path, out / 'game.log')
+    all_ms = sum(owners.values()) or 1.0
+    lines = [f'## Script owners ({LUA_TOTALS})\n',
+             f'{head}. Self time, which adds up to the sampled Lua; '
+             f'{f"ms/beat over the {ticks} ticks played" if ticks else "no ms/beat (no game ticks in the log)"}. A mod\'s hooks '
+             f'count as the mod\'s ({len(ranges)} hooked files placed by the log\'s "Hooked" lines).\n',
+             '| Owner | Self s | Share | ms/beat |', '|---|---|---|---|']
+    for o in heavy.OWNER_ORDER:
+        per = f'{owners[o] / ticks:.3f}' if ticks else '-'
+        lines.append(f'| {o} | {owners[o] / 1000:.2f} | {100 * owners[o] / all_ms:.0f}% | {per} |')
+    lines.append('')
+    return lines
+
+
 def speed_rows(game):
     """Five-second stretches, paused ones left out: (game seconds at the end, real seconds, speed reached, speed asked, speed the pace was set to).
     Five seconds because a one-second sample can be off by a whole beat. Rates are the game's log scale: 10^(rate / 10) times normal."""
@@ -420,7 +533,7 @@ def rows_of_game(n, game, system):
     return [r for r in rows if r['elapsed_s'] <= last]
 
 
-def write_game(n, game, system, hitch_ms):
+def write_game(n, game, system, hitch_ms, gpu=None):
     lines = []
     finding = []
     speeds = speed_rows(game)
@@ -557,6 +670,10 @@ def write_game(n, game, system, hitch_ms):
             lines.append('What ran long in them: ' + ', '.join(f'{k} {v:.0f} ms' for k, v in notes.most_common(10)) + '\n')
         top_part = max(parts.items(), key=lambda kv: kv[1])
         finding.append((total / 1000 * 0.5, f'Game {n}: {len(game.longs)} long frames (worst {worst:.0f} ms), mostly {top_part[0]}{" / " + notes.most_common(1)[0][0] if notes else ""}.'))
+    # The card or the frame thread, per 10 minutes (the game's start on gpu.csv's clock: its first row in system.csv).
+    started = [r['elapsed_s'] for r in system if r.get('game_no') == n]
+    if gpu and started:
+        lines.extend(verdict_lines(game, gpu, started[0]))
     if game.waits:
         where = Counter()
         for ms, text in game.waits:
@@ -597,6 +714,7 @@ def summarize(out):
     hitch = float(info.get('hitch_ms', 100))
     menus, games, crash, window = read_log(out / 'game.log')
     system = read_csv(out / 'system.csv')
+    gpu = read_gpu(out / 'gpu.csv')
     code = info.get('exit_code')
     name = EXIT_NAMES.get(code, f'exit code {code:#x}') if code is not None else 'not recorded'
     head = ['# Lag Watch summary\n']
@@ -613,7 +731,7 @@ def summarize(out):
         head.append('')
     body, findings = [], []
     for i, g in enumerate(games, 1):
-        lines, f = write_game(i, g, system, hitch)
+        lines, f = write_game(i, g, system, hitch, gpu)
         body.extend(lines)
         findings.extend(f)
     head.append('## What to look at first\n')
@@ -637,6 +755,7 @@ def summarize(out):
         tail.append(f'## Script errors in the menus and loading ({sum(menus.errors.values())})\n')
         tail.extend(f'- x{count}: `{text}`' for text, count in menus.errors.most_common(8))
         tail.append('')
+    tail.extend(script_owner_lines(out, sum(int(round(g.samples[-1][1] * 10)) for g in games if g.samples)))
     (out / 'summary.md').write_text('\n'.join(head + body + tail) + '\n', encoding='utf-8')
 
 
