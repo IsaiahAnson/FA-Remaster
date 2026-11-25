@@ -131,12 +131,18 @@ fix mods, and more). It was played in moho64ui under Lag Watch (session `2026-11
   that the session's mods differ from the mounted ones).
 - **The late window:** tick 36000 to the end.
 
-**The runner:** `python tools/bench/heavy.py run NAME [--ticks N] [--env K=V]... [--mods-file FILE] [--no-profile]`
-writes `%LOCALAPPDATA%\FA Remastered\lagwatch\bench\NAME\` (game.log, stderr.txt, run.fp, luatotal.txt, init.lua,
-result.json). It launches, from the repository folder:
+**The runner:** `python tools/bench/heavy.py run NAME [--ticks N] [--env K=V]... [--mods-file FILE] [--no-profile]
+[--force]` writes `%LOCALAPPDATA%\FA Remastered\lagwatch\bench\NAME\` (game.log, stderr.txt, run.fp, luatotal.txt,
+init.lua, result.json). It launches, from the repository folder:
 
     build-zig\moho64.exe --init <NAME>\init.lua --mods tools\bench\uids_heavy.txt --our-mods mods
-        --sim <the replay> --log <NAME>\game.log [--ticks N]
+        --sim <the replay> --log <NAME>\game.log --ticks <N, or 1000000000: the whole replay>
+
+(moho64's own `--ticks` default is 0 beats; it stops at the end of the replay's command stream.) A folder holding a
+finished run (result.json with ticks > 0) is kept unless `--force`. The live log and the commit are read before the
+launch, so a missing one fails at once. moho64 is stopped when run.fp has not grown for 15 minutes (before the first
+beat too) or on Ctrl+C. result.json then still gets written, with an `error`, and the exit status is 1, as for a run
+of 0 ticks or a non-zero `exit_code`.
 
 with `MOHO64_THREADS=16 MOHO64_FIXES=1 MOHO64_STATS=1 MOHO64_FINGERPRINT=<NAME>\run.fp`, and unless `--no-profile`
 `MOHO64_PROFILE=1 MOHO64_PROFILE_HITCH=100 MOHO64_PROFILE_LUATOTAL=<NAME>\luatotal.txt`. Every other `MOHO64_`
