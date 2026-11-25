@@ -237,6 +237,17 @@ TvG XPOverTime:
   late window: self 0.031 ms/beat, total 0.599 ms/beat (ticks 36000-46303: 322.5 / 6172.1 ms; luatotal.36000.txt minus the end)
 ```
 
+**The exact speedups** (`run b117`, `--no-profile`, exe of `7bff3664`: `-mcpu=x86_64_v2` plus upstream's batch 117):
+46,303 ticks, 66.41 ms/tick, late 87.83 ms/tick, `diverged_at` null, identical to base-b over 46,498 beats. Against the
+baselines (late 86.18 and 90.74, noise 4.56) that is no measurable change here; both stay in because they are exact
+and upstream's. Each was also proven alone on the first 12,000 ticks (`v2-short` = base, `b117-short` = `v2-short`,
+12,001 beats each), the speedtest fingerprint is unchanged, and the collector's own check
+(`MOHO64_GC_VERIFYORDER=1 MOHO64_GC_VERIFYLOG=1`, 12,000 ticks) verified 5,753,229 rescans with no failure. One full
+run covers both changes; a full run of the flag alone was not made.
+
+The same run's stats lines give the first honest heap figure: `lua heap true` is 10.7 GB at tick 36,000 and 10.1 GB
+at 46,200 (the old 32-bit figure read 2.3 GB and 1.7 GB), with 55.2 M and 49.8 M collector objects.
+
 **Speedtest fingerprint:** `bench\speedtest-base.fp` (in the same lagwatch folder), 1,507 beats. The speed test's
 battle (`speedtest/mount/maps/fa_speedtest/config.lua` as it stands: 4,000 units, 1,500 ticks, so the game ends at
 beat 1,506) with run_speedtest.py's default moho settings (`MOHO64_FIXES=0`, `MOHO64_THREADS=1`). There is no
