@@ -51,6 +51,10 @@
 #include "sim/sim.h"
 #include "sim/terrain.h"
 
+#ifndef MOHO64_GIT_COMMIT  // (tools/build_zig.py passes the commit to this file only; other builds have none)
+#define MOHO64_GIT_COMMIT "unknown"
+#endif
+
 using namespace moho;
 
 namespace {
@@ -1947,6 +1951,7 @@ int main(int argc, char** argv) {
   }
   if (!o.logFile.empty()) LogOpenFile(o.logFile);
   if (o.quiet) LogSetEcho(false);
+  Logf(LogLevel::Info, "moho64: build %s", MOHO64_GIT_COMMIT);  // (tools/build_zig.py: the commit, "+dirty" with changes)
   InstallCrashHandler();  // a crash writes its place and stack to the log (core/crash.h)
   if (o.init.empty()) {
     std::fprintf(stderr, "usage: moho64 --init <init.lua> [--drive c=/dir] [--mods uids.txt] [--check-lua] [--rules]\n");

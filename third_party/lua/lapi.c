@@ -1183,6 +1183,12 @@ LUA_API void lua_gpg_gcbytes (lua_State *L, size_t *inuse, size_t *threshold) {
   *threshold = cast(size_t, G(L)->GCthreshold);
 }
 
+/* moho64: the heap in bytes from the 64-bit count (lstate.h nblocks64), which does not wrap at 4 GB as nblocks
+** does. Only read (the stats line). */
+LUA_API void lua_gpg_gcbytes64 (lua_State *L, unsigned long long *inuse) {
+  *inuse = G(L)->nblocks64;
+}
+
 /* moho64, for a check only (src/app/main.cpp MOHO64_GC_DUE): the collector's threshold set to the heap, so
 ** that a collection is due at the state's next check, without checking here (lua_setgcthreshold checks). */
 LUA_API void lua_gpg_gcdue (lua_State *L) {

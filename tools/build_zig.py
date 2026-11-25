@@ -32,6 +32,17 @@ def zig(*args):
     return [sys.executable, "-m", "ziglang", *args]
 
 
+def git_commit(root):
+    """The tree's short commit, "+dirty" when tracked files differ from it ("unknown" without git): the program logs it
+    at its start as "moho64: build <commit>" (MOHO64_GIT_COMMIT). ui/build_ui.py does the same."""
+    try:
+        rev = subprocess.run(["git", "-C", root, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", root, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
+        return rev + ("+dirty" if dirty else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
@@ -80,13 +91,23 @@ def main():
     netflags = cxxflags + ["-I", os.path.join(ROOT, "ui")]
     for n in ("socket", "message", "connector_tcp", "connector_udp", "beat_exchange_net"):
         add(os.path.join(ROOT, "ui", "net", n + ".cpp"), netflags, True)
-    add(os.path.join(ROOT, "src", "app", "main.cpp"), netflags, True)
+    # The commit goes to main.cpp only (it logs it), which compiles again when the commit changes (its stamp below).
+    commit_define = '-DMOHO64_GIT_COMMIT="' + git_commit(ROOT) + '"'
+    add(os.path.join(ROOT, "src", "app", "main.cpp"), netflags + [commit_define], True)
+    stamped = {jobs[-1][1]: commit_define}  # object -> the define it was compiled with (in <object>.commit)
     # the program's own new and delete on mimalloc (src/app/new_delete.cpp; this program only)
     add(os.path.join(ROOT, "src", "app", "new_delete.cpp"), cxxflags + mi_inc + ["-DMOHO64_MIMALLOC=1"], True)
 
     newest_header = max(os.path.getmtime(h) for pat in ("src/**/*.h", "src/**/*.inc", "third_party/**/*.h", "ui/net/*.h")
                         for h in glob.glob(os.path.join(ROOT, pat), recursive=True))
-    todo = [j for j in jobs if not os.path.exists(j[1]) or
+    def stamp_differs(obj):
+        if obj not in stamped:
+            return False
+        try:
+            return open(obj + ".commit", encoding="utf-8").read() != stamped[obj]
+        except OSError:
+            return True
+    todo = [j for j in jobs if not os.path.exists(j[1]) or stamp_differs(j[1]) or
             os.path.getmtime(j[1]) < max(os.path.getmtime(j[0]), newest_header)]
     print(f"build_zig: {len(todo)} of {len(jobs)} objects to compile, {a.jobs} jobs, target {target or 'native'}")
     failed = []
@@ -99,6 +120,9 @@ def main():
                 sys.stderr.write(f"--- {os.path.relpath(j[0], ROOT)}\n{r.stderr}\n")
     if failed:
         sys.exit(f"build_zig: {len(failed)} file(s) failed")
+    for obj, text in stamped.items():
+        with open(obj + ".commit", "w", encoding="utf-8") as f:
+            f.write(text)
     exe = os.path.join(a.out, "moho64.exe" if windows else "moho64")
     link = zig("c++", *tflag, *common, "-o", exe, *[j[1] for j in jobs])
     link += ["-lshell32", "-lws2_32", "-static"] if windows else ["-lm", "-lpthread"]

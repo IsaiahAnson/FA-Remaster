@@ -3543,9 +3543,13 @@ void Sim::Tick() {
     size_t things = 0, fxLive = 0, decals = 0, heap = 0, threshold = 0;
     EffectObjectCounts(*this, &things, &fxLive, &decals);
     lua_gpg_gcbytes(state_->L(), &heap, &threshold);
+    unsigned long long heapTrue = 0;  // (the heap in 64 bits: `heap' wraps at 4 GB)
+    lua_gpg_gcbytes64(state_->L(), &heapTrue);
     Logf(LogLevel::Info, "moho64 stats tick %u: units %d (aircraft %d, flying %d, dying %d), created %d, projectiles %zu; "
-         "lua heap %zu KB (collector threshold %zu KB), effect/decal/manipulator objects %zu (effects %zu, decals to expire %zu)",
-         tick_, n, air, flying, dead, unitsCreated, projectiles.size(), heap >> 10, threshold >> 10, things, fxLive, decals);
+         "lua heap %zu KB (collector threshold %zu KB), effect/decal/manipulator objects %zu (effects %zu, decals to expire %zu), "
+         "lua heap true %llu KB",
+         tick_, n, air, flying, dead, unitsCreated, projectiles.size(), heap >> 10, threshold >> 10, things, fxLive, decals,
+         heapTrue >> 10);
     {
       GcTimes& g = g_gcTimes;
       Logf(LogLevel::Info, "moho64 stats tick %u: collector at the beat's end: longest %.2f ms (last 600 beats) / %.2f ms (all), "

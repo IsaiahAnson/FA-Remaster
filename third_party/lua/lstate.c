@@ -112,6 +112,7 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->dummynode->next = NULL;
   g->inc = NULL;  /* the classic collector until lua_gpg_setgcmode */
   g->nblocks = sizeof(lua_State) + luaE_gsize;
+  g->nblocks64 = g->nblocks;
   stack_init(L, L);  /* init stack */
   /* create default meta table with a dummy table, and then close the loop */
   defaultmeta(L)->tt = LUA_TTABLE;

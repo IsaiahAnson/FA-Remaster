@@ -5,8 +5,9 @@ Usage (from a shortcut, with pythonw, or a terminal):
     lagwatch.py --summarize FOLDER      (write summary.md again from a finished run's files)
 
 Each run gets a folder under %LOCALAPPDATA%\\FA Remastered\\lagwatch\\<date_time>: game.log (the game's log with the timing lines),
-system.csv (once a second: process, threads, memory, disk, cores), gpu.csv, stdout.txt, stderr.txt (the end-of-run profile), run.json, and
-summary.md, which is written when the game closes, a crash included. Nothing else on the PC is changed.
+system.csv (once a second: process, threads, memory, disk, cores), gpu.csv, stdout.txt, stderr.txt (the end-of-run profile), run.json (with
+the exe's commit, the mods, the map), <run>.SCFAReplay (a copy of the game's LastGame replay when the run wrote one), and summary.md, which
+is written when the game closes, a crash included. Nothing else on the PC is changed.
 """
 import argparse
 import csv
@@ -29,6 +30,7 @@ EXE = REPO / 'build-ui' / 'moho64ui.exe'
 SAMPLER = HERE / 'sampler.lua'
 INIT = 'C:/ProgramData/FAForever/bin/init_faf.lua'
 HOME = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'FA Remastered' / 'lagwatch'
+REPLAYS = HOME.parent / 'replays'  # (the game's own: <profile>\LastGame.SCFAReplay, only ever copied from)
 NO_WINDOW = 0x08000000
 
 EXIT_NAMES = {
@@ -122,6 +124,7 @@ def play(args, out, extra):
         env['MOHO64_PROFILE_LUATOTAL'] = str(out / 'lua_totals.txt')
     cmd = [str(EXE), '--init', INIT] + ([] if args.no_window else ['--window']) + ['--log', str(out / 'game.log'), '--quiet', '--game-lua', str(SAMPLER)] + extra
     started = datetime.now()
+    started_s = time.time()
     with open(out / 'stdout.txt', 'wb') as so, open(out / 'stderr.txt', 'wb') as se:
         proc = subprocess.Popen(cmd, cwd=str(REPO), env=env, stdout=so, stderr=se)
         try:
@@ -144,7 +147,67 @@ def play(args, out, extra):
     info = {'started': started.isoformat(timespec='seconds'), 'ended': datetime.now().isoformat(timespec='seconds'), 'exit_code': code & 0xFFFFFFFF,
             'command': cmd, 'hitch_ms': args.hitch_ms, 'long_frame_ms': args.long_frame_ms,
             'exe_size': exe.st_size, 'exe_time': datetime.fromtimestamp(exe.st_mtime).isoformat(timespec='seconds')}
+    # What this run was (whatever the exit code, a crash included): the build, the mods, the map and a copy of the replay.
+    try:
+        log_text = (out / 'game.log').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        log_text = ''
+    info.update(run_record(log_text))
+    info['exe_built'] = info['exe_time']
+    # (the game names its replay file; it lies beside the preferences file, so --prefs moves it)
+    named = R_REPLAY_FILE.findall(log_text)
+    info['replay'] = archive_replay(out, source=Path(named[-1].strip()) if named else None, started=started_s)
     (out / 'run.json').write_text(json.dumps(info, indent=1), encoding='utf-8')
+
+
+# ---- the run's record ----
+
+R_BUILD = re.compile(r'moho64: build (\S+?)(\+dirty)?\s*$', re.M)
+R_REPLAY_FILE = re.compile(r"moho64ui: this game's replay is (.+)$", re.M)
+R_MOD = re.compile(r'\[(?:SIM|UI)\] "(.*)"\s+v\S+ \(([^)]+)\) by ')
+
+
+def run_record(log_text):
+    """The build (from the exe's 'moho64: build <sha>[+dirty]' line), the mods of the last 'Mod list set to:' and the
+    map(s) played. A key the log does not have is None (an older exe, a replay with no mod list)."""
+    rec = {'exe_commit': None, 'exe_dirty': None, 'mods': [], 'map': None}
+    m = R_BUILD.search(log_text)
+    if m:
+        rec['exe_commit'], rec['exe_dirty'] = m.group(1), m.group(2) is not None
+    mods, maps = [], []
+    for line in log_text.splitlines():
+        if 'Mod list set to:' in line:
+            mods = []
+        elif '] "' in line:
+            got = R_MOD.search(line)
+            if got:
+                mods.append({'name': got.group(1), 'uid': got.group(2)})
+        elif 'LAGWATCH game-start' in line:
+            got = R_START.search(line)
+            if got and got.group(1) not in maps:
+                maps.append(got.group(1))
+    rec['mods'] = mods
+    rec['map'] = ', '.join(maps) if maps else None
+    return rec
+
+
+def archive_replay(out, source=None, started=0):
+    """Copies the game's LastGame.SCFAReplay (`source`, the file the log names; else the newest under
+    %LOCALAPPDATA%\\FA Remastered\\replays\\<profile>) into the run folder when it was written after `started` (an older
+    one is an earlier game's). The original is only read. Returns the copy's file name, or None."""
+    try:
+        if source is None:
+            found = sorted(REPLAYS.glob('*/LastGame.SCFAReplay'), key=lambda p: p.stat().st_mtime)
+            if not found:
+                return None
+            source = found[-1]
+        if source.stat().st_mtime <= started:
+            return None
+        name = f'{out.name}.SCFAReplay'
+        shutil.copy2(source, out / name)
+        return name
+    except OSError:
+        return None
 
 
 # ---- reading the log ----
@@ -155,6 +218,10 @@ R_BEAT = re.compile(r'beat (\d+) on its thread: ([\d.]+) ms \(sim ([\d.]+), pict
 R_LONG = re.compile(r"long frame (\d+) \(([\d.]+) s\): ([\d.]+) ms: before ([\d.]+), wait ([\d.]+), input ([\d.]+), scripts ([\d.]+), drawing ([\d.]+) \(recording ([\d.]+)\), host ([\d.]+), showing ([\d.]+) \(the world's picture ([\d.]+)\)(.*)")
 R_WAIT = re.compile(r'waited ([\d.]+) ms for the beat at (.*)')
 R_STATS = re.compile(r'moho64 stats tick (\d+): units (\d+) \(aircraft (\d+), flying (\d+), dying (\d+)\), created (\d+), projectiles (\d+); lua heap (\d+) KB')
+R_HEAP_TRUE = re.compile(r'lua heap true (\d+) KB')
+R_HEAP = re.compile(r'lua heap (\d+) KB')
+R_GC600 = re.compile(r"moho64 stats tick (\d+): collector at the beat's end: longest ([\d.]+) ms \(last 600 beats\)")
+GC_EMERGENCY_MS = 1000.0
 R_PROFILE = re.compile(r'moho64 profile tick (\d+) (lua )?\(ms/tick\):(.*)')
 R_HITCH = re.compile(r'profile hitch tick (\d+): ([\d.]+) ms; phases:(.*)')
 R_SOURCE = re.compile(r'profile hitch tick (\d+) lua by source:(.*)')
@@ -170,6 +237,13 @@ R_NOISE = re.compile(r'0x[0-9a-fA-F]+|\b\d+\b')
 PARTS = ['before', 'wait', 'input', 'scripts', 'drawing', 'recording', 'host', 'showing', 'world']
 
 
+def heap_mb(stats_line):
+    """The sim's Lua heap in MB from a stats line: the 64-bit count ('lua heap true N KB', at the line's end) when the exe
+    writes it, else the old 32-bit figure, which wraps at 4 GB."""
+    m = R_HEAP_TRUE.search(stats_line) or R_HEAP.search(stats_line)
+    return int(m.group(1)) / 1024.0 if m else 0.0
+
+
 class Game:
     def __init__(self, name, armies):
         self.name, self.armies = name, armies
@@ -178,6 +252,7 @@ class Game:
         self.phases = []  # one dict per 1000-tick report: name -> ms/tick
         self.phases_lua = []
         self.errors = Counter()
+        self.gc600 = []  # (stats tick, the longest single collection at a beat's end in the 600 beats to it, ms)
 
 
 def read_log(path):
@@ -216,7 +291,12 @@ def read_log(path):
             if 'moho64 stats tick' in line:
                 m = R_STATS.search(line)
                 if m:
-                    cur.stats.append({'tick': int(m.group(1)), 'units': int(m.group(2)), 'air': int(m.group(3)), 'projectiles': int(m.group(7)), 'lua_kb': int(m.group(8))})
+                    cur.stats.append({'tick': int(m.group(1)), 'units': int(m.group(2)), 'air': int(m.group(3)), 'projectiles': int(m.group(7)), 'lua_kb': int(m.group(8)),
+                                      'heap_mb': heap_mb(line), 'heap_true': R_HEAP_TRUE.search(line) is not None})
+                    continue
+                m = R_GC600.search(line)
+                if m:
+                    cur.gc600.append((int(m.group(1)), float(m.group(2))))
                 continue
             if 'moho64 profile tick' in line:
                 m = R_PROFILE.search(line)
@@ -273,6 +353,8 @@ def parse_hitch(game, line):
             got = re.match(r'\s*(.+?) x(\d+) ([\d.]+) ms', part)
             if got:
                 game.hitches[int(m.group(1))]['sections'][got.group(1)] = float(got.group(3))
+                if got.group(1) == 'Lua collections' and got.group(2) == '1':  # (one collection: its own time)
+                    game.hitches[int(m.group(1))]['gc_one'] = float(got.group(3))
         return
     m = R_CALL.search(line)
     if m and int(m.group(1)) in game.hitches:
@@ -379,8 +461,26 @@ def write_game(n, game, system, hitch_ms):
             b = [x[2] for x in game.beats if lo < x[0] <= hi]
             sp = [r for r in speeds if lo / 10.0 < r[0] <= hi / 10.0]
             reached = sum(r[2] * r[1] for r in sp) / sum(r[1] for r in sp) if sp else 0
-            lines.append(f'| {clock(s["tick"] / 10)} | {s["units"]} | {s["air"]} | {s["projectiles"]} | {s["lua_kb"] / 1024:.0f} | {mean(b):.1f} | {at(b, .95):.1f} | {reached:.2f}x |')
+            lines.append(f'| {clock(s["tick"] / 10)} | {s["units"]} | {s["air"]} | {s["projectiles"]} | {s["heap_mb"]:.0f} | {mean(b):.1f} | {at(b, .95):.1f} | {reached:.2f}x |')
         lines.append('')
+        peak = max(game.stats, key=lambda s: s['heap_mb'])
+        if peak['heap_true']:
+            lines.append(f'Lua heap peak (true, 64-bit count): {peak["heap_mb"]:.0f} MB at game time {clock(peak["tick"] / 10)}.\n')
+        else:
+            lines.append(f'Lua heap peak: {peak["heap_mb"]:.0f} MB at game time {clock(peak["tick"] / 10)} (an older exe: its count wraps at 4 GB).\n')
+
+    # Single Lua collections over a second: from the slow beats' reports (one collection in the beat), else from the
+    # stats line's longest collection of its 600 beats.
+    emergencies = [(t, h['gc_one'], 'in that beat') for t, h in game.hitches.items() if h.get('gc_one', 0) > GC_EMERGENCY_MS]
+    for t, ms in game.gc600:
+        if ms > GC_EMERGENCY_MS and not any(t - 600 < e[0] <= t for e in emergencies):
+            emergencies.append((t, ms, 'the longest in the 600 beats up to that tick'))
+    if emergencies:
+        lines.append('### Collector emergencies\n')
+        lines.extend(f'- Tick {t} (game time {clock(t / 10)}): one Lua collection of {ms:.0f} ms ({where}).' for t, ms, where in sorted(emergencies))
+        lines.append('')
+        worst = max(emergencies, key=lambda e: e[1])
+        finding.append((worst[1] / 1000, f'Game {n}: {len(emergencies)} Lua collection(s) over {GC_EMERGENCY_MS:.0f} ms, the worst {worst[1]:.0f} ms at tick {worst[0]}.'))
 
     # Where the sim's time goes, from the 1000-tick reports.
     if game.phases:
@@ -504,6 +604,9 @@ def summarize(out):
         when = datetime.fromisoformat(info['started']).strftime('%b %d, %Y, %I:%M %p').replace(' 0', ' ')
         end = datetime.fromisoformat(info['ended'])
         head.append(f'Started {when}, ran {clock((end - datetime.fromisoformat(info["started"])).total_seconds())}. **How it ended: {name}.**\n')
+    if 'exe_commit' in info:
+        build = f'{info["exe_commit"]}{"+dirty" if info.get("exe_dirty") else ""}' if info['exe_commit'] else 'not logged'
+        head.append(f'Build {build}; map {info.get("map") or "-"}; {len(info.get("mods") or [])} mods; replay: {info.get("replay") or "none"}.\n')
     if crash:
         head.append('Crash lines from the log:\n')
         head.extend(f'    {c}' for c in crash[:30])

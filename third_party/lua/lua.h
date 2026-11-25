@@ -245,6 +245,7 @@ LUA_API unsigned int lua_getnextserial (lua_State *L);  /* moho64: objects with 
 LUA_API void  lua_gpg_skipserials (lua_State *L, unsigned int n);  /* moho64: n serials taken without objects */
 LUA_API void *lua_gpg_global (lua_State *L);  /* moho64: L's global state as an opaque key (a state and its threads) */
 LUA_API void  lua_gpg_gcbytes (lua_State *L, size_t *inuse, size_t *threshold);  /* moho64: only reads */
+LUA_API void  lua_gpg_gcbytes64 (lua_State *L, unsigned long long *inuse);  /* moho64: the heap, not wrapping at 4 GB */
 /* moho64 (lgcinc.c): the state's collector, chosen once right after lua_open: 0 classic (the default), 1 incremental.
 ** Returns 1 if the state now runs that collector. lua_gpg_gcstep: the collector's work at the end of a beat (the
 ** original's AdvanceBeat step 19): a classic state collects fully when `point' is set (the game tick is a multiple of

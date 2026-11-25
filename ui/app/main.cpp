@@ -54,6 +54,10 @@
 #include "user/keymap.h"
 #include "user/user_state.h"
 
+#ifndef MOHO64_GIT_COMMIT  // (ui/build_ui.py passes the commit to this file only)
+#define MOHO64_GIT_COMMIT "unknown"
+#endif
+
 using namespace moho;
 
 namespace moho::ui {
@@ -344,6 +348,7 @@ int main(int argc, char** argv) {
   ui::AllowTestFileWrites(!o.luaFile.empty() || !gameLuaFile.empty());  // (test runs only: user_state.h)
   InstallCrashHandler();  // (a fatal fault writes its place and frames to the log: src/core/crash.h)
   if (o.quiet) LogSetEcho(false);
+  Logf(LogLevel::Info, "moho64: build %s", MOHO64_GIT_COMMIT);  // (ui/build_ui.py: the commit, "+dirty" with changes)
   if (o.init.empty() || width < 1 || height < 1 ||
       (o.stage != "userinit" && o.stage != "setup" && o.stage != "frontend")) {
     std::fprintf(stderr,

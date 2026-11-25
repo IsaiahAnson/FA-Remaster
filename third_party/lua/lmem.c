@@ -91,6 +91,8 @@ void *luaM_realloc (lua_State *L, void *block, lu_mem oldsize, lu_mem size) {
     lua_assert(G(L) != NULL && G(L)->nblocks > 0);
     G(L)->nblocks -= oldsize;
     G(L)->nblocks += size;
+    G(L)->nblocks64 -= oldsize;
+    G(L)->nblocks64 += size;
   }
   return block;
 }

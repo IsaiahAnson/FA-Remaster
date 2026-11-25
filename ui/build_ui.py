@@ -103,10 +103,24 @@ def main():
             add(f, cxxflags, True)
     if a.tracy:  # Tracy's client, unchanged (third_party/tracy), once
         add(os.path.join(ROOT, "third_party", "tracy", "TracyClient.cpp"), ["-std=c++20", "-w"], True)
+    # The commit as tools/build_zig.py writes it ("moho64: build <commit>" at the start): to ui/app/main.cpp only, which
+    # compiles again when it changes (its stamp below).
+    try:
+        rev = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, check=True).stdout.strip()
+        commit_define = '-DMOHO64_GIT_COMMIT="' + rev + ("+dirty" if dirty else "") + '"'
+    except (OSError, subprocess.CalledProcessError):
+        commit_define = '-DMOHO64_GIT_COMMIT="unknown"'
+    main_cpp = os.path.join(UI, "app", "main.cpp")
+    stamped = {}  # object -> the define it was compiled with (in <object>.commit)
     for f in sorted(glob.glob(os.path.join(UI, "**", "*.cpp"), recursive=True)):
         if os.sep + "tests" + os.sep in f:  # (test programs of their own: ui/net/tests/udp_test.cpp)
             continue
-        add(f, cxxflags, True)
+        if os.path.normcase(f) == os.path.normcase(main_cpp):
+            add(f, cxxflags + [commit_define], True)
+            stamped[jobs[-1][1]] = commit_define
+        else:
+            add(f, cxxflags, True)
     # The build's commit (written into each game's .seed file, so that a game's record says which build played it:
     # the engine's playback of a game needs the same build): one small file in the output folder, written only
     # when the commit changes, so it alone compiles again. "-dirty" when tracked files differ from it; "unknown"
@@ -127,7 +141,14 @@ def main():
     newest_header = max(os.path.getmtime(h)
                         for pat in ("src/**/*.h", "src/**/*.inc", "third_party/**/*.h", "ui/**/*.h", "ui/**/*.inc", "render/*.h")
                         for h in glob.glob(os.path.join(ROOT, pat), recursive=True))
-    todo = [j for j in jobs if not os.path.exists(j[1]) or
+    def stamp_differs(obj):
+        if obj not in stamped:
+            return False
+        try:
+            return open(obj + ".commit", encoding="utf-8").read() != stamped[obj]
+        except OSError:
+            return True
+    todo = [j for j in jobs if not os.path.exists(j[1]) or stamp_differs(j[1]) or
             os.path.getmtime(j[1]) < max(os.path.getmtime(j[0]), newest_header)]
     print(f"build_ui: {len(todo)} of {len(jobs)} objects to compile, {a.jobs} jobs, target {target or 'native'}")
     failed = []
@@ -140,6 +161,9 @@ def main():
                 sys.stderr.write(f"--- {os.path.relpath(j[0], ROOT)}\n{r.stderr}\n")
     if failed:
         sys.exit(f"build_ui: {len(failed)} file(s) failed")
+    for obj, text in stamped.items():
+        with open(obj + ".commit", "w", encoding="utf-8") as f:
+            f.write(text)
     exe = os.path.join(a.out, "moho64ui.exe" if windows else "moho64ui")
     if sdl and not windows and os.name == "nt" and not a.sdl_lib:
         print("build_ui: compiled for " + str(target) + "; not linked (SDL3 is linked on that system itself)")

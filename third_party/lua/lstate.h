@@ -147,10 +147,13 @@ typedef struct global_State {
   TString *cobjkey;
   unsigned int randseed;  /* math.random's state, per lua_State (lmathlib.c) */
   lu_hash nextserial;  /* serial of the next table, udata, function or thread (lobject.h) */
-  /* moho64: the incremental collector's state (lgcinc.c); NULL = the classic collector (lgc.c). It is the last
-  ** field, and the state's own size as `nblocks' counts it stops before it (luaE_gsize), so a classic state counts
-  ** exactly the bytes it counted before the field existed. */
+  /* moho64: the incremental collector's state (lgcinc.c); NULL = the classic collector (lgc.c). The state's own
+  ** size as `nblocks' counts it stops before it (luaE_gsize), so a classic state counts exactly the bytes it counted
+  ** before the fields from here on existed. */
   struct GCInc *inc;
+  /* moho64: `nblocks' in 64 bits (lu_mem wraps at 4 GB on Windows), changed where nblocks is. Only read, by
+  ** lua_gpg_gcbytes64 (the stats line); the collector keeps nblocks. */
+  unsigned long long nblocks64;
 } global_State;
 
 #define luaE_gsize	(offsetof(global_State, inc))
