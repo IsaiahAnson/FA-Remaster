@@ -2313,6 +2313,10 @@ double GameSession::SinceLoadEnd() const { return std::chrono::duration<double>(
 
 bool GameSession::LoadDone() const {
   if (load_ != Load::Running || BeatRunning()) return false;
+  // A load that failed (its rules or the simulation's start: loadWhy_) waits for nothing more. The map opening behind
+  // is given the session only once the load is good (ServeLoad), so it would never be ready; End lets go of it. (Seen
+  // 2026-11-27: a mod's error in the blueprints, then about 2 minutes on the loading screen before the menus.)
+  if (!loadOk_) return true;
 #ifdef MOHO64UI_WORLD_PICTURE
   // (and the game's map opened behind the window's picture: the loading screen shows until both are there)
   if (windowPicture_ && windowPicture_->pending == WindowPicture::Kind::Game && !windowPicture_->picture.MapReady() &&
