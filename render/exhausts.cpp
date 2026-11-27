@@ -312,7 +312,17 @@ Vec3 Exhausts::TextureColor(const std::string& path) {
   return colour;
 }
 
+Exhausts::Known& Exhausts::KnownFor(const std::string& blueprint, const std::string& faction, bool remastered) {  // [fxspeed]
+  Known& known = known_[remastered ? 1 : 0][blueprint][faction];
+  if (!known.look) known.look = &ReadLook(blueprint, faction, remastered);
+  return known;
+}
+
 const Exhausts::Look& Exhausts::LookOf(const std::string& blueprint, const std::string& faction, bool remastered) {
+  return *KnownFor(blueprint, faction, remastered).look;
+}
+
+const Exhausts::Look& Exhausts::ReadLook(const std::string& blueprint, const std::string& faction, bool remastered) {
   // (the file the beams read: the faction's own in the remastered look where the visuals track made one, ribbons.cpp)
   std::string file = moho::Vfs::Normalize(EffectFile(*vfs_, blueprint, remastered));
   if (remastered && !faction.empty() && vfs_->Exists(FactionEffectFile(blueprint, faction))) file = FactionEffectFile(blueprint, faction);
@@ -352,8 +362,12 @@ const Exhausts::Look& Exhausts::LookOf(const std::string& blueprint, const std::
 }
 
 bool Exhausts::Takes(const std::string& blueprint, const std::string& faction, bool remastered) {
-  const Look& look = LookOf(blueprint, faction, remastered);
+  Known& known = KnownFor(blueprint, faction, remastered);
+  if (known.takes >= 0) return known.takes == 1;  // [fxspeed] (asked before: the same answer)
+  const Look& look = *known.look;
+  known.takes = 0;
   if (!look.ok || look.exhaust == 0) return false;
+  known.takes = 1;
   if (look.exhaust == 1) return true;
   std::string name = moho::Vfs::Normalize(blueprint);
   const size_t slash = name.rfind('/');
@@ -361,6 +375,7 @@ bool Exhausts::Takes(const std::string& blueprint, const std::string& faction, b
   for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   for (const char* word : {"exhaust", "thrust", "drive", "afterburn", "engine", "vernier", "retro", "air_move_trail_beam", "air_idle_trail_beam"})
     if (name.find(word) != std::string::npos) return true;
+  known.takes = 0;
   return false;
 }
 

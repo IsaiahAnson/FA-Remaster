@@ -116,7 +116,17 @@ class Exhausts {
     float dim = 1;  // [thinbeam] (how bright for its size: Add)
     uint32_t seed = 0;
   };
+  // [fxspeed] (2026-11-27: in a big air battle some 4,000 drives were each finding their beam's file anew twice a frame,
+  // the mods' file lookups and all, 16 to 23 ms of Effects::Update's 25 to 34 on the measured busy moment) What LookOf and
+  // Takes found for a blueprint as asked and a faction, kept, by the look (remastered or not): one lookup of the two
+  // names after the first. (looks_ is never emptied, so the Look each points at stays.)
+  struct Known {
+    const Look* look = nullptr;
+    int takes = -1;  // Takes' answer (-1: not asked yet)
+  };
+  Known& KnownFor(const std::string& blueprint, const std::string& faction, bool remastered);
   const Look& LookOf(const std::string& blueprint, const std::string& faction, bool remastered);
+  const Look& ReadLook(const std::string& blueprint, const std::string& faction, bool remastered);  // (the file found and read)
   Vec3 TextureColor(const std::string& path);
   bool Ready();
 
@@ -126,6 +136,7 @@ class Exhausts {
   double clock_ = 0, lastClock_ = -1;
   float step_ = 0;  // seconds since the last frame
   std::unordered_map<std::string, Look> looks_;
+  std::unordered_map<std::string, std::unordered_map<std::string, Known>> known_[2];  // [fxspeed] (KnownFor)
   std::unordered_map<std::string, Vec3> textureColors_;
   std::unordered_map<uint64_t, Drive> drives_;
   std::vector<float> rows_, hazeRows_;  // this frame's plumes and hazes, as the shaders take them
