@@ -303,15 +303,17 @@ void Ribbons::StopTrail(uint32_t trail) {
 
 void Ribbons::Update(double now) {
   now_ = now;
+  // [traillength] a trail's life at the player's Trail Length (never below the least a blueprint may give)
+  const auto life = [&](const Kind& k) { return std::max(0.05, static_cast<double>(k.life) * std::clamp(static_cast<double>(trailScale), 0.05, 1.0)); };
   for (Trail& t : trails_) {
-    const double oldest = now - static_cast<double>(t.kind->life);
+    const double oldest = now - life(*t.kind);
     // keep one place older than the trail's life, so the band's far end runs out smoothly
     size_t drop = 0;
     while (drop + 1 < t.points.size() && t.points[drop + 1].born < oldest) ++drop;
     t.points.erase(t.points.begin(), t.points.begin() + static_cast<std::ptrdiff_t>(drop));
   }
   trails_.erase(std::remove_if(trails_.begin(), trails_.end(),
-                               [&](const Trail& t) { return t.stopped && (t.points.empty() || now - t.points.back().born > static_cast<double>(t.kind->life)); }),
+                               [&](const Trail& t) { return t.stopped && (t.points.empty() || now - t.points.back().born > life(*t.kind)); }),
                 trails_.end());
 }
 
@@ -384,12 +386,14 @@ void Ribbons::Draw(const View& view) {
   for (const Trail& t : trails_) {
     const Kind& k = *t.kind;
     Batch* batch = BatchFor(&k);
+    // [traillength] its life at the player's Trail Length (as Update keeps its places)
+    const double life = std::max(0.05, static_cast<double>(k.life) * std::clamp(static_cast<double>(trailScale), 0.05, 1.0));
     // from the oldest place to the newest, then on to where the emitter is now
     auto place = [&](size_t i, Vec3* p, float* age, float* v) {
       const bool head = i == t.points.size();
       const double born = head ? now_ : t.points[i].born;
       *p = head ? t.head : t.points[i].position;
-      *age = static_cast<float>((now_ - born) / static_cast<double>(k.life));
+      *age = static_cast<float>((now_ - born) / life);
       *v = (head ? t.travelled : t.points[i].travelled) * k.repeatRate;  // the texture is laid down along the way gone
     };
     const size_t count = t.points.size() + (t.stopped ? 0 : 1);

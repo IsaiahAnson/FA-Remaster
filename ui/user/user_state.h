@@ -585,6 +585,18 @@ struct LookSettings {
   // energyShields): shields that look like energy. Hidden Unit Outlines (WorldPicture::SetHiddenOutlines): units
   // seen behind trees and cliffs, only what the player may see, none in the Original look. All ON by default.
   bool battleEffects = true, energyShields = true, hiddenOutlines = true;
+  // [shieldlook] (the player, 2026-11-27: many shields "could be causing some significant latency", "bring back the
+  // original look of shields", "making the shield opacity lower") Energy Shields' third choice, Original
+  // (originalShields, with energyShields false): the modern look draws each faction's bubble as the original game does
+  // (World::originalShields), so no bending pass and no light inside. Shield Opacity (World::shieldOpacity, 0.25..1,
+  // default 1): how much of a bubble shows, every look of it. Console remaster_energy_shields 0|0.5|1 (plain, original,
+  // energy; off|original|on and 2 for original too), remaster_shield_opacity 0.25..1.
+  bool originalShields = false;
+  float shieldOpacity = 1;
+  // [traillength] Trail Length (the player: "reduce the amount of visual trailing that the aircraft leave behind";
+  // Ribbons::trailScale, MovementDust::contrailLength; 0.25..1, default 1 = Full): how long trails and contrails last.
+  // Console remaster_trail_length 0.25..1.
+  float trailLength = 1;
   // Unit Glow Colour (the renderer's request 50, Chris 2026-10-28; World::lampsTeamColour): a unit's own faint glow in
   // its army's colour (true, the default: Team colour) or in its faction's own (Faction colour: UEF blue for a red
   // player's units). Console remaster_lamp_colour team|faction.

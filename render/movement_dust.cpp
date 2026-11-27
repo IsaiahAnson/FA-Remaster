@@ -829,8 +829,9 @@ void MovementDust::Prepare(const View& view) {
   // what is over: the puffs older than the longest life (the others over are passed by below), the contrails' oldest points
   while (!puffs_.empty() && clock_ - puffs_.front().born > 6.0) puffs_.pop_front();
   liveTrails_ = 0;
+  const float trailLife = trailLife_ * std::clamp(contrailLength, 0.05f, 1.0f);  // [traillength] at the player's Trail Length
   for (Trail& t : trails_) {
-    while (!t.points.empty() && clock_ - t.points.front().born > trailLife_) t.points.pop_front();
+    while (!t.points.empty() && clock_ - t.points.front().born > trailLife) t.points.pop_front();
     if (t.points.empty()) t.live = false;
     if (t.live) ++liveTrails_;
   }
@@ -857,7 +858,7 @@ void MovementDust::Prepare(const View& view) {
   sprayFirst_ = groundCount_ * 3;
   sprayCount_ = list(true);
   trailFirst_ = (groundCount_ + sprayCount_) * 3;
-  const float aloft = (std::fabs(windAloft[0]) + std::fabs(windAloft[1])) * trailLife_ + trailWide_;
+  const float aloft = (std::fabs(windAloft[0]) + std::fabs(windAloft[1])) * trailLife + trailWide_;
   for (const Trail& t : trails_) {
     if (t.points.empty()) continue;
     const bool head = t.live && Length(t.head.at - t.points.back().at) > 0.05f;
@@ -918,7 +919,7 @@ void MovementDust::DrawAbove(const View& view, gfx::Texture sceneDepth, float zN
   if (trailPoints_ <= 0 || tried_ <= 0) return;
   // (fresh: as wide as an eighth of a unit; at the last as wide as the damp air spreads it; showing about a third, more
   // in damp air; seen from 600 units off thinning out over another 600)
-  const float k[16] = {static_cast<float>(trailFirst_), trailLife_, 0.12f, trailWide_, 0.34f * (0.7f + 0.3f * std::min(damp_, 1.0f)), 0.45f,
+  const float k[16] = {static_cast<float>(trailFirst_), trailLife_ * std::clamp(contrailLength, 0.05f, 1.0f) /* [traillength] */, 0.12f, trailWide_, 0.34f * (0.7f + 0.3f * std::min(damp_, 1.0f)), 0.45f,
                        windAloft[0], windAloft[1], pixelSpan_, zNear, 600.0f, 1 / 600.0f, static_cast<float>(trailPoints_), 0, 0, 0};
   device_->SetPipeline(trailPipeline_);
   device_->SetConstants(0, &view.constants, sizeof view.constants);

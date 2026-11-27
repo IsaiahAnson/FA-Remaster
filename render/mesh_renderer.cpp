@@ -782,11 +782,28 @@ float4 Shade(VOut i, bool front) {
     return float4(glow, slab.a * saturate(i.color.a) * 0.28);
   }
   if (kind.y > 2.5) {
-    // [ogshield] the original look: each faction's bubble as the game draws it (OriginalShield)
-    [branch] if (look < 0.5)
-      return OriginalShieldLook(int(kind2.x + 0.5), i.uv.xy, normalize(i.normal), normalize(i.tangent), normalize(i.binormal),
-                                normalize(i.world - cameraPosition), time, 1, false, albedoMap, normalsMap, specularMap, secondaryMap,
-                                environmentMap);  // (original_shield.h)
+    // [ogshield] the original look: each faction's bubble as the game draws it (OriginalShield). [shieldlook] In the modern
+    // look too where the player chose the original shields (shields.y): as light, the way the energy shell takes its base
+    // (energy_shields.cpp, LitShell: ToLinear, 2.5 times, dimmed by night). How much of it shows: 1 - shields.x.
+    [branch] if (look < 0.5 || shields.y > 0.5) {
+      float4 og = OriginalShieldLook(int(kind2.x + 0.5), i.uv.xy, normalize(i.normal), normalize(i.tangent), normalize(i.binormal),
+                                     normalize(i.world - cameraPosition), time, 1, look > 0.5 && skyZenith.w > 0.5, albedoMap, normalsMap,
+                                     specularMap, secondaryMap, environmentMap);  // (original_shield.h)
+      [branch] if (look > 0.5) {
+        // (the original's own colour is all but black for the UEF's, the Aeon's and the Cybran's: their milky glow is its
+        // bloom, the picture behind times the bubble's alpha, blurred (post.cpp, CopyGlowingPS), which the modern look has
+        // not; so that glow is given as the bubble's own light here, smooth as the blur leaves it (not by the pixel's
+        // alpha: the UEF's is a fine pattern), a pale white of its side's tint, added over what shows through. The
+        // Seraphim's dark dome had little of it and gets none. The Aeon's drew as a dark disc without it.)
+        float dim = falling.w > 0 ? falling.w : 1;
+        float rim = pow(1 - abs(dot(normalize(i.normal), normalize(cameraPosition - i.world))), 2);
+        // (brightest mid-dome, gone at its edge, as the blur leaves it; each side of the dome gives half: both are drawn)
+        float3 glow = int(kind2.x + 0.5) == 3 ? 0 : lerp(float3(1, 1, 1), kind4.yzw, 0.25) * (0.22 * (1 - rim));
+        og.a = max(og.a, 0.02);
+        og.rgb = (ToLinear(og.rgb) * 2.5 + glow / og.a) * (dim * lerp(0.35, 1, dim));
+      }
+      return float4(og.rgb, og.a * (1 - shields.x));
+    }
     // a shield's bubble: a faint shell in its faction's tint, stronger where it is seen edge on,
     // with its texture's pattern drifting over it at two sizes against each other
     float rim = pow(1 - abs(dot(normalize(i.normal), normalize(cameraPosition - i.world))), 2.5);
@@ -796,7 +813,8 @@ float4 Shade(VOut i, bool front) {
     // would otherwise see a white dome and nothing in it)
     float dark = falling.w > 0 ? falling.w : 1;
     float3 tint = kind4.yzw * (dark * lerp(0.35, 1, dark));
-    return float4(look > 0.5 ? tint * (0.8 + 2.0 * rim + 1.2 * pattern) : tint, saturate(0.05 + 0.45 * rim + 0.18 * pattern) * lerp(0.55, 1, dark));
+    return float4(look > 0.5 ? tint * (0.8 + 2.0 * rim + 1.2 * pattern) : tint,
+                  saturate(0.05 + 0.45 * rim + 0.18 * pattern) * lerp(0.55, 1, dark) * (1 - shields.x));  // ([shieldlook] how much shows)
   }
   if (kind.y > 1.5) {
     // a frame of light (the UEF's box round what it builds): see-through and blue, its texture's

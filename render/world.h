@@ -497,7 +497,7 @@ class World {
   uint32_t weatherSeed = 1;
   Climate climate = Climate::Temperate;
   float weatherSpell = 300;  // seconds one kind of weather lasts
-  std::string hide;  // kinds of effect left out: any of "particles", "bands", "decals"
+  std::string hide;  // kinds of effect left out: any of "particles", "bands", "decals", "shields"
   // What the map lies in: mesh blueprints ("/meshes/game/map-border_squ_uef_mesh"), each drawn once
   // around the map as the original places it: at the map's middle, halfway between its lowest and
   // highest ground, not turned, as large as the map is wide times the blueprint's UniformScale.
@@ -761,6 +761,12 @@ class World {
   // weakens, and its light falls on what is inside it. Drawn by `energy` (at the end of the class) in place of the
   // plain bubble (not for the effects stand's original side). Modern look; off by default.
   bool energyShields = false;
+  // [shieldlook] (the player's Shield Opacity and the Energy Shields choice "Original"; 2026-11-27, a big game's frame
+  // rate) how much of a shield bubble shows, whichever look it has (1: all of it, as before; the Options give 25% to
+  // 100%); and the modern look's bubbles drawn as the original game draws each faction's (original_shield.h, as light)
+  // in place of the plain shell; with energyShields on, the energy shell is drawn instead. ViewConstants::shields.
+  float shieldOpacity = 1;
+  bool originalShields = false;
   // [lampcolour] (Chris, 2026-10-28) a unit's own faint glow (its lamps of kind 'hull') in its army's colour (true, as
   // before), or in its faction's own, the colour its lamps' file gives (UEF blue whatever its army's colour)
   bool lampsTeamColour = true;

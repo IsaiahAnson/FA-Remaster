@@ -316,7 +316,8 @@ const std::vector<const char*>& ConsoleNames() {
         "remaster_palette", "remaster_timeline", "remaster_follow_cam", "remaster_lamp_colour", "remaster_scorch",
         "remaster_ocean_glitter", "remaster_shore_soak", "remaster_shield_bend", "remaster_unit_glow", "remaster_sharpen",
         "remaster_gateway", "remaster_ghost_look", "remaster_guide", "remaster_cloak_look", "remaster_stealth_veil",
-        "remaster_sea_sparkle", "remaster_unit_detail", "remaster_cloud_layout", "remaster_storm_clouds", "remaster_night_sky"};
+        "remaster_sea_sparkle", "remaster_unit_detail", "remaster_cloud_layout", "remaster_storm_clouds", "remaster_night_sky",
+        "remaster_shield_opacity", "remaster_trail_length"};
     std::sort(all.begin(), all.end(), ConNameLess);
     return all;
   }();
@@ -401,6 +402,15 @@ int l_LooksForTests(lua_State* L) {
                            looks.guideOverGrass, looks.cloakLook, looks.stealthLook, looks.seaSparkle, looks.unitDetail, looks.cloudMix, looks.stormCells, looks.starryNight};
   lua_pushstring(L, "shieldBend");
   lua_pushnumber(L, looks.shieldBend);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "originalShields");  // [shieldlook]
+  lua_pushboolean(L, looks.originalShields);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "shieldOpacity");
+  lua_pushnumber(L, looks.shieldOpacity);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "trailLength");  // [traillength]
+  lua_pushnumber(L, looks.trailLength);
   lua_rawset(L, -3);
   lua_pushstring(L, "unitGlow");
   lua_pushnumber(L, looks.unitGlow);
@@ -1451,7 +1461,7 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
     if (key == "REMASTER_ATMOSPHERE" || key == "REMASTER_SOFT_SHADOWS" || key == "REMASTER_RAY_TRACING" ||
         key == "REMASTER_WEATHER_EFFECTS" || key == "REMASTER_GROUND_DETAIL" ||
         key == "REMASTER_FRAME_GENERATION" || key == "REMASTER_WATER_RIPPLES" || key == "REMASTER_LENS" ||
-        key == "REMASTER_BATTLE_EFFECTS" || key == "REMASTER_ENERGY_SHIELDS" || key == "REMASTER_HIDDEN_OUTLINES" ||
+        key == "REMASTER_BATTLE_EFFECTS" || key == "REMASTER_HIDDEN_OUTLINES" ||
         key == "REMASTER_OCEAN_GLITTER" || key == "REMASTER_SHORE_SOAK" || key == "REMASTER_GATEWAY" ||
         key == "REMASTER_GHOST_LOOK" || key == "REMASTER_GUIDE" || key == "REMASTER_CLOAK_LOOK" ||
         key == "REMASTER_STEALTH_VEIL" || key == "REMASTER_SEA_SPARKLE" || key == "REMASTER_UNIT_DETAIL" ||
@@ -1465,7 +1475,6 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
                  : key == "REMASTER_WATER_RIPPLES"    ? looks.waterRipples
                  : key == "REMASTER_LENS"             ? looks.lens
                  : key == "REMASTER_BATTLE_EFFECTS"   ? looks.battleEffects
-                 : key == "REMASTER_ENERGY_SHIELDS"   ? looks.energyShields
                  : key == "REMASTER_HIDDEN_OUTLINES"  ? looks.hiddenOutlines
                  : key == "REMASTER_OCEAN_GLITTER"    ? looks.oceanGlitter
                  : key == "REMASTER_SHORE_SOAK"       ? looks.shoreSoak
@@ -1481,6 +1490,24 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
                  : key == "REMASTER_NIGHT_SKY"        ? looks.starryNight
                                                       : looks.weatherEffects;
       if (!value.empty()) on = value[0] == '1' || Upper(value).rfind("ON", 0) == 0 || Upper(value).rfind("TRUE", 0) == 0;
+      return;
+    }
+    if (key == "REMASTER_ENERGY_SHIELDS") {  // [shieldlook] (Energy Shields: plain 0, original 0.5, energy 1; off / on, 2 too)
+      // (the menu's Original is 0.5, between the two by what it costs: the first start's lower step takes the lesser
+      // of the player's value and a level's, options.lua RemasterLowerStep, and players' saved 0 and 1 stay as they were)
+      const std::string v = Upper(value);
+      if (v == "0" || v.rfind("OFF", 0) == 0 || v.rfind("PLAIN", 0) == 0 || v.rfind("FALSE", 0) == 0)
+        looks.energyShields = looks.originalShields = false;
+      else if (v == "1" || v.rfind("ON", 0) == 0 || v.rfind("ENERGY", 0) == 0 || v.rfind("TRUE", 0) == 0)
+        looks.energyShields = true, looks.originalShields = false;
+      else if (v == "0.5" || v == "2" || v.rfind("ORIGINAL", 0) == 0)
+        looks.energyShields = false, looks.originalShields = true;
+      return;
+    }
+    if (key == "REMASTER_SHIELD_OPACITY" || key == "REMASTER_TRAIL_LENGTH") {  // [shieldlook] [traillength] (0.25..1)
+      if (!value.empty())
+        (key == "REMASTER_SHIELD_OPACITY" ? looks.shieldOpacity : looks.trailLength) =
+            std::max(0.25f, std::min(1.0f, static_cast<float>(std::atof(value.c_str()))));
       return;
     }
     if (key == "REMASTER_SHIELD_BEND") {  // (Shield Bending: off, subtle or full; 0 / 1 / 2 too)

@@ -102,6 +102,9 @@ class MovementDust {
   bool drawUnder = true;
   // How much of each there is (1 as tuned): the dust, the spray, the contrails.
   float dustStrength = 1, sprayStrength = 1, contrailStrength = 1;
+  // [traillength] (the player's Trail Length, 2026-11-27) How long a contrail stays, as a share of what the air gives it
+  // (1: as tuned; 0.5 Half, 0.25 Quarter): shorter ones keep fewer points, so fewer pieces are drawn.
+  float contrailLength = 1;
   // From how high over the ground or water (world units) aircraft draw contrails: fighters and bombers fly at 14 to 20,
   // gunships and transports at 8 to 10.
   float contrailFrom = 12;

@@ -475,7 +475,8 @@ float4 InsidePS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // along each ring as it passes; in world units at the shell, as a share of the bubble's size
   float3 across = n - v * dot(n, v);
   // ([clearshell] the shimmer at rest by shellRest.y: 1 as of 2026-10-28; it smeared the units under the rim)
-  float3 moved = (-across * (0.1 * rim) + shimmer * (0.03 * rim * shellRest.y)) * frameInfo.y + lean * (0.05 * frameInfo.w);
+  float3 moved = ((-across * (0.1 * rim) + shimmer * (0.03 * rim * shellRest.y)) * frameInfo.y + lean * (0.05 * frameInfo.w)) *
+                 (1 - shields.x);  // ([shieldlook] at a lower Shield Opacity, bent as much less as it shows less)
   float4 to = mul(viewProj, float4(i.world + moved * sphere.w, 1));
   float2 straight = i.position.xy * viewport.zw;
   float2 uv = to.w > 1e-4 ? float2(to.x / to.w * 0.5 + 0.5, 0.5 - to.y / to.w * 0.5) : straight;
@@ -522,7 +523,7 @@ float4 InsidePS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // brighten in its colour what is lit already, and the ground's own colours turn a blue light green; by night, when
   // little is lit, it adds a little of its own)
   const float3 luma = float3(0.2126, 0.7152, 0.0722);
-  float amount = saturate(strength * 0.22 * frameInfo.z);
+  float amount = saturate(strength * 0.22 * frameInfo.z) * (1 - shields.x);  // ([shieldlook] how much shows)
   float3 hue = light / max(dot(light, luma), 1e-4);
   float night = skyZenith.w > 0.5 ? skyHorizon.w : 0;
   // [litshell] where the shell meets the ground and what stands in it, a line of its light
@@ -535,7 +536,7 @@ float4 InsidePS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     // and drew a second ring inside the dome)
     float side = dot(normalize(q.xyz / q.w - sphere.xyz), normalize(cameraPosition - sphere.xyz));
     float far = info.y < 0.5 ? lerp(shellRest.x, 1, smoothstep(-0.25, 0.25, side)) : 1;
-    contact = tintHealth.rgb * (exp(-off / (0.15 + 0.008 * sphere.w)) * shellLook.z * 0.5 * dim * far);
+    contact = tintHealth.rgb * (exp(-off / (0.15 + 0.008 * sphere.w)) * shellLook.z * 0.5 * dim * far * (1 - shields.x));
   }
   return float4(lerp(seen, dot(seen, luma) * hue, amount) * (1 + 0.3 * amount) + light * (0.01 * night * frameInfo.z) + contact, 1);
 }
@@ -544,7 +545,7 @@ float4 InsidePS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 float4 ShellPS(VOut i) : SV_Target {
   float3 n = normalize(i.world - sphere.xyz);
   float3 v = normalize(cameraPosition - i.world);
-  [branch] if (abs(info.w) > 0.5) return LitShell(i, n, v);  // [litshell]
+  [branch] if (abs(info.w) > 0.5) return LitShell(i, n, v) * (1 - shields.x);  // [litshell] ([shieldlook] how much shows)
   float rim = pow(1 - abs(dot(n, v)), 2.5);
   float pattern = saturate(albedoMap.Sample(samplerLinear, i.uv * 3 + float2(0.01, 0.03) * time).r *
                            albedoMap.Sample(samplerLinear, i.uv * 7 - float2(0.02, 0.013) * time).g * 2.5);
@@ -567,7 +568,7 @@ float4 ShellPS(VOut i) : SV_Target {
   // (half as much of it where the shell is seen face on: that is where the units inside are looked at)
   float faceOn = abs(dot(n, v));
   glow *= 1 - 0.5 * faceOn * faceOn;
-  return float4((plain * alpha + glow) * (1 - 0.6 * stutter), alpha);
+  return float4((plain * alpha + glow) * (1 - 0.6 * stutter), alpha) * (1 - shields.x);  // ([shieldlook] how much shows)
 }
 )hlsl";
 

@@ -97,6 +97,11 @@ void WorldLooks(render::World& w, const LookSettings& looks, bool photoLook) {
   w.realExhausts = looks.battleEffects;  // (engines' exhausts as lit plumes, render 3e6ce2e: Chris's item 8)
   w.remasteredBuild = looks.battleEffects;  // (render 6b8109e: the build effects remade; with the remastered effects and the modern look)
   w.energyShields = looks.energyShields;
+  // [shieldlook] (Energy Shields: Original, the base game's bubble of each faction; Shield Opacity)
+  w.originalShields = looks.originalShields;
+  w.shieldOpacity = std::max(0.25f, std::min(1.0f, looks.shieldOpacity));
+  // [traillength] (Trail Length: the game's trails and the contrails alike)
+  w.ribbons.trailScale = w.dust.contrailLength = std::max(0.25f, std::min(1.0f, looks.trailLength));
   w.lampsTeamColour = looks.lampsTeamColour;  // (Unit Glow Colour: team or faction, render 1fd45da)
   w.heat.softScorch = looks.softScorch;        // (Scorch Glow: soft or bright, render 5d77cf6)
   // (the renderer's looks from Chris's big test, each with the earlier look as Off: LookSettings)

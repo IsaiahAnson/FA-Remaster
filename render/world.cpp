@@ -1609,6 +1609,10 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
   set(c.shadowFill, haveMap_ ? map.lighting.shadowFill : Vec3{0.3f, 0.3f, 0.4f});
   c.lightMultiplier = haveMap_ ? map.lighting.multiplier : 1;
   c.look = look == Look::Modern ? 1.0f : 0.0f;
+  // [shieldlook] (World::shieldOpacity, originalShields) how much of each shield shows; the original bubbles in the modern look
+  c.shields[0] = 1 - std::clamp(shieldOpacity, 0.05f, 1.0f);
+  c.shields[1] = originalShields && look == Look::Modern ? 1.0f : 0.0f;
+  c.shields[2] = c.shields[3] = 0;
   c.modern[0] = sun;
   c.modern[1] = sky;
   c.modern[2] = exposure;
@@ -3713,8 +3717,11 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
       for (int k = 0; k < 3; ++k) at.m[row][k] *= f.scale[k];
     // [pings] a mesh of the CommandFeedback family (FAF's pings): drawn by that shader's rules after the water (placed.h)
     if (placedDraw.TakeModel(model, at)) continue;
+    // (--hide shields: the bubbles left out, plain or of energy, to measure what they cost; their hits' flashes stay)
+    if (!model->lods.empty() && model->lods[0].shield && hide.find("shields") != std::string::npos) continue;
     // [energy shields] a bubble of energy (energy_shields.h) in place of the plain one; its flashes give it its hits (below)
-    const bool energyHere = energyShields && look == Look::Modern && !f.original && !model->lods.empty();
+    // ([shieldlook] the original bubbles chosen: those, not the energy shell)
+    const bool energyHere = energyShields && !originalShields && look == Look::Modern && !f.original && !model->lods.empty();
     if (energyHere && model->lods[0].shield) {
       energy.AddBubble(model, at, moho::Vfs::Normalize(mesh).find("/effects/entities/shield01/") != std::string::npos);  // [litshell] (the UEF's)
       continue;

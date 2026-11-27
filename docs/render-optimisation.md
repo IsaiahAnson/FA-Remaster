@@ -412,3 +412,25 @@ made ahead; the first three frames after the switch at 4K D3D12 (M28 SETONS_R): 
 the same as the frames after them. The loading screen's film no longer stops (the longest frame while a map loads ~25
 ms). Vulkan: present waited 130-260 ms on new host-visible staging memory; a reserve of min(1 GB, RAM / 16) is taken at
 the start.
+
+## 11. Shields, trails and the exhaust lookups (2026-11-27)
+
+Measured on the owner's Lag Watch replay of 2026-11-26 at its busiest moment (tick 18000: 46 shield bubbles, some 540
+aircraft in view), 2560x1440, no vsync, the viewer's --timings-csv, medians over the frames of each look (a look
+switched every cycle, the first frames after a switch left out; about +-3 ms between phases of the same look).
+
+**The exhaust lookups ([fxspeed], render/exhausts.h).** Some 4,000 drives were each finding their beam's file anew
+twice a frame (the mods' file lookups and all). What LookOf and Takes find is now kept by blueprint, faction and look.
+Frame 48.9 -> 35.0 ms (20.4 -> 28.6 fps), processor 47.8 -> 33.7, effects 23.6 -> 8.9, the beams 16-19 -> 1.7-2.6 ms;
+the card unchanged at about 15.9 ms. This was the frame rate the shields and trails were blamed for.
+
+**Three render-only options (Video; viewer --original-shields, --shield-opacity, --trail-length, --ab-set settings).**
+Energy Shields Plain / Original / Energy (Original: the game's own bubbles in place of the energy shell), Shield
+Opacity 100/75/50/25 %, Trail Length Full / Half / Quarter (aircraft trails and contrails). At the same moment:
+Original shields: card energy shields -4.2 ms, processor -2.0, see-through +0.5; Opacity 50 %: card about -0.3 ms (a
+look, not a saving); Trails Half / Quarter: processor trails 2.14 -> 1.46 / 1.04 ms, card 0.41 -> 0.15 / 0.10 ms.
+
+**Original shields under the modern look.** The original's milky UEF, Aeon and Cybran bubbles are near-black in their
+own shader: their glow is the original bloom's, driven by the picture's alpha (post.cpp kOriginalBloomShader), which
+the modern look does not have, so the Aeon's drew as a dark disc. The bubble now gives that glow as its own light
+(mesh_renderer.cpp, brightest mid-dome, gone at the edge); the Seraphim's dome gets none, as in the original.

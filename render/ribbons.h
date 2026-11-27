@@ -79,6 +79,10 @@ class Ribbons {
   // (photofix) A photo's frame: this many of its pixels make one of the window's (a tracer's least width is the
   // window's pixel, as the window shows it); 1 in the game's frames.
   float pixelScale = 1;
+  // [traillength] (the player's Trail Length, 2026-11-27: "reduce the amount of visual trailing that the aircraft
+  // leave behind") A trail's life as a share of what its blueprint gives (1: as given; 0.5 Half, 0.25 Quarter):
+  // shorter trails keep fewer places, so fewer bands are drawn.
+  float trailScale = 1;
   int drawnBands = 0; // beams and trails in the last Draw
 
  private:

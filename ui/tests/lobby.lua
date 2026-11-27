@@ -148,6 +148,43 @@ video.remaster_sharpen.set('remaster_sharpen', 50, false)
 ConExecute("remaster_shield_bend full")
 check("the console's remaster_shield_bend takes the words", moho64ui_Looks().shieldBend, 2)
 ConExecute("remaster_shield_bend subtle")
+-- [shieldlook] [traillength] (2026-11-27, the player: the original shields back, shields lighter, shorter trails): Energy
+-- Shields' third choice Original (0.5, between Plain and Energy by its cost); Shield Opacity and Trail Length, full unless
+-- chosen and in no preset level
+check("Energy Shields: Plain, Original and Energy, Energy unless chosen", video.remaster_energy_shields.default .. " " ..
+    video.remaster_energy_shields.custom.states[1].key .. " " .. video.remaster_energy_shields.custom.states[2].key .. " " ..
+    video.remaster_energy_shields.custom.states[3].key, "1 0 0.5 1")
+video.remaster_energy_shields.set('remaster_energy_shields', 0.5, false)
+check("Original chosen in the menu: the original bubbles, no energy", tostring(moho64ui_Looks().originalShields) .. " " ..
+    tostring(moho64ui_Looks().energyShields), "true false")
+video.remaster_energy_shields.set('remaster_energy_shields', 0, false)
+check("and Plain: neither", tostring(moho64ui_Looks().originalShields) .. " " .. tostring(moho64ui_Looks().energyShields), "false false")
+ConExecute("remaster_energy_shields original")
+check("the console's remaster_energy_shields takes the word original", tostring(moho64ui_Looks().originalShields), "true")
+video.remaster_energy_shields.set('remaster_energy_shields', 1, false)
+check("and Energy again", tostring(moho64ui_Looks().originalShields) .. " " .. tostring(moho64ui_Looks().energyShields), "false true")
+check("Shield Opacity 100% unless chosen, of four; Trail Length Full unless chosen, of three", video.remaster_shield_opacity and
+    video.remaster_shield_opacity.default .. " " .. table.getn(video.remaster_shield_opacity.custom.states) .. " " ..
+    video.remaster_trail_length.default .. " " .. table.getn(video.remaster_trail_length.custom.states), "100 4 100 3")
+check("the program starts with them full", moho64ui_Looks().shieldOpacity .. " " .. moho64ui_Looks().trailLength, "1 1")
+video.remaster_shield_opacity.set('remaster_shield_opacity', 50, false)
+video.remaster_trail_length.set('remaster_trail_length', 25, false)
+check("50% and Quarter chosen in the menu reach the program", moho64ui_Looks().shieldOpacity .. " " .. moho64ui_Looks().trailLength, "0.5 0.25")
+ConExecute("remaster_trail_length 0.1")
+check("never shorter than a quarter", moho64ui_Looks().trailLength, 0.25)
+video.remaster_shield_opacity.set('remaster_shield_opacity', 100, false)
+video.remaster_trail_length.set('remaster_trail_length', 100, false)
+do
+    local O, inAny = import('/lua/options/options.lua'), false
+    for level = 0, 4 do
+        local v = O.RemasterPresetValues(level)
+        inAny = inAny or v.remaster_shield_opacity ~= nil or v.remaster_trail_length ~= nil
+    end
+    check("Shield Opacity and Trail Length are in no preset level", inAny, false)
+    -- (a lower step from Original never brings the energy shields back: the lesser of 0.5 and a level's 1)
+    local changes = O.RemasterLowerStep({ remaster_preset = 5, remaster_energy_shields = 0.5 })
+    check("the first start's lower step keeps Original", tostring(changes and changes.remaster_energy_shields), "nil")
+end
 do
     local O = import('/lua/options/options.lua')
     -- in every preset level by the renderer's costs (options.lua remasterPresets, 2026-11-04): High and Ultra their

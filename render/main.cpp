@@ -94,7 +94,18 @@
 //           Shields, Water Ripples and High shadows on the picture's world, as ui's game sets them; photo-look: its
 //           Photographic Look "Natural"
 // --hide <kinds>  leaves kinds of effect out, to find what draws what or what costs what: any of
-//           particles, bands, decals, with commas between
+//           particles, bands, decals, shields (the bubbles), with commas between
+// --ab-cycle <frames>  what each costs in one run (a game is too slow to reach its busy moment four times over): the
+//           counted frames go through six looks in turn, each for that many frames, again and again: as given, the
+//           energy shields off, the shields hidden, the tracers original, the bands hidden, the movement dust off;
+//           "render: --ab-cycle: <look> from frame <n>" printed at each change (--timings-csv's frame column matches);
+//           --ab-set settings: the player's shield and trail settings instead: as given, Original shields, Shield
+//           Opacity 50%, Trail Length Half, Trail Length Quarter, all three (Original, 50%, Quarter)
+// --shield-opacity <0..1>  [shieldlook] how much of a shield bubble shows, every look of it (World::shieldOpacity)
+// --original-shields  [shieldlook] the modern look draws each faction's bubble as the original game does, in light, in
+//           place of the energy or plain bubble (World::originalShields)
+// --trail-length <0..1>  [traillength] trails and contrails last that share of their life (Ribbons::trailScale,
+//           MovementDust::contrailLength)
 // --beam <blueprint>, --trail <blueprint>  shows that beam (eight units long, above the same spot) or that
 //           trail (behind a point circling it); a name such as phalanx_munition_beam_01, or a path
 // --turn <bone>  placed units turn that bone (a name such as Turret, or its number) with all that hangs on
@@ -693,7 +704,8 @@
 // --weather <clear|rain|storm|snow|fog>  the weather (it turns a time of day on, noon unless given); key R
 //           steps through them. Given as an option, surfaces are wet or snowy from the start.
 // --find shield|wreck|<unit id>  with a game: once it is where --tick asks, the camera goes to the first shield's bubble,
-//           the first wreck or the first unit of that kind there is (to look at them without knowing where they are)
+//           the first wreck or the first unit of that kind there is (to look at them without knowing where they are);
+//           busy: where the most shield bubbles and aircraft are, at --cam's distance and angles
 // --hide-bone <bone>  placed units are drawn with that bone and all that hangs on it hidden (as a script's
 //           HideBone does; a name or a number, as for --turn); with --animate also a comma list of names, or of their
 //           beginnings ending in * (shell*), hidden in the animation's pose (a satellite's shells after its first opening)
@@ -1009,7 +1021,12 @@ struct Options {
   bool latencyStats = false;            // --latency-stats
   int lowLatencySwitch = 0;             // --low-latency-switch
   int vsyncSwitch = 0;                  // --vsync-switch
-  int syncInterval = 1;                 // --sync-interval
+  int abCycle = 0;                      // --ab-cycle
+  std::string abSet;                    // --ab-set ("settings": the player's shield and trail settings)
+  float shieldOpacity = 1;              // [shieldlook] --shield-opacity
+  bool originalShields = false;         // [shieldlook] --original-shields
+  float trailLength = 1;                // [traillength] --trail-length
+  int syncInterval = 1;                // --sync-interval
   int hitchEvery = 0;                   // --hitch
   float hitchMs = 0;
   bool terrainDespiteHold = false;      // --terrain-despite-hold
@@ -1270,6 +1287,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--plants-under-snow") o->plantsUnderSnow = true;  // [undersnow]
     else if (a == "--plants-react") o->plantsReact = true;  // [plants]
     else if (a == "--energy-shields") o->energyShields = true;
+    else if (a == "--original-shields") o->originalShields = true;  // [shieldlook]
     else if (a == "--unit-scars") o->unitScars = true;
     else if (a == "--unit-snow") o->unitSnow = true;
     else if (a == "--unit-dirt") o->unitDirt = true;  // [unit dirt]
@@ -1365,6 +1383,10 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     } else if (a == "--frames") o->frames = atoi(v);
     else if (a == "--low-latency-switch") o->lowLatencySwitch = atoi(v);
     else if (a == "--vsync-switch") o->vsyncSwitch = atoi(v);
+    else if (a == "--ab-cycle") o->abCycle = std::max(0, atoi(v));
+    else if (a == "--ab-set") o->abSet = v;
+    else if (a == "--shield-opacity") o->shieldOpacity = std::clamp(static_cast<float>(atof(v)), 0.05f, 1.0f);  // [shieldlook]
+    else if (a == "--trail-length") o->trailLength = std::clamp(static_cast<float>(atof(v)), 0.05f, 1.0f);      // [traillength]
     else if (a == "--sync-interval") o->syncInterval = atoi(v);
     else if (a == "--hitch") {
       if (sscanf(v, "%d,%f", &o->hitchEvery, &o->hitchMs) != 2) return false;
@@ -2326,6 +2348,10 @@ int main(int argc, char** argv) {
   world.plantsReact = opt.plantsReact;                                       // [plants]
   if (opt.plantsRegrow > 0) world.plantLife.regrow = opt.plantsRegrow;      // [plants]
   world.energyShields = opt.energyShields;
+  world.originalShields = opt.originalShields;  // [shieldlook]
+  world.shieldOpacity = opt.shieldOpacity;      // [shieldlook]
+  world.ribbons.trailScale = opt.trailLength;   // [traillength]
+  world.dust.contrailLength = opt.trailLength;  // [traillength]
   world.lampsTeamColour = opt.lampsTeamColour;  // [lampcolour]
   if (opt.hullGlow < 0) {  // [hullglow] (old: all as before)
     world.hullGlow = world.hullReach = world.hullAir = 1;
@@ -4489,6 +4515,29 @@ int main(int argc, char** argv) {
           camera.distance = 45;
           printf("render: --find fight: %d shots within 30 of %.0f, %.0f\n", most, camera.target.x, camera.target.z);
         }
+      } else if (opt.find == "busy") {  // where the most shield bubbles and aircraft are (--cam keeps its distance and angles)
+        // (each bubble and each unit in the air a candidate centre; a bubble within 90 of it counts four, an aircraft one)
+        std::vector<Vec3> bubbles, planes;
+        for (const FrameEntity& f : frame.entities)
+          if (f.shield) bubbles.push_back({f.position[0], f.position[1], f.position[2]});
+        for (const FrameUnit& u : frame.units)
+          if (!u.dead && u.position[1] - (world.HaveMap() ? world.GroundHeight(u.position[0], u.position[2]) : 0) > 8)
+            planes.push_back({u.position[0], u.position[1], u.position[2]});
+        const auto near = [](const std::vector<Vec3>& all, const Vec3& c) {
+          int n = 0;
+          for (const Vec3& p : all) n += (p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z) < 90.0f * 90.0f ? 1 : 0;
+          return n;
+        };
+        int best = 0, bestBubbles = 0, bestPlanes = 0;
+        for (const std::vector<Vec3>* list : {&bubbles, &planes})
+          for (const Vec3& c : *list) {
+            const int b = near(bubbles, c), a = near(planes, c);
+            if (b * 4 + a <= best) continue;
+            best = b * 4 + a, bestBubbles = b, bestPlanes = a;
+            camera.target = {c.x, world.HaveMap() ? world.GroundHeight(c.x, c.z) : c.y, c.z};
+          }
+        printf("render: --find busy: %d shield bubbles and %d aircraft within 90 of %.0f, %.0f (%zu bubbles, %zu aircraft in all)\n",
+               bestBubbles, bestPlanes, camera.target.x, camera.target.z, bubbles.size(), planes.size());
       } else if (opt.find == "wreck") {
         const std::vector<Vec3> wrecks = world.WreckPlaces(1);
         if (!wrecks.empty()) {
@@ -4580,6 +4629,28 @@ int main(int argc, char** argv) {
       if (opt.vsyncSwitch > 0 && frameCount % opt.vsyncSwitch == 0) {  // (--vsync-switch)
         device->SetVsync(vsync = !vsync);
         printf("render: --vsync-switch: vsync %s at frame %d\n", vsync ? "on" : "off", frameCount);
+      }
+      if (opt.abCycle > 0 && frameCount % opt.abCycle == 0 && opt.abSet == "settings") {  // (--ab-cycle, --ab-set settings)
+        // [shieldlook] [traillength] the player's settings in turn, each for that many frames
+        static const char* const kSettings[6] = {"as given", "original shields", "shield opacity 50%", "trail length half",
+                                                 "trail length quarter", "all three"};
+        const int phase = (frameCount / opt.abCycle) % 6;
+        world.originalShields = opt.originalShields || phase == 1 || phase == 5;
+        world.shieldOpacity = phase == 2 || phase == 5 ? 0.5f : opt.shieldOpacity;
+        const float trail = phase == 3 ? 0.5f : phase == 4 || phase == 5 ? 0.25f : opt.trailLength;
+        world.ribbons.trailScale = trail;
+        world.dust.contrailLength = trail;
+        printf("render: --ab-cycle: %s from frame %d\n", kSettings[phase], frameCount + 1);
+      } else if (opt.abCycle > 0 && frameCount % opt.abCycle == 0) {  // (--ab-cycle)
+        // the looks in turn, each for that many frames: as given, then one thing changed at a time
+        static const char* const kPhases[6] = {"as given", "energy shields off", "shields hidden", "tracers original",
+                                               "bands hidden", "movement dust off"};
+        const int phase = (frameCount / opt.abCycle) % 6;
+        world.energyShields = opt.energyShields && phase != 1;
+        world.hide = opt.hide + (phase == 2 ? ",shields" : phase == 4 ? ",bands" : "");
+        world.ribbons.tracers = opt.tracers && phase != 3;
+        world.movementDust = opt.movementDust && phase != 5;
+        printf("render: --ab-cycle: %s from frame %d\n", kPhases[phase], frameCount + 1);
       }
     }
     const bool lastFrame = opt.frames > 0 && frameCount >= opt.frames && photoLeft == 0;

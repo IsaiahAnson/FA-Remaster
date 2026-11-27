@@ -209,6 +209,11 @@ struct ViewConstants {
   // heights are read for that, w the share of the weak sun's light on open level snow the sky's light there is cut by.
   float snowShade[4];
   float snowShadeMore[4];
+  // [shieldlook] The player's shield settings (World::shieldOpacity, World::originalShields): x the share of a shield
+  // bubble's look taken away (0: all of it, as before; 0.75 at an opacity of 25%), for every look of it (the original's,
+  // the plain shell, the energy shell and its light on what is inside); y 1 = the modern look draws each faction's bubble
+  // as the original game does (original_shield.h), in light. 0, 0: as without them.
+  float shields[4];
 };
 
 // The same block, as HLSL source: shaders start with it.
@@ -273,6 +278,7 @@ cbuffer View : register(b0) {
                           // z the sky's lean toward the sun's side; w the shade's blue
   float4 snowShadeMore;   // [snowshade] x the snow's cut of the sky deeper; y the hollows' shade; z the reach they are read over;
                           // w the share of the weak sun's light the sky's light is cut by
+  float4 shields;         // [shieldlook] x the share of a shield's look taken away (0: none); y 1 = original bubbles in the modern look
 };
 // (every texture read with Sample takes the temporal upscaler's bias: textures with levels - the art's - are
 // read as finely as the screen's size wants; pictures drawn by the renderer have one level and do not change)

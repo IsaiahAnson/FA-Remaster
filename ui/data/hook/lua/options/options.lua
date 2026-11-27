@@ -559,17 +559,58 @@ local looks = {
         },
     },
     {
-        -- the renderer's World::energyShields
+        -- the renderer's World::energyShields, and [shieldlook] World::originalShields (2026-11-27, the player: "bring back
+        -- the original look of shields which would help the framerate"). Original is 0.5, between Plain and Energy by
+        -- what it costs (RemasterLowerStep takes the lesser value); the saved 0 and 1 mean what they meant.
         title = "Energy Shields",
         key = 'remaster_energy_shields',
-        tip = "Shield bubbles that look like energy: what is behind bends as through glass, each hit sends ripples across.",
+        tip = "Energy: shield bubbles that look like energy, what is behind bends as through glass and each hit sends ripples across. Original: each faction's bubble as the original game draws it, much lighter on the frame rate with many shields. Plain: a simple tinted bubble.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_energy_shields"),
         custom = {
             states = {
-                { text = "<LOC _Off>", key = 0 },
-                { text = "<LOC _On>", key = 1 },
+                { text = "Plain", key = 0 },
+                { text = "Original", key = 0.5 },
+                { text = "Energy", key = 1 },
+            },
+        },
+    },
+    {
+        -- [shieldlook] World::shieldOpacity (2026-11-27, the player: "making the shield opacity lower"); in no preset level
+        title = "Shield Opacity",
+        key = 'remaster_shield_opacity',
+        tip = "How much of a shield bubble shows, in every look of it: lower to see the units under many shields better.",
+        type = 'toggle',
+        default = 100,
+        set = function(key, value, startup)
+            ConExecute("remaster_shield_opacity " .. tostring(value / 100))
+        end,
+        custom = {
+            states = {
+                { text = "100%", key = 100 },
+                { text = "75%", key = 75 },
+                { text = "50%", key = 50 },
+                { text = "25%", key = 25 },
+            },
+        },
+    },
+    {
+        -- [traillength] Ribbons::trailScale and MovementDust::contrailLength (2026-11-27, the player: "reduce the amount
+        -- of visual trailing that the aircraft leave behind"); in no preset level
+        title = "Trail Length",
+        key = 'remaster_trail_length',
+        tip = "How long the trails of aircraft, missiles and shells and the contrails stay. Shorter trails draw less, which helps the frame rate when many aircraft fly at once.",
+        type = 'toggle',
+        default = 100,
+        set = function(key, value, startup)
+            ConExecute("remaster_trail_length " .. tostring(value / 100))
+        end,
+        custom = {
+            states = {
+                { text = "Full", key = 100 },
+                { text = "Half", key = 50 },
+                { text = "Quarter", key = 25 },
             },
         },
     },
