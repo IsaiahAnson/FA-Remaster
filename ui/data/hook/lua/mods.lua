@@ -57,6 +57,7 @@ do
             ['51705a9a-a569-424a-80af-254222051555v22'] = 'ad20310d-5523-431b-8531-cd09e950a857',  -- Savers Schlachtfeld: schlachtfeld-fix (local; BlackOps' T2/T3 hydrocarbon plants out of the build menus where Savers' X2000/X3000 line is stronger)
             ['6a36be28-2424-44c9-9d39-2ac2cff84fff'] = '7d2f4c1e-3a56-4b8f-9e21-0c6d5a8b4f37',  -- TvG Havoc Veterancy lite: tvg-veterancy-fix
             ['90292fb8-cab5-4f48-9e76-d9066119bc89'] = 'c3446c95-1309-4551-9af5-b79ce8bd40a2',  -- Zombies: zombies-fix
+            ['25D57D85-7D84-27HT-A501-BR3WL4N000084'] = 'cb7c8969-6ac3-4760-bc22-491d591b8160',  -- BrewLAN: brewlan-fix
         }
         if type(selected) == 'table' then
             local onDisk = {}

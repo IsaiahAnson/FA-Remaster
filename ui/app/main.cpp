@@ -402,7 +402,7 @@ int main(int argc, char** argv) {
   }
   std::vector<std::pair<std::string, std::string>> modFixes;  // (folder, mount point)
   for (const char* name : {"ultra-shields-fix", "build-range-x3-fix", "antares-rework", "wyvern-rework", "totalmayhem-rework", "experimental-sacus-fix",
-                           "schlachtfeld-fix", "tvg-veterancy-fix", "zombies-fix"}) {
+                           "schlachtfeld-fix", "tvg-veterancy-fix", "zombies-fix", "brewlan-fix"}) {
     for (const std::string& c : fixCandidates) {
       if (!hostfs::IsFile(c + "/" + name + "/mod_info.lua")) continue;
       modFixes.push_back({c + "/" + name, std::string("/mods/") + name});

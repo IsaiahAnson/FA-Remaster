@@ -2,7 +2,8 @@
 
 A fix for FreyaGroup's **Ultra Shields** mod, version 3.5 (uid `E08710C8-B785-11E4-9CA4-35FF1C5D46B0`). It contains
 none of Ultra Shields' files and needs it to be installed and enabled. Following the lab's rule for mod fixes, the
-original mod is never changed in place; this fix sits beside it and changes two blueprints after they load.
+original mod is never changed in place; this fix sits beside it and changes two blueprints after they load, and fills
+in a missing value on six others before any mod reads them.
 
 ## What it changes
 
@@ -24,6 +25,15 @@ feb4402 directly as well. So:
   `mods/shields/lua/customunits/ShieldGenerators.lua`, names it too, but sits below the folder Sorian AI reads,
   `<mod>/lua/CustomUnits`, so no AI ever read it.)
 - feb4402 gains those two categories; the T3 heavy shield still upgrades to it, as the mod sets.
+
+## Units with no categories
+
+Six of Ultra Shields' blueprint merges name their unit in upper case ("FAB4401", "FEB4401", "FEB4402", "FRB4401",
+"FSB4401", "UEB4301"). FAF keys them as given, so they miss their lower-case units and load as units of their own with
+no `Categories`. A mod that walks every unit's categories with no check then stops the blueprint load, and no game
+starts (seen 2026-11-27 with Production Buffers Extra). Before any other mod's blueprint changes run, the fix gives each
+such unit an empty category list. The units stay: the engine makes each one's id a category of its own, and the
+lower-case merges' `BuildableCategory` ('FAB4401' on uab4301, 'FSB4401' on xsb4301) name those.
 
 ## Games and replays
 

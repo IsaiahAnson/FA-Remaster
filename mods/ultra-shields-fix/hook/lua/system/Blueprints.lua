@@ -4,6 +4,18 @@
 -- directly (the T3 heavy shield ueb4301 already upgrades to it, as the mod sets).
 local OldModBlueprints = ModBlueprints
 function ModBlueprints(all_blueprints)
+    -- Ultra Shields' stubs (below: "FAB4401", "FEB4401", "FEB4402", "FRB4401", "FSB4401", "UEB4301", each a Merge that
+    -- missed its lower-case unit) have no Categories. A mod that walks every unit's Categories with no nil check (seen
+    -- 2026-11-27: Production Buffers Extra, `for _,c in bp.Categories`) then stops the blueprint load, and the game
+    -- never starts. Each stub gets an empty list. They stay: the engine makes each stub's id a category of its own,
+    -- and uab4301's and xsb4301's BuildableCategory ('FAB4401', 'FSB4401', from Ultra Shields' merges) name those.
+    -- Done before the earlier ModBlueprints run, so it comes first whatever the mod order.
+    for id, bp in all_blueprints.Unit do
+        if type(id) == 'string' and bp.Merge and not bp.Categories and id ~= string.lower(id)
+            and all_blueprints.Unit[string.lower(id)] then
+            bp.Categories = {}
+        end
+    end
     OldModBlueprints(all_blueprints)
     local units = all_blueprints.Unit
     -- The unit blueprints are stored under their file names, lower case (Blueprints.lua SetShortId). Ultra Shields'
