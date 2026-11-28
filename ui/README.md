@@ -1016,7 +1016,10 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   engine's script fixes (engine requests 32, 33). X1CA_001 plays its whole start: the intro (camera
   moves and talking heads answered), the faction choice, the commander's gate-in, the first
   mission's objectives; X1CA_002..006 by the command line and the tutorial (the menu's first-time
-  prompt, X1CA_TUT) also reach their first objectives. Tests `tests/campaign.lua` (launch to the first objectives, then the
+  prompt, X1CA_TUT) also reach their first objectives. An operation takes the mods chosen in the mods
+  manager with the campaign's own mod (`data/hook/lua/mods.lua`, GetCampaignMods; FAF's gave a campaign
+  that mod alone, its players playing the campaigns as lobby co-op games; changed 2026-11-28).
+  Tests `tests/campaign.lua` (launch to the first objectives, then the
   operation's end as the simulation hands it: noted in the profile, the next briefing waiting) and
   `tests/briefing.lua` (the operation briefing's own Launch button).
   Built with the renderer

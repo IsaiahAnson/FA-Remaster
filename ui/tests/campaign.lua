@@ -17,6 +17,16 @@ local file = "/maps/X1CA_001/X1CA_001_scenario.lua"
 if not rawget(_G, "SessionIsActive") or not SessionIsActive() then
     local scenario = import("/lua/ui/maputil.lua").LoadScenario(file)
     check("the operation's scenario loads", scenario ~= nil, true)
+    -- the mods chosen in the Mods Manager go into an operation with the campaign's own mod (our mods.lua hook:
+    -- FAF's GetCampaignMods gave a campaign the latter alone); the preference is put back before the launch
+    local variant, campaignMod = "0d29f3a8-74a8-4458-ad1e-a1609bca6973", "6AAFE20A-E851-11DB-B8BE-ECC755D89593"
+    local chosen = GetPreference("active_mods")
+    SetPreference("active_mods", {[variant] = true})
+    local got = {}
+    for _, mod in import("/lua/mods.lua").GetCampaignMods(scenario) or {} do got[mod.uid] = true end
+    SetPreference("active_mods", chosen)
+    check("a mod chosen in the Mods Manager goes into the operation", got[variant], true)
+    check("with the campaign's own mod", got[campaignMod], true)
     local info = import("/lua/singleplayerlaunch.lua").SetupCampaignSession(scenario, 2, 1,
         {opKey = "X1CA_001", campaignID = "uef", difficulty = 2}, false)
     local ok, err = pcall(LaunchSinglePlayerSession, info)

@@ -1650,6 +1650,8 @@ int RunGameConfig(const Options& o, Vfs& vfs, const std::vector<std::string>& ho
 // "Supreme Commander Campaign Branch" (uid 6AAFE20A-..., mods.scd /mods/CampaignBranch, which FAF's init file
 // mounts) when it is there, and no other; the table returns their uids after the session info. (Until
 // 2026-10-16 this launch had none, so its blueprints were not the interface host's or the original's.)
+// The interface host adds the mods chosen in its mods manager (ui/data/hook/lua/mods.lua, since
+// 2026-11-28); here --mods names them, with the campaign's mod among them.
 const char kCampaignTable[] = R"lua(
 return function(mapName, difficulty, faction, haveMods)
   if not string.find(mapName, '/') and not string.find(mapName, '\\') then

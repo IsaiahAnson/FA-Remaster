@@ -72,3 +72,20 @@ do
         return selected
     end
 end
+
+-- FA Remastered: a campaign operation takes the player's mods too. FAF's GetCampaignMods gives a campaign scenario
+-- only the stock game's campaign mod ("Supreme Commander Campaign Branch"): FAF players play the campaigns as lobby
+-- co-op games, which take the lobby's mods. Here the briefing's Launch (SinglePlayerLaunch.SetupCampaignSession, its
+-- line 124) is the way in, so the mods chosen in the Mods Manager were left out of every operation (seen 2026-11-27).
+-- Now they go in with the campaign's own mod, as GetSelectedMods gives them (ours above: the M28 variant, our fixes
+-- with their mods). Any other scenario is FAF's as it was.
+do
+    local campaignUid = '6AAFE20A-E851-11DB-B8BE-ECC755D89593'
+    local GameGetCampaignMods = GetCampaignMods
+    function GetCampaignMods(scenario)
+        if type(scenario) ~= 'table' or scenario.type ~= 'campaign' then return GameGetCampaignMods(scenario) end
+        local wanted = {[campaignUid] = true}
+        for uid in GetSelectedMods() or {} do wanted[uid] = true end  -- (a copy: the selection stays as it is)
+        return GetGameMods(wanted)
+    end
+end
