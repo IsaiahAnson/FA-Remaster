@@ -389,6 +389,15 @@ int l_RestartSession(lua_State*) {
 
 bool ExitRequested() { return g_exitRequested; }
 void RequestSessionRestart() { g_sessionRequest = 2; }
+namespace {
+std::string g_sessionLoad;  // (request 3's saved game)
+}  // namespace
+void RequestSessionLoad(const std::string& file) { g_sessionLoad = file, g_sessionRequest = 3; }
+std::string TakeSessionLoad() {
+  std::string file = std::move(g_sessionLoad);
+  g_sessionLoad.clear();
+  return file;
+}
 int TakeSessionRequest() {
   int request = g_sessionRequest;
   g_sessionRequest = 0;

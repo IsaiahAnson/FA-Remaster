@@ -21,8 +21,10 @@
 #include "core/hostfs.h"
 #include "core/log.h"
 #include "script/lua.hpp"
+#include "sim/replay.h"
 #include "user/bindings.h"
 #include "user/replay_timeline.h"
+#include "user/saved_game.h"
 #include "user/user_state.h"
 
 #ifdef _WIN32
@@ -307,9 +309,11 @@ int l_LaunchReplaySession(lua_State* L) {
 // false and the code: "CantOpen" (not opened), "InvalidFormat" (a short or wrong header),
 // "WrongVersion"; another exception false, "InternalError" and its text; both are logged as
 // "Loading save game "<file>" failed: <text>".
-// Ours stops after the fixed header: the engine cannot restore a simulation from a saved game
-// yet, so a save that passes it gives false, "InternalError" and that reason (OURS, until saved
-// games are built: docs/ui-roadmap.md); the archive's version is not read.
+// Ours: the original's saves (a simulation written out) cannot be read by this engine, so one that passes that header
+// gives false, "InternalError" and the reason. FA Remastered's own saves (saved_game.h: the game's orders, played
+// again) go to the host's loadSave, which checks the file and starts it (from the front end at once; from a game,
+// once the host has left it): true, or false, "InternalError" and the reason. A file that is neither:
+// "InvalidFormat".
 int l_LoadSavedGame(lua_State* L) {
   if (lua_gettop(L) != 1)
     return luaL_error(L, "%s\n  expected %d args, but got %d", "bool LoadSavedGame(filename)", 1, lua_gettop(L));
@@ -329,18 +333,92 @@ int l_LoadSavedGame(lua_State* L) {
 #endif
   if (!f) return failed("CantOpen", "Save/Load error CantOpen");
   std::vector<unsigned char> header(0x2028);
-  const bool whole = std::fread(header.data(), header.size(), 1, f) == 1;
+  const size_t got = std::fread(header.data(), 1, header.size(), f);
   std::fclose(f);
+  if (got >= sizeof kSavedGameMagic && std::memcmp(header.data(), kSavedGameMagic, sizeof kSavedGameMagic) == 0) {
+    const auto& load = UserState::From(L)->config().loadSave;
+    std::string why = "a saved game cannot be loaded from here";
+    if (!load || !load(L, file, &why)) return failed("InternalError", why.c_str());
+    Logf(LogLevel::Info, "moho64ui: loading the saved game %s", file.c_str());
+    lua_pushboolean(L, 1);
+    return 1;
+  }
   static const unsigned char kGuid[16] = {0x3a, 0xb4, 0x42, 0xfa, 0x15, 0x1f, 0x70, 0x4f,
                                           0xb0, 0x8f, 0x3e, 0x7c, 0x02, 0x5b, 0xbc, 0x68};
   static const unsigned char kMagic[8] = {'R', 'G', 'M', 'H', 1, 0, 0, 0};  // "RGMH", then 1
-  if (!whole || std::memcmp(header.data(), kMagic, sizeof kMagic) != 0 ||
+  if (got != header.size() || std::memcmp(header.data(), kMagic, sizeof kMagic) != 0 ||
       std::memcmp(header.data() + 0x18, kGuid, sizeof kGuid) != 0)
     return failed("InvalidFormat", "Save/Load error InvalidFormat");
-  return failed("InternalError", "this engine cannot load a saved game yet");
+  return failed("InternalError", "a saved game of the original game cannot be loaded by FA Remastered (only its own saves)");
+}
+
+// moho64ui_SaveGame(file [, extra]) -> true, or false and the reason: the running game is written to `file` as a saved
+// game (saved_game.h), the table `extra` (plain values: the camera's settings, the save's name) kept with it. Ours:
+// the game's InternalSaveGame (ui/data/hook/lua/userInit.lua) calls it.
+int l_SaveGame(lua_State* L) {
+  const std::string file = luaL_checkstring(L, 1);
+  if (!lua_istable(L, 2)) lua_settop(L, 1), lua_newtable(L);
+  const auto& save = UserState::From(L)->config().saveGame;
+  std::string why = "there is no game here to save";
+  if (!save || !save(L, file, 2, &why)) {
+    Logf(LogLevel::Warning, "moho64ui: saving the game to %s failed: %s", file.c_str(), why.c_str());
+    lua_pushboolean(L, 0);
+    lua_pushstring(L, why.c_str());
+    return 2;
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+bool g_savedGameLoading = false;  // (SetSavedGameLoading)
+std::vector<SavedGameCallback> g_savedGameCallbacks;
+
+// Push a callback's Args (serialized; empty for none): a table, or an empty one for none or a value not a table.
+void PushCallbackArgs(lua_State* L, const std::string& args) {
+  if (args.empty() || !PushSerializedLua(L, args)) {
+    lua_newtable(L);
+    return;
+  }
+  if (!lua_istable(L, -1)) lua_pop(L, 1), lua_newtable(L);
+}
+
+// moho64ui_SavedGameLoading([func]) -> false while no saved game is loading; else true and the simulation callbacks
+// its record holds, in order: with `func`, the Args tables of those named so (SimCallback{Func=func, Args=...});
+// without, a list of {Func=, Args=}. Ours: our factionselect.lua hook asks it, so that a question the record
+// answers already (the operation's faction choice) is not put to the player again while its orders replay.
+int l_SavedGameLoading(lua_State* L) {
+  if (!g_savedGameLoading) {
+    lua_pushboolean(L, 0);
+    return 1;
+  }
+  const char* func = lua_isstring(L, 1) ? lua_tostring(L, 1) : nullptr;
+  lua_pushboolean(L, 1);
+  lua_newtable(L);
+  int n = 0;
+  for (const auto& c : g_savedGameCallbacks) {
+    if (func && c.func != func) continue;
+    if (func) {
+      PushCallbackArgs(L, c.args);
+    } else {
+      lua_newtable(L);
+      lua_pushstring(L, "Func");
+      lua_pushstring(L, c.func.c_str());
+      lua_rawset(L, -3);
+      lua_pushstring(L, "Args");
+      PushCallbackArgs(L, c.args);
+      lua_rawset(L, -3);
+    }
+    lua_rawseti(L, -2, ++n);
+  }
+  return 2;
 }
 
 }  // namespace
+
+void SetSavedGameLoading(bool loading, std::vector<SavedGameCallback> callbacks) {
+  g_savedGameLoading = loading;
+  g_savedGameCallbacks = loading ? std::move(callbacks) : std::vector<SavedGameCallback>{};
+}
 
 void RegisterSpecialFileBindings(lua_State* L) {
   SetGlobal(L, "GetSpecialFiles", l_GetSpecialFiles);
@@ -352,6 +430,8 @@ void RegisterSpecialFileBindings(lua_State* L) {
   SetGlobal(L, "CopyCurrentReplay", l_CopyCurrentReplay);
   SetGlobal(L, "LaunchReplaySession", l_LaunchReplaySession);
   SetGlobal(L, "LoadSavedGame", l_LoadSavedGame);
+  SetGlobal(L, "moho64ui_SaveGame", l_SaveGame);
+  SetGlobal(L, "moho64ui_SavedGameLoading", l_SavedGameLoading);
 }
 
 }  // namespace moho::ui

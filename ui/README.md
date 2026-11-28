@@ -1276,10 +1276,24 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   and plays one back (`LaunchReplaySession`: `GameSession::LaunchReplay`): the header makes the
   session (`SessionIsReplay` true, the player watches with no army), the stream gives every
   beat's orders, the player's pause and resume pause it for him alone (INFERRED), and the
-  replay stands where it ends. Saved games use the same folders (`savegames`, `.SCFASaveGame`, a
-  campaign's `.SCFACampaignSave`: FA exe 0x8ca380 / 0x8ca470) but are not written yet; the Load
-  dialog lists them, and `LoadSavedGame` checks a file's header as the original (0x880cc0:
-  `CantOpen`, `InvalidFormat`) but cannot load a game from it yet (`InternalError`). Tests: `ui/tests/replay_record.lua` then `ui/tests/replay_play.lua`
+  replay stands where it ends. Saved games (ours, 2026-11-28; `ui/tests/savegame.lua`) use the
+  same folders (`savegames`, `.SCFASaveGame`, a campaign's `.SCFACampaignSave`: FA exe 0x8ca380 /
+  0x8ca470). The game's Save dialog (`InternalSaveGame`, our `userInit.lua` hook ->
+  `moho64ui_SaveGame`, `GameSession::SaveGame`) writes our own format (`ui/user/saved_game.h`,
+  "FAREMSAV"): the game's replay so far (the session's header, every beat's orders), the beat and
+  tick saved, the state's fingerprint there (`Fingerprint::StateLine`), the camera and the save's
+  name. `LoadSavedGame` (the Load dialogs of the main menu, the lobby and the game menu) starts the
+  same session again and plays its orders behind the picture held, with a note, up to the beat
+  saved (`GameSession::LoadSave`, as the replay timeline's jump back); the player's orders are not
+  taken until then, the scripts' sounds and voices of the beats played again are quiet, and the
+  state is checked against the one saved (the log: "the state as saved", or "its state differs").
+  The simulation is deterministic, so it is the same game. An operation's question the record
+  answers already (its faction choice) is not put to the player again (`moho64ui_SavedGameLoading`,
+  our `ui/data/hook/lua/ui/game/factionselect.lua`). The original's saves (a dump of its
+  simulation) are not loaded (`InternalError`), `CantOpen` and `InvalidFormat` as the original
+  (0x880cc0). Limits: a load takes longer the longer the game was (its beats are run again); a
+  network game is not saved; Restart in a loaded game starts the game afresh; the interface's own
+  state (selection, control groups, chat) starts anew. Tests: `ui/tests/replay_record.lua` then `ui/tests/replay_play.lua`
   (a game recorded, kept, opened in the dialog, played back, the commander walking as he did).
   A game played with the engine's script fixes (`Sim::fixes`, docs/deviations.md) marks its
   replay (`RemasterFixes = "on"` in the scenario's Options, unknown to the original) and is

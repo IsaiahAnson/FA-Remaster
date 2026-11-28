@@ -20,6 +20,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -565,6 +566,15 @@ int main(int argc, char** argv) {
   }
   session.userDir = cfg.userDir;
   cfg.launchReplay = [&session](lua_State* L, const std::string& file, std::string* why) { return session.LaunchReplay(L, file, why); };
+  // A saved game loaded from the menus (LoadSavedGame; ours, user/saved_game.h): held from black as a jump back is
+  // (GameSession::LoadSave), the head's size and the menus' preferences taken first as a launch's (menusLoad: set
+  // once the menus' state is there). From a game: gameCfg.loadSave below.
+  std::function<void()> menusLoad;
+  cfg.loadSave = [&session, &menusLoad](lua_State* L, const std::string& file, std::string* why) {
+    if (!session.LoadSave(L, file, why)) return false;
+    if (menusLoad) menusLoad();
+    return true;
+  };
   cfg.currentReplay = [&session]() { return session.currentReplay; };
   cfg.worldLoading = [&session]() { return session.Loading(); };
   cfg.liveClock = windowed;  // (a test run's clock goes in fixed frame steps)
@@ -776,6 +786,11 @@ int main(int argc, char** argv) {
   // The front end's state stays as it is and is no longer shown.
   std::unique_ptr<ui::UserState> game;
   ui::UserState* shown = front.get();
+  menusLoad = [&]() {  // (cfg.loadSave: the menus' size and preferences, as a launch's DoPreload; their sounds stopped)
+    cfg.width = shown->ui().width(), cfg.height = shown->ui().height();
+    ui::SavePreferencesOf(shown->L());
+    sounds.StopAll();
+  };
   // A new front end, its main menu up (after a game is left, or when a launch did not load).
   auto freshFrontEnd = [&]() {
     if ((wantBackdrop == 1 || (wantBackdrop < 0 && windowed)) && !noWorld) {
@@ -884,6 +899,8 @@ int main(int argc, char** argv) {
         vfs.SetMemoryFile(kGamePrefsPath, ui::PreGameDataText(front->L(), session.LoadingMapFolder()));  // (the rules read it)
         if (!front->StartLoadingScreen()) Logf(LogLevel::Warning, "moho64ui: the loading screen did not come up");
         session.NoteLoadingScreen();
+      } else if (session.Resuming()) {  // (a saved game, held: its own map's PreGameData, no loading screen)
+        vfs.SetMemoryFile(kGamePrefsPath, ui::PreGameDataText(front->L(), session.LoadingMapFolder()));
       }
       // The game's state is made on the loading thread once the simulation has started (its configuration as this
       // thread's now: a copy, nothing of this thread's is touched there). MOHO64UI_STATE_HERE=1: on this thread at the
@@ -895,6 +912,7 @@ int main(int argc, char** argv) {
         gameCfg.launchSession = nullptr;
         gameCfg.launchNetworkSession = nullptr;
         gameCfg.launchReplay = nullptr;  // (a replay starts from the front end)
+        gameCfg.loadSave = nullptr;      // (the game's own: LinkSession, below)
         linkNetwork(gameCfg);
         session.prepareInterface = [&prepared, &vfs, makeGameState, gameCfg](Sim* sim, const std::vector<std::string>& uids,
                                                                              const std::string& sessionMods) {
@@ -979,6 +997,15 @@ int main(int argc, char** argv) {
     gameCfg.launchSession = nullptr;
     gameCfg.launchNetworkSession = nullptr;
     gameCfg.launchReplay = nullptr;  // (a replay starts from the front end)
+    // (saved games: the game saved as it runs; one loaded from here starts between two frames, leaveOrRestart)
+    gameCfg.saveGame = [&session](lua_State* L, const std::string& file, int extra, std::string* why) {
+      return session.SaveGame(L, file, extra, why);
+    };
+    gameCfg.loadSave = [&session](lua_State* L, const std::string& file, std::string* why) {
+      if (!session.CheckSave(L, file, why)) return false;
+      ui::RequestSessionLoad(file);
+      return true;
+    };
     gameCfg.liveSim = session.sim();
     linkNetwork(gameCfg);
     gameCfg.waitForBeat = [&session]() { session.WaitForWorker(); };
@@ -1115,6 +1142,7 @@ int main(int argc, char** argv) {
          had, frames);
     heldUiSeconds = 0;
     session.EndRewind();
+    if (game) session.RestoreResumeCamera(game->L());  // (a saved game's: its camera as saved)
   };
   auto rewind = [&]() {
     session.WaitForWorker();
@@ -1130,6 +1158,24 @@ int main(int argc, char** argv) {
     Logf(LogLevel::Info, "moho64ui: the game is left: back to the front end");
     freshFrontEnd();
   };
+  // A saved game loaded from a game (its LoadSavedGame: request 3): as a jump back, the frame it is asked in read back
+  // and held, the game's interface gone (its preferences written), then the saved game's session behind that picture
+  // (GameSession::LoadSaveFromGame). Ours.
+  std::string loadDue;  // (asked; waits for the picture to be read back)
+  auto loadSaved = [&](const std::string& file) {
+    session.WaitForWorker();
+    cfg.width = shown->ui().width(), cfg.height = shown->ui().height();
+    if (game) ui::SavePreferencesOf(game->L());
+    shown = front.get();
+    game.reset();
+    sounds.StopAll();
+    std::string why;
+    if (session.LoadSaveFromGame(front->L(), file, &why)) return;
+    Logf(LogLevel::Error, "moho64ui: the saved game %s could not be loaded: %s", file.c_str(), why.c_str());
+    session.End();
+    Logf(LogLevel::Info, "moho64ui: the game is left: back to the front end");
+    freshFrontEnd();
+  };
   auto leaveOrRestart = [&]() {
     if (session.Loading() || startingUp) return;  // (asked while a launch loads: kept until its game runs)
     if (rewindDue) {
@@ -1141,7 +1187,24 @@ int main(int argc, char** argv) {
       }
       return;
     }
+    if (!loadDue.empty()) {
+      if (!session.running()) {
+        loadDue.clear();
+      } else if (session.PictureFrozen()) {
+        const std::string file = std::exchange(loadDue, std::string());
+        loadSaved(file);
+      }
+      return;
+    }
     int request = ui::TakeSessionRequest();
+    if (request == 3) {
+      std::string file = ui::TakeSessionLoad();
+      if (file.empty() || !session.running()) return;
+      session.FreezePicture();
+      if (session.PictureFrozen()) loadSaved(file);
+      else loadDue = std::move(file);
+      return;
+    }
     if (!request || !session.running()) return;
     if (request == 2 && session.JumpBackDue()) {
       session.FreezePicture();
