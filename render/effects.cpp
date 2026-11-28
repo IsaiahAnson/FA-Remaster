@@ -6,13 +6,16 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <set>
 
 #include "blasts.h"
 #include "build_effects.h"
 #include "effect_files.h"
 #include "exhausts.h"  // (unitsfx)
 #include "volfx_log.h"  // (MOHO64_DEBUG_VOLFX)
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -66,8 +69,15 @@ bool IsTeleportEffect(const std::string& path) {
 // [restart] (effects.h)
 void Effects::Clear() {
   pending_.clear();
+  held_.clear();  // [heldworld]
+  heldOf_.clear();
+  heldLater_.clear();
+  heldSwept_ = 0;
+  heldNow_ = 0;
   effects_.clear();
   decalOf_.clear();
+  decalMade_.clear();  // [devicelost]
+  timedMade_.clear();
   hanging_.clear();
   shotGlow_.clear();
   shotCells_.clear();
@@ -81,7 +91,125 @@ void Effects::Clear() {
 }
 
 void Effects::Queue(std::vector<FrameEffectEvent>&& events) {
+  if (!held_.empty() || !heldLater_.empty()) ReleaseHeld();  // [heldworld] (what a hold kept came before these)
   for (FrameEffectEvent& e : events) pending_.push_back(std::move(e));
+}
+
+// [heldworld] (effects.h)
+void Effects::QueueHeld(std::vector<FrameEffectEvent>&& events, double tick) {
+  heldNow_ = std::max(heldNow_, tick);
+  for (FrameEffectEvent& event : events) {
+    // (the simulation runs two beats ahead of what is shown; a host that holds the picture may give no moment at all)
+    heldNow_ = std::max(heldNow_, static_cast<double>(event.tick) - 2);
+    heldLater_.push_back(std::move(event));
+  }
+  while (!heldLater_.empty() && static_cast<double>(heldLater_.front().tick) <= heldNow_) {
+    Hold(std::move(heldLater_.front()));
+    heldLater_.pop_front();
+  }
+  // (a long hold: what has run out meanwhile is let go of now and then, so that the list stays about as long as the list
+  // of what would be alive)
+  if (held_.size() > heldSwept_ * 2 + 4096) SweepHeld();
+}
+
+// [heldworld] One event whose beat has come while the world is not shown: kept, or let go of with what it ends.
+void Effects::Hold(FrameEffectEvent&& event) {
+  auto pendingMade = [&](uint32_t id) {  // (made before the hold and not yet due: it will be)
+    for (const FrameEffectEvent& p : pending_)
+      if (p.id == id && p.kind == FrameEffectEvent::Create) return true;
+    return false;
+  };
+  auto keep = [&](FrameEffectEvent&& e, bool listed) {
+    if (listed) heldOf_[e.id].push_back(heldNext_);
+    held_.emplace(heldNext_++, std::move(e));
+  };
+  const uint32_t id = event.id;
+  auto of = heldOf_.find(id);
+  if (event.kind == FrameEffectEvent::Destroy) {
+    // all that was kept of it goes; the Destroy itself is for an effect or a mark from before the hold
+    bool madeHere = false;
+    if (of != heldOf_.end()) {
+      for (uint64_t at : of->second)
+        if (auto it = held_.find(at); it != held_.end()) {
+          madeHere = madeHere || it->second.kind == FrameEffectEvent::Create;
+          held_.erase(it);
+        }
+      heldOf_.erase(of);
+    }
+    if (!madeHere && (effects_.count(id) || decalOf_.count(id) || pendingMade(id))) keep(std::move(event), false);
+    return;
+  }
+  if (event.kind == FrameEffectEvent::Call) {
+    if (of == heldOf_.end() && !effects_.count(id) && !pendingMade(id)) return;  // (on something let go of)
+    // (the last call of each kind is enough, as Remember keeps them: a script that scales an emitter every beat)
+    if (of != heldOf_.end())
+      for (auto at = of->second.begin(); at != of->second.end(); ++at)
+        if (auto it = held_.find(*at); it != held_.end() && it->second.kind == FrameEffectEvent::Call && it->second.name == event.name &&
+                                       it->second.text == event.text) {
+          held_.erase(it);
+          of->second.erase(at);
+          break;
+        }
+    keep(std::move(event), true);
+    return;
+  }
+  const std::string& f = event.name;
+  const bool lasts = f == "CreateAttachedEmitter" || f == "CreateEmitterOnEntity" || f == "CreateTrail" || f == "CreateBeamEmitter" ||
+                     f == "CreateBeamEmitterOnEntity" || f == "CreateBeamEntityToEntity" || f == "AttachBeamEntityToEntity" ||
+                     f == "CreateAttachedBeam" || f == "CreateBeamToEntityBone" || f == "CreateDecal" || f == "CreateSplat" ||
+                     f == "CreateEmitterAtBone" || f == "CreateEmitterAtEntity";
+  if (lasts) keep(std::move(event), true);
+}
+
+void Effects::SweepHeld() {
+  for (auto it = held_.begin(); it != held_.end();) {
+    const FrameEffectEvent& e = it->second;
+    bool over = false;
+    if (e.kind == FrameEffectEvent::Create) {
+      if (e.name == "CreateDecal" || e.name == "CreateSplat") {  // (numbers[4]: the seconds it lies; 0 or less: for good)
+        over = e.numbers.size() >= 5 && e.numbers[4] > 0 && static_cast<double>(e.tick) * 0.1 + static_cast<double>(e.numbers[4]) < heldNow_ * 0.1;
+      } else if (e.name == "CreateAttachedEmitter" || e.name == "CreateEmitterOnEntity" || e.name == "CreateEmitterAtBone" || e.name == "CreateEmitterAtEntity") {
+        const float shows = particles_->ShowsFor(e.blueprint);
+        over = shows >= 0 && heldNow_ - static_cast<double>(e.tick) > static_cast<double>(shows);
+        // (but not one a script gave another lifetime)
+        if (over)
+          if (auto of = heldOf_.find(e.id); of != heldOf_.end())
+            for (uint64_t at : of->second)
+              if (auto call = held_.find(at); call != held_.end() && call->second.kind == FrameEffectEvent::Call && call->second.name == "SetEmitterParam") over = false;
+      }
+    }
+    if (!over) {
+      ++it;
+      continue;
+    }
+    const uint32_t id = e.id;
+    it = held_.erase(it);
+    if (auto of = heldOf_.find(id); of != heldOf_.end()) {  // (and the calls on it)
+      for (uint64_t at : of->second)
+        if (auto call = held_.find(at); call != held_.end()) {
+          if (it != held_.end() && it->first == at) ++it;
+          held_.erase(call);
+        }
+      heldOf_.erase(of);
+    }
+  }
+  heldSwept_ = held_.size();
+}
+
+void Effects::ReleaseHeld() {
+  SweepHeld();
+  for (auto& [at, e] : held_) {
+    // (what was made more than a second ago is no news: a mark is laid without a blast's wave, dust or burn, as one laid
+    // again in a world made anew, Keep; an emitter at a place is started however long ago it began, Update's stale rule)
+    if (e.kind == FrameEffectEvent::Create && heldNow_ - static_cast<double>(e.tick) > 10) e.replayed = true;
+    pending_.push_back(std::move(e));
+  }
+  for (FrameEffectEvent& e : heldLater_) pending_.push_back(std::move(e));  // (not yet due: as they came, nothing let go of)
+  held_.clear();
+  heldOf_.clear();
+  heldLater_.clear();
+  heldSwept_ = 0;
+  heldNow_ = 0;
 }
 
 bool Effects::Hidden(const Frame& frame, uint32_t entity) const {
@@ -92,6 +220,9 @@ bool Effects::Hidden(const Frame& frame, uint32_t entity) const {
   if (shot != projectileAt_.end()) return !frame.projectiles[shot->second].seen;
   auto made = entityAt_.find(entity);
   if (made != entityAt_.end()) return !frame.entities[made->second].seen;
+  // [fogbeam] a weapon's beam (by its unit)
+  auto beam = beamAt_.find(entity);
+  if (beam != beamAt_.end() && beam->second < frame.beams.size() && frame.beams[beam->second].id == entity) return !frame.beams[beam->second].seen;
   return false;
 }
 
@@ -99,7 +230,7 @@ bool Effects::Hidden(const Frame& frame, uint32_t entity) const {
 bool Effects::Listed(const Frame& frame, uint32_t entity) const {
   if (entity == kNone) return false;
   auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
-  return (unit != frame.units.end() && unit->id == entity) || projectileAt_.count(entity) || entityAt_.count(entity);
+  return (unit != frame.units.end() && unit->id == entity) || projectileAt_.count(entity) || entityAt_.count(entity) || beamAt_.count(entity);
 }
 
 bool Effects::Explosion(const FrameEffectEvent& event, const Frame& frame) const {
@@ -127,6 +258,7 @@ bool Effects::AttachPoint(const Frame& frame, uint32_t entity, int bone, Vec3* p
     Vec3 unitPosition = V(unit->position);
     Quat unitOrientation = Q(unit->orientation);
     const Model* model = remembered ? *remembered : nullptr;
+    if (!frame.blueprints || unit->blueprint >= frame.blueprints->size()) return false;  // (a frame taken mid-change)
     const std::string& blueprint = (*frame.blueprints)[unit->blueprint];
     auto loadModel = [&] {
       if (model) return;
@@ -265,10 +397,70 @@ const std::string& Effects::ArmyFaction(const Frame& frame, int army) {
   return static_cast<size_t>(army) < armyFactions_.size() ? armyFactions_[static_cast<size_t>(army)] : none;
 }
 
+// [devicelost] (effects.h, Keep) An event that has just taken effect, kept if what it made lasts: with its effect where
+// that hangs on something, in the marks' lists where it laid a mark. Moved, not copied: it was about to be let go of.
+void Effects::Remember(FrameEffectEvent&& event) {
+  if (event.kind == FrameEffectEvent::Destroy) return;  // (End has let go of what was kept of it)
+  if (event.kind == FrameEffectEvent::Call) {
+    auto it = effects_.find(event.id);
+    if (it == effects_.end() || it->second.made.empty()) return;
+    std::vector<FrameEffectEvent>& made = it->second.made;
+    // (the last call of each kind is enough: a script that scales an emitter every beat would fill the list)
+    for (size_t i = 1; i < made.size(); ++i)
+      if (made[i].name == event.name && made[i].text == event.text) {
+        made[i] = std::move(event);
+        return;
+      }
+    made.push_back(std::move(event));
+    return;
+  }
+  if (auto it = effects_.find(event.id); it != effects_.end()) {
+    Effect& e = it->second;
+    if (e.made.empty() && (e.attached || e.kind == Kind::Beam || e.kind == Kind::TextureBeam)) e.made.push_back(std::move(event));
+    return;
+  }
+  if (event.name != "CreateDecal" && event.name != "CreateSplat") return;
+  if (decalOf_.count(event.id)) {
+    decalMade_[event.id] = std::move(event);
+  } else if (event.numbers.size() >= 5 && event.numbers[4] > 0 && event.seen) {
+    timedMade_.push_back(std::move(event));
+    if (timedMade_.size() % 256 == 0) {  // (those run out, from the front: laid in the order of their beats)
+      const double now = static_cast<double>(timedMade_.back().tick) * 0.1;
+      while (!timedMade_.empty() && static_cast<double>(timedMade_.front().tick) * 0.1 + static_cast<double>(timedMade_.front().numbers[4]) < now)
+        timedMade_.pop_front();
+    }
+  }
+}
+
+void Effects::Keep(std::vector<FrameEffectEvent>* out, uint32_t tick) const {
+  const size_t first = out->size();
+  const double now = static_cast<double>(tick) * 0.1;
+  for (const FrameEffectEvent& e : timedMade_)
+    if (static_cast<double>(e.tick) * 0.1 + static_cast<double>(e.numbers[4]) > now) out->push_back(e);
+  for (const auto& [id, e] : decalMade_) out->push_back(e);
+  const size_t marks = out->size();
+  for (const auto& [id, e] : effects_)
+    for (const FrameEffectEvent& made : e.made) {
+      out->push_back(made);
+      out->back().tick = tick;
+    }
+  for (size_t i = first; i < out->size(); ++i) (*out)[i].replayed = true;
+  // (in the order the scripts made them: the marks by their beats, then the effects by their numbers, each one's event
+  // that made it before its calls, which the stable sort leaves so)
+  std::stable_sort(out->begin() + static_cast<std::ptrdiff_t>(first), out->begin() + static_cast<std::ptrdiff_t>(marks),
+                   [](const FrameEffectEvent& a, const FrameEffectEvent& b) { return a.tick != b.tick ? a.tick < b.tick : a.id < b.id; });
+  std::stable_sort(out->begin() + static_cast<std::ptrdiff_t>(marks), out->end(),
+                   [](const FrameEffectEvent& a, const FrameEffectEvent& b) { return a.id < b.id; });
+  for (const FrameEffectEvent& e : pending_) out->push_back(e);  // (not yet due: as they came)
+  for (const auto& [at, e] : held_) out->push_back(e);  // [heldworld] (and what a hold has kept, which came after those)
+  for (const FrameEffectEvent& e : heldLater_) out->push_back(e);
+}
+
 void Effects::End(uint32_t id) {
   if (auto d = decalOf_.find(id); d != decalOf_.end()) {  // a mark on the ground (DecalHandle:Destroy)
     decals_->Remove(d->second);
     decalOf_.erase(d);
+    decalMade_.erase(id);  // [devicelost]
     return;
   }
   auto it = effects_.find(id);
@@ -302,7 +494,7 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
       // hit sparks are made at its flash's centre and moved out to the hit, the flash turned toward it)
       if (!e.attached && e.kind == Kind::Emitter) {
         particles_->Move(e.handle, e.position + Rotate(e.orientation, e.offset), e.orientation);
-        if (hits_.size() < 256) hits_.push_back(e.position + Rotate(e.orientation, e.offset));
+        if (hits_.size() < 256) hits_.push_back({e.position + Rotate(e.orientation, e.offset), e.entity});
       }
     } else if (event.name == "SetEmitterParam" && !n.empty()) {
       std::string parameter = event.text;
@@ -326,6 +518,10 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
         ++curvesSet;
       }
     } else if (event.name == "AttachBeamToEntity") {  // a beam made without a place gets one
+      if (e.attached) {  // (hung on something before: that one let go of, as End does)
+        auto h = hanging_.find(e.entity);
+        if (h != hanging_.end() && --h->second <= 0) hanging_.erase(h);
+      }
       e.entity = event.entity;
       e.bone = event.bone;
       e.attached = true;
@@ -362,7 +558,7 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
       (f == "CreateEmitterAtBone" || f == "CreateEmitterAtEntity" || f.compare(0, 19, "CreateLightParticle") == 0 ||
        f == "CreateDecal" || f == "CreateSplat" || f == "CreateSplatOnBone"))
     return;
-  if (verbose && (f == "CreateLightParticle" || f == "CreateDecal" || f == "CreateSplat" || f == "CreateSplatOnBone")) {
+  if (verbose && (f.compare(0, 19, "CreateLightParticle") == 0 || f == "CreateDecal" || f == "CreateSplat" || f == "CreateSplatOnBone")) {
     std::string what = f + " " + event.blueprint + " | " + event.text + " | " + event.text2;
     if (!said_[what]++) {
       printf("render: effects: %s; numbers", what.c_str());
@@ -399,11 +595,60 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
         const FrameProjectile& p = frame.projectiles[shot->second];
         if (p.launcher && p.launcher < frame.blueprints->size() && p.blueprint < frame.blueprints->size()) {
           std::string own = models_->ShotEffectByUnit((*frame.blueprints)[p.blueprint], event.blueprint, (*frame.blueprints)[p.launcher]);
+          // ([unitfx] else the unit's own version of the emitter whatever it is on: the trails of the debris a dying
+          // unit throws, its shells' trails without a folder per shell)
+          if (own.empty() && unitEmitters && f != "CreateTrail" && f.compare(0, 10, "CreateBeam") != 0 && f != "AttachBeamEntityToEntity") {
+            own = models_->EmitterByUnit(event.blueprint, (*frame.blueprints)[p.launcher]);
+            if (!own.empty()) ++unitEmittersPlayed;
+          }
           if (!own.empty()) e.blueprint = std::move(own);
         }
       }
+    // [unitfx] an emitter made on or at a unit as that unit has it, where the visuals track made one (ModelCache::
+    // EmitterByUnit): the pieces every unit's death plays, larger for an experimental, its script untouched. Before
+    // the faction's own version of the same name.
+    if (unitEmitters && event.entity != kNone && frame.blueprints &&
+        (f == "CreateAttachedEmitter" || f == "CreateEmitterOnEntity" || f == "CreateEmitterAtBone" || f == "CreateEmitterAtEntity")) {
+      auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), event.entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
+      if (unit != frame.units.end() && unit->id == event.entity && unit->blueprint < frame.blueprints->size()) {
+        std::string own = models_->EmitterByUnit(event.blueprint, (*frame.blueprints)[unit->blueprint]);
+        if (!own.empty()) {
+          e.blueprint = std::move(own);
+          ++unitEmittersPlayed;
+        }
+      }
+    }
   }
-  AttachPoint(frame, e.entity, e.bone, &e.position, &e.orientation);  // (the orientation, when the entity is still there)
+  // (MOHO64_DEBUG_FXOWN: each emitter blueprint once per owner, with what it was made on: for telling which file a
+  // unit's own version of it belongs in, [byunit] / [unitfx])
+  if (static const bool say = getenv("MOHO64_DEBUG_FXOWN") != nullptr; say && readsBlueprint && frame.blueprints) {
+    std::string on = "nothing";
+    if (event.entity != kNone) {
+      auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), event.entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
+      if (unit != frame.units.end() && unit->id == event.entity && unit->blueprint < frame.blueprints->size()) {
+        on = "unit " + (*frame.blueprints)[unit->blueprint];
+      } else if (auto shot = projectileAt_.find(event.entity); shot != projectileAt_.end()) {
+        const FrameProjectile& p = frame.projectiles[shot->second];
+        on = "projectile " + (p.blueprint < frame.blueprints->size() ? (*frame.blueprints)[p.blueprint] : std::string("?")) + " of " +
+             (p.launcher && p.launcher < frame.blueprints->size() ? (*frame.blueprints)[p.launcher] : std::string("no unit"));
+      } else if (entityAt_.count(event.entity)) {
+        on = "a script's entity";
+      } else {
+        on = "something in no list";
+      }
+    }
+    static std::set<std::string> said;
+    if (said.insert(f + " " + event.blueprint + " " + on).second)
+      printf("render: fxown: %s %s on %s -> %s\n", f.c_str(), event.blueprint.c_str(), on.c_str(), e.blueprint.c_str());
+  }
+  // [fxturn] (Chris's test of 18 November: a hit-only shield's patch on the side away from the hit) The turn of the point it
+  // is made at: the thing's in the frame where it is listed; else as the engine says it (FrameEffectEvent::orientation).
+  // Before, an emitter made on a thing that is in no list had no turn at all, and OffsetEmitter moved it along the WORLD's
+  // axes: a personal shield's script makes its hit sparks on a helper entity without a mesh, turned toward the hit, and
+  // moves them out along that entity's z - so the sparks, and the place the shield's lattice lights up, which is read from
+  // them, sat straight along the world's z from the shield's middle whatever side the shot came from.
+  if (!AttachPoint(frame, e.entity, e.bone, &e.position, &e.orientation) && event.hasOrientation)
+    e.orientation = Quat{event.orientation[0], event.orientation[1], event.orientation[2], event.orientation[3]};
   e.position = V(event.position);
   const double at = static_cast<double>(event.tick) * 0.1;
   if (f == "CreateAttachedEmitter" || f == "CreateEmitterOnEntity" || f == "CreateEmitterAtBone" || f == "CreateEmitterAtEntity") {
@@ -412,7 +657,11 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
     if (VolfxLog* log = VolfxLog::Get()) log->SetOrigin(event, frame);  // (MOHO64_DEBUG_VOLFX: what it is made on)
     // [fogflash] made on a thing the army does not see now: hidden from its start, and no flash of light (the update hides it
     // only a frame later, and the flash was already made)
-    const bool unseen = Hidden(frame, event.entity);
+    // ([fogbeam] on an entity in none of the frame's lists - a script's Entity() without a mesh, as the Cybran build beams'
+    // far ends that carry their sparks: by its place when made, as long as it lasts)
+    e.unlisted = e.attached && !Listed(frame, event.entity);
+    e.unlistedUnseen = e.unlisted && !event.seen;
+    const bool unseen = Hidden(frame, event.entity) || e.unlistedUnseen;
     // [snowkick] a ground effect of the map's terrain type, its snow's for the share of the snow lying (which ones: by the
     // effect's number, so that the same ones always are)
     if (snowLying > 0 && particles_->remastered && (event.id * 2654435761u >> 8) % 1000 < snowLying * 1000) {
@@ -427,14 +676,25 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
     e.attached = true;
     e.handle = ribbons_->StartTrail(e.blueprint, e.position, e.faction);
     if (!e.handle) return;
+    e.unlisted = !Listed(frame, event.entity);  // [fogbeam] (as a beam's, below)
+    e.unlistedUnseen = e.unlisted && !event.seen;
   } else if (f == "CreateBeamEmitter" || f == "CreateBeamEmitterOnEntity" || f == "CreateBeamEntityToEntity" || f == "AttachBeamEntityToEntity") {
     e.kind = Kind::Beam;
     e.attached = e.entity != kNone;
     e.buildBeam = BuildEffects::IsBuildBeam(event.blueprint);  // (buildfx)
     e.original = event.original;
+    // [fogbeam] (review of 2026-11-09, effects 5) a beam hung on an entity in none of the frame's lists (a script's Entity()
+    // without a mesh: the corner nodes of an adjacency's link, a mod's helpers): no list says whether the army sees it, and
+    // Update draws it where it was made, so that it was drawn in the fog of war, a glowing band that gave an unseen base
+    // away. Like the emitters above it is hidden where the army did not see the place when it was made; and since a beam
+    // lasts (an adjacency's as long as its structures), Update asks again each frame what the army sees of the place.
+    e.unlisted = e.attached && !Listed(frame, event.entity);
+    e.unlistedUnseen = e.unlisted && !event.seen;
   } else if (f == "CreateAttachedBeam" || f == "CreateBeamToEntityBone") {
     e.kind = Kind::TextureBeam;
     e.attached = true;
+    e.unlisted = !Listed(frame, event.entity);  // [fogbeam] (as a beam's, above)
+    e.unlistedUnseen = e.unlisted && !event.seen;
     const std::vector<float>& n = event.numbers;
     if (f == "CreateAttachedBeam" && n.size() >= 2) {
       e.length = n[0];
@@ -449,6 +709,24 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
     // [scars] not a light that is no explosion's: Chris, 2026-10-20, a black mass under every wall begun and wherever a
     // wreck or a tree was reclaimed; nor a volume explosion where nothing exploded (Lights::onFlash)
     const bool explosion = Explosion(event, frame);
+    // [warpin] (effects.h, warpInColours) a warp-in's flash in its army's faction's ramp: one thrown by the warp-in's own
+    // effect (no explosion, on a projectile of /effects/entities/UnitTeleport..), where the visuals track has made that
+    // ramp for the faction; every other flash, and this one without her file, by the game's ramp as always
+    std::string ramp = "/textures/particles/" + event.text + ".dds";
+    if (warpInColours && particles_->remastered && !explosion && !event.text.empty()) {
+      auto shot = projectileAt_.find(event.entity);
+      const uint32_t bp = shot != projectileAt_.end() ? frame.projectiles[shot->second].blueprint : kNone;
+      if (frame.blueprints && bp < frame.blueprints->size() && IsTeleportEffect((*frame.blueprints)[bp])) {
+        const std::string faction = FactionOf(event, frame);
+        std::string own = std::string(kRemasteredEffects) + "/textures/particles/warpin/" + faction + "_" + event.text + ".dds";
+        for (char& c : own) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!faction.empty() && lights_->HasRamp(own)) {
+          ramp = own;
+          ++warpInFlashes;
+          if (verbose) printf("render: effects: a warp-in's flash (%s, size %g) in the %s ramp %s\n", event.blueprint.c_str(), n.empty() ? 0.0 : static_cast<double>(n[0]), faction.c_str(), own.c_str());
+        }
+      }
+    }
     // the modern look gets a light; the original look the glow on the ground the original draws
     if (n.size() >= 2 && !event.blueprint.empty() && !Hidden(frame, event.entity)) {
       FlashFrom from;  // (for the volume explosions: whose it is, and how large a unit it is that dies)
@@ -457,13 +735,13 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
         from.faction = FactionOf(event, frame);
         from.dyingWidth = DyingWidth(event, frame);
       }
-      lights_->Flash("/textures/particles/" + event.text + ".dds", e.position, n[0], at, n[1] * 0.1f, from);
+      lights_->Flash(ramp, e.position, n[0], at, n[1] * 0.1f, from);
     }
     if (VolfxLog* log = VolfxLog::Get()) log->ClearOrigin();
     // (a blast, blasts.h)
     if (blasts_ && n.size() >= 2 && !Hidden(frame, event.entity) && explosion) blasts_->FromFlash(e.position, n[0], at, event.entity);
     if (n.size() >= 2 && !event.blueprint.empty() && !Hidden(frame, event.entity))  // ([fogwar] as the flash: not on an unseen thing)
-      decals_->AddLight("/textures/particles/" + event.blueprint + ".dds", "/textures/particles/" + event.text + ".dds", e.position, n[0], at, n[1] * 0.1f);
+      decals_->AddLight("/textures/particles/" + event.blueprint + ".dds", ramp, e.position, n[0], at, n[1] * 0.1f);
     return;
   } else if (f == "CreateDecal" || f == "CreateSplat") {
     // numbers: heading, sizeX, sizeZ, lod, duration (seconds - a GUESS), fidelity; a decal's kind is text2
@@ -482,7 +760,8 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
       ~Original() { d->addingOriginal = false; }
     } original{decals_};
     decals_->addingOriginal = event.original;
-    if (blasts_ && n.size() >= 5 && Decals::IsScar(event.blueprint)) blasts_->FromScar(e.position, n[1], n[2], at);  // (a blast, blasts.h)
+    // ([devicelost] not one laid again in a world made anew: the explosion was long ago)
+    if (blasts_ && n.size() >= 5 && Decals::IsScar(event.blueprint) && !event.replayed) blasts_->FromScar(e.position, n[1], n[2], at);  // (a blast, blasts.h)
     if (n.size() >= 5 && (f == "CreateSplat" || kind == "albedo") && decals_->Add(event.blueprint, e.position, n[1], n[2], n[0], n[3], at, n[4])) return keep();
     // the campaign's objective areas ("Water Albedo": unlit, and over water on its surface)
     if (n.size() >= 5 && kind == "water albedo" && decals_->AddWater(event.blueprint, e.position, n[1], n[2], n[0], n[3], at, n[4])) return keep();
@@ -531,16 +810,37 @@ void Effects::Update(double tick, const Frame& frame) {
   if (VolfxLog* log = VolfxLog::Get()) log->SeeShots(frame);  // (MOHO64_DEBUG_VOLFX: an impact's shot, once it is gone)
   if (build_ && build_->On()) build_->TakeSites(frame, models_);  // (buildfx: the units under construction)
 
+  if (!held_.empty() || !heldLater_.empty()) ReleaseHeld();  // [heldworld] (the world is shown again)
   while (!pending_.empty() && static_cast<double>(pending_.front().tick) <= tick) {
-    const FrameEffectEvent& event = pending_.front();
+    FrameEffectEvent& event = pending_.front();
     // when the game has run ahead: what began long ago and does not hang on anything is over, or
     // would only now throw out all it should have thrown over that time
-    const bool stale = event.kind == FrameEffectEvent::Create && tick - static_cast<double>(event.tick) > 100 &&
-                       (event.name == "CreateEmitterAtBone" || event.name == "CreateEmitterAtEntity");
-    if (!stale) Apply(event, frame);
+    // ([heldworld] but not one a hold kept, ReleaseHeld: it has let go of those with nothing left to show, and the
+    // particles make up no more than an emitter's last 24 ticks)
+    bool stale = event.kind == FrameEffectEvent::Create && tick - static_cast<double>(event.tick) > 100 && !event.replayed &&
+                 (event.name == "CreateEmitterAtBone" || event.name == "CreateEmitterAtEntity");
+    // [stalelast] (the review of 2026-11-09, effects 10) ... but only what IS over: an emitter left at a place whose
+    // blueprint never ends (a lasting fire or smoke, a structure's lamps and ambient effects made at one of its bones)
+    // is still burning however long ago it began, and one with a long life may have time left. They were dropped with
+    // the rest whenever the picture's clock jumped more than ten seconds past them (a replay's jump forward, the first
+    // frame after a long load or hitch) and stayed missing until their Destroy. Such a one is started as no news (as
+    // a hold's are, ReleaseHeld): without its flash, and the particles make up no more than its last 24 ticks.
+    if (stale && keepLastingStale) {
+      const float shows = particles_->ShowsFor(event.blueprint);  // (ticks; under 0: until it is stopped)
+      if (shows < 0 || tick - static_cast<double>(event.tick) <= static_cast<double>(shows)) {
+        stale = false;
+        event.replayed = true;
+        ++staleKept;
+      }
+    }
+    if (!stale) {
+      Apply(event, frame);
+      Remember(std::move(event));  // [devicelost] (what it made that lasts, for a world made anew: Keep)
+    }
     pending_.pop_front();
   }
 
+  unlistedHidden = 0;  // [fogbeam]
   for (auto it = effects_.begin(); it != effects_.end();) {
     Effect& e = it->second;
     bool here = false;  // is what it hangs on in this frame
@@ -556,8 +856,17 @@ void Effects::Update(double tick, const Frame& frame) {
         here = true;  // (hung on a thing the frame never listed: it stands where it was made)
       }
     }
+    // [fogbeam] (a beam or a trail on a thing in no list: by what the army sees of its place now, where the world can say;
+    // once the thing is in a list, by the thing, as any other. An emitter on such a thing stays by the place's answer
+    // when it was made, as before.)
+    if (e.unlisted) {
+      if (Listed(frame, e.entity)) e.unlisted = e.unlistedUnseen = false;
+      else if (seenAt && e.kind != Kind::Emitter) e.unlistedUnseen = !seenAt(e.position);
+    }
     // what hangs on something the army the picture is for does not see is not shown
-    const bool hidden = e.attached && here && Hidden(frame, e.entity);
+    // ([fogbeam] also one on a beam or on a script's entity without a mesh, which AttachPoint may not place)
+    const bool hidden = e.attached && (Hidden(frame, e.entity) || (e.unlistedUnseen && !Listed(frame, e.entity)));
+    if (hidden && e.unlistedUnseen) ++unlistedHidden;
     switch (e.kind) {
       case Kind::Emitter:
         // one that is not attached and has run out is forgotten (the particle system has ended it)

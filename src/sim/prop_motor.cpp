@@ -3,19 +3,30 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#include "core/dmath.h"
 #include "core/trace.h"
 #include "sim/entity_grid.h"
 #include "sim/sim.h"
 #include "sim/terrain.h"
+#include "sim/write_trap.h"
 
 namespace moho {
 
 namespace {
 
 struct Motor : ScriptObject {
+  // (MOHO64_DEAD_TRAP: pages of its own; level 2: its place in Sim::owned_ and the sweep a slot last held it in)
+  static void* operator new(size_t n) { return deadtrap::On() ? deadtrap::Alloc(n) : ::operator new(n); }
+  static void operator delete(void* p) {
+    if (deadtrap::On()) deadtrap::Free(p);
+    else ::operator delete(p);
+  }
+  uint32_t ownedSlot = 0xffffffffu, heldSweep = 0;
   bool sink = false;
   float heading = 0, theta = 0, omega = 0;
   bool broken = false;
@@ -43,9 +54,30 @@ struct MotorState {
   bool added = false;
   uint64_t destroysSeen = ~uint64_t(0);
   std::vector<Entity*> moved;     // moved this beat (for the grid at step 13)
+  // Level 2 (MotorsSweep): the motors that lost their slot AND their Lua object since the last sweep (SetMotor's old
+  // motor, MotorsEntityPurged's), the only ones a sweep can delete (see MotorsSweep). `all` (every motor made and not
+  // deleted yet) is kept only for MOHO64_MOTORSWEEP_CHECK's walk.
+  std::vector<Motor*> lost;
+  std::vector<Motor*> all;
+  bool sweepDue = false;
+  uint32_t sweep = 0;
 };
 
 namespace {
+
+// MOHO64_MOTORSWEEP_CHECK=1: each sweep also walks every motor as before (2026-11-27) and stops on a difference.
+bool MotorSweepCheck() {
+  static const bool on = getenv("MOHO64_MOTORSWEEP_CHECK") && strcmp(getenv("MOHO64_MOTORSWEEP_CHECK"), "0");
+  return on;
+}
+uint64_t g_motorChecks = 0, g_motorCheckFreed = 0;
+struct MotorSweepCheckReport {
+  ~MotorSweepCheckReport() {
+    if (MotorSweepCheck())
+      fprintf(stderr, "moho64 MOHO64_MOTORSWEEP_CHECK: %llu sweeps compared with the walk of every motor: all equal (%llu motors freed)\n",
+              static_cast<unsigned long long>(g_motorChecks), static_cast<unsigned long long>(g_motorCheckFreed));
+  }
+} g_motorSweepCheckReport;
 
 MotorState& MS(Sim& sim) {
   if (!sim.motorState) sim.motorState = std::make_shared<MotorState>();
@@ -65,7 +97,11 @@ void SetMotor(Sim& sim, Entity* e, Motor* m) {
   std::vector<MotorSlot>& motors = MS(sim).motors;
   for (auto& s : motors)
     if (s.ref == EntityRef(e)) {
-      if (s.m) s.m->UnbindLua();  // the old motor is deleted
+      if (s.m) {
+        s.m->UnbindLua();  // the old motor is deleted
+        if (Sim::FreeDeadLevel() >= 2) MS(sim).lost.push_back(s.m);
+      }
+      MS(sim).sweepDue = true;
       s.m = m;
       return;
     }
@@ -79,6 +115,10 @@ Motor* NewMotor(lua_State* L, Entity* e, bool sink) {
   m->sink = sink;
   m->owner = e;
   CreateObject(L, m, "MotorFallDown");  // pushed
+  if (Sim::FreeDeadLevel() >= 2) {
+    m->ownedSlot = S(L)->OwnedCount();
+    if (MotorSweepCheck()) MS(*S(L)).all.push_back(m);
+  }
   S(L)->Own(std::move(o));
   return m;
 }
@@ -109,7 +149,7 @@ int l_Whack(lua_State* L) {
   float nz = StrictNum(L, 4), f = StrictNum(L, 5);
   bool b = lua_toboolean(L, 6) != 0;
   if (!m->broken) {
-    m->heading = static_cast<float>(std::atan2(static_cast<double>(nx), static_cast<double>(nz)));
+    m->heading = dmath::Atan2(nx, nz);
     m->broken = b;
   }
   m->omega += f;
@@ -163,8 +203,9 @@ void UpdateFall(Sim& sim, Entity* e, Motor& m) {
     m.omega = 0;
   }
   float a = m.theta - 1.57079637f;
-  double sh = std::sin(static_cast<double>(m.heading)), ch = std::cos(static_cast<double>(m.heading));
-  double sa = std::sin(static_cast<double>(a)), ca = std::cos(static_cast<double>(a));
+  double sh, ch, sa, ca;  // (dmath's, not the C library's: the same in every build)
+  dmath::SinCos(static_cast<double>(m.heading), &sh, &ch);
+  dmath::SinCos(static_cast<double>(a), &sa, &ca);
   float vx = static_cast<float>(sh * ca), vyv = static_cast<float>(-sa), vz = static_cast<float>(ch * ca);
   const Quat& q = e->orientation;
   float ux = 2 * (q.y * q.x - q.z * q.w), uy = 1 - 2 * (q.z * q.z + q.x * q.x), uz = 2 * (q.z * q.y + q.x * q.w);
@@ -241,10 +282,18 @@ void UpdateFall(Sim& sim, Entity* e, Motor& m) {
 
 void MotorsEntityPurged(Sim& sim, const Entity* e) {
   if (!sim.motorState) return;
+  // (the moved list of this beat: MotorsAdvanceCoords skips an entity whose Destroy() was called, as every purged
+  // one's was, so taking it out changes nothing; at level 2 the entity may be deleted before that walk)
+  std::vector<Entity*>& moved = MS(sim).moved;
+  if (!moved.empty()) moved.erase(std::remove(moved.begin(), moved.end(), e), moved.end());
   std::vector<MotorSlot>& motors = MS(sim).motors;
   for (size_t i = 0; i < motors.size(); ++i)
     if (motors[i].ref == EntityRef(e)) {
-      if (motors[i].m) motors[i].m->UnbindLua();
+      if (motors[i].m) {
+        motors[i].m->UnbindLua();
+        if (Sim::FreeDeadLevel() >= 2) MS(sim).lost.push_back(motors[i].m);
+      }
+      MS(sim).sweepDue = true;
       motors.erase(motors.begin() + static_cast<std::ptrdiff_t>(i));
       return;
     }
@@ -284,6 +333,71 @@ void MotorsAdvanceCoords(Sim& sim) {
 }
 
 void MotorsNoteMoved(Sim& sim, Entity* e) { MS(sim).moved.push_back(e); }
+
+// A motor is alive while a slot of the motor list holds it or a script can still reach it (its Lua object). One
+// that lost both (its entity was purged: MotorsEntityPurged; another motor took its slot: SetMotor) is deleted.
+// One whose slot went while its entity only waited to be destroyed (MotorsTick's erase pass) keeps its Lua object
+// and stays, as before.
+// Only those two places take a motor's Lua object (UnbindLua; a motor is bound once, by CreateObject, and its
+// registry reference keeps the object from the collector), and each takes the slot with it; a motor is in one slot
+// at most (NewMotor -> SetMotor). So the motors a walk of every motor would delete are exactly the ones they listed
+// (`lost`), less any whose owner place no longer holds it (FreeOwned false: kept and asked again, as the walk kept
+// it in `all`); they are deleted in the walk's order, creation order (ownedSlot grows with each made motor). Before
+// (to 2026-11-27): every slot marked, every motor made walked, on each due sweep (a fallen tree's motor stays for
+// good: late in an AI game thousands).
+void MotorsSweep(Sim& sim) {
+  if (!sim.motorState) return;
+  MotorState& ms = MS(sim);
+  if (!ms.sweepDue) return;
+  ms.sweepDue = false;
+  std::vector<Motor*> ref;
+  if (MotorSweepCheck() && !ms.all.empty()) {  // the walk of every motor, as before (deletes nothing here)
+    const uint32_t sweep = ++ms.sweep;
+    for (const MotorSlot& s : ms.motors)
+      if (s.m) s.m->heldSweep = sweep;
+    size_t keep = 0;
+    for (Motor* m : ms.all) {
+      if (m->heldSweep == sweep || m->HasLuaObject() || sim.OwnedAt(m->ownedSlot) != m) {
+        ms.all[keep++] = m;
+        continue;
+      }
+      ref.push_back(m);
+    }
+    ms.all.resize(keep);
+  }
+  std::sort(ms.lost.begin(), ms.lost.end(), [](const Motor* a, const Motor* b) { return a->ownedSlot < b->ownedSlot; });
+  size_t keep = 0;
+  std::vector<Motor*> freed;
+  for (Motor* m : ms.lost) {
+    if (MotorSweepCheck()) {
+      if (sim.OwnedAt(m->ownedSlot) != m) {
+        ms.lost[keep++] = m;
+        continue;
+      }
+      freed.push_back(m);
+      continue;
+    }
+    if (!sim.FreeOwned(m->ownedSlot, m)) {
+      ms.lost[keep++] = m;
+      continue;
+    }
+    ++sim.motorsFreed;
+  }
+  ms.lost.resize(keep);
+  if (MotorSweepCheck()) {
+    if (freed != ref) {
+      fprintf(stderr, "moho64 MOHO64_MOTORSWEEP_CHECK: %zu motors to delete from the lost list, the walk finds %zu (beat %u)\n",
+              freed.size(), ref.size(), sim.tick());
+      abort();
+    }
+    ++g_motorChecks;
+    g_motorCheckFreed += freed.size();
+    for (Motor* m : freed) {
+      sim.FreeOwned(m->ownedSlot, m);
+      ++sim.motorsFreed;
+    }
+  }
+}
 
 void MotorsForget(Sim& sim) { sim.motorState.reset(); }
 

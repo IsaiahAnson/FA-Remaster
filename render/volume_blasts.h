@@ -53,6 +53,7 @@ namespace render {
 
 class Lights;
 class TextureCache;
+class FxMirror;  // [fxmirror] fx_mirror.h
 
 class VolumeBlasts {
  public:
@@ -90,6 +91,12 @@ class VolumeBlasts {
   void Light(const View& view, gfx::Texture sunShadows, gfx::Texture cloudShadows, gfx::Texture smokeShadows, Lights* lights);
   // Into the scene's colour (a pass of colour alone, as the particles'), before the particles.
   void Draw(const View& view, gfx::Texture sceneDepth, float zNear);
+  // [fxmirror] The drawn blasts as the water mirrors them (World::waterFxMirror; fx_mirror.h): into the mirrored
+  // picture's pass (FxMirror::Begin), with the view it gave, once they are filled and lit. MirrorReady: its pipeline
+  // made now (false: it cannot be).
+  void DrawMirror(const View& mirrored, const FxMirror& mirror);
+  bool MirrorReady();
+  bool Made() const { return made_; }  // (its own pipelines are made: a volume has been drawn or is about to be)
 
   // --- a nuke, for the world's other looks ---
   // What its flash adds to the sky's light now (linear, as the sky's colours are; 0: none). World::Begin.
@@ -116,7 +123,18 @@ class VolumeBlasts {
   int steps = 48;              // the most steps a pixel marches through a volume
   float detail = 0.45f;        // how much a finer noise frays the volumes' edges and shades their folds (0: none)
   float detailSize = 1.5f;     // that noise repeats every this many of a blast's radii
-  float glowUnit = 14.0f;      // how bright a file's glow of 1 is (linear light; the sun at noon lights white about 1.4)
+  // How bright a file's glow of 1 is (linear light; the sun at noon lights white about 1.4). [volsoft] 5, from 14
+  // (Chris, 2026-11-21, on a picture of both: "softer works"): at 14 everything above half a blast's heat came out
+  // pure white, so a big death's first half second was a flat white ball (the Monkeylord's: 21,000 pure-white pixels
+  // of 360,000 from near); at 5 the hot phase is a cream-yellow ball that keeps its fire's colour and form.
+  float glowUnit = 5.0f;
+  // [volnight] How much of the night's brightening is taken off a volume's OWN glow: the power the night's dimming of
+  // glowing effects (Lights::night, the eye's gain to the power 0.65) is raised to. 1: that dimming as it is (before:
+  // a big death's ball stood pure white for 3.5 s at night against half a second by day, measured 2026-11-21 on the
+  // Monkeylord's and the Megalith's: the picture's gain at night is many times the day's and the dimming took off only
+  // part of it). 1 / 0.65: the whole gain, so the ball looks at night as it does by day. The light it THROWS on the
+  // world (AddLights) keeps the plain dimming: a blast at night lights the land round it more than by day, as it should.
+  float nightPower = 1.0f / 0.65f;
   float ringSpeed = 20.0f;     // how fast a nuke's ring first runs out through the clouds (world units a second; it slows)
 
   // --- numbers, of the last frame ---
@@ -186,6 +204,8 @@ class VolumeBlasts {
   Slot slots_[8];
   int slotCount_ = 0;
   gfx::Pipeline fill_, light_, noise_, draw_, shadow_;
+  gfx::Pipeline mirrorDraw_;  // [fxmirror] (made the first time: MirrorReady)
+  bool mirrorTried_ = false;
   gfx::Texture detail_;
   bool tried_ = false, made_ = false, noiseMade_ = false, scanned_ = false;
   double clock_ = 0;

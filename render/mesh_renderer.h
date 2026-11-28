@@ -51,6 +51,11 @@ class MeshRenderer {
   // `pose`: where its bones are, for a model that does not stand at rest (null: at rest).
   // `tint`: the model is shown as a ghost of that colour (a building's preview while its site is chosen).
   // `built` above 1.5: a finished unit with its personal shield up (a glow along its outline).
+  // ([shieldhit] 3.001 + 0.9 x the seconds since its shield's last hit, below one: that hit lit round `tint`, where it
+  // struck on the model at rest; 5.001 + the same: a shield that shows only its hits - what it shows at rest is there
+  // for the hit alone and fades with it, World::personalShieldsAtRest)
+  // ([warpin] 7 + 0.9 x how far its warp-in is, 0..1: a commander warping in, World::warpInColours - its faction's
+  // warp-in sheet over its body where the visuals track has made one, else as a shield at rest)
   // `treads`: its two treads' scroll (the amounts the original adds to the u of the texture's strips at
   // v above 0.95 and between 0.90 and 0.95); null: none. Not with `tint`.
   // `key`: what it is from frame to frame, for its motion (`motion`): an entity's own number, the same
@@ -77,6 +82,9 @@ class MeshRenderer {
   // ground and what stands behind showing through. It casts no shadow, and is left out of what the rest of the frame takes
   // from the list (ForEachAdded: the ground cover's discs, the rays' scene): it is not there.
   void SeeThroughGhost();
+  // [fogbuild] The model just added (a building under construction) is one the army remembers under the fog of war: its
+  // build look drawn still and faint (a photo of it as last seen, not at work: World's remembered buildings).
+  void StillBuild();
   // [stealthlook] The scene as it stood before the see-through pass, which a cloaked unit's body (a ghost added with `built`
   // 1.25: World::cloakLook) bends; the world sets it before that pass while such a unit is listed, and clears it after.
   gfx::Texture cloakBehind;
@@ -89,6 +97,17 @@ class MeshRenderer {
   void ClearGroup(uint32_t group);
   void AddToGroup(uint32_t group, const Model* model, const Mat4& world);
   void ListGroup(uint32_t group) { groupsListed_.push_back(group); }
+  // (surround) A group listed apart: scenery that is only a picture past the map's edges (the trees and rocks of the
+  // map's surround, World::surroundScenery). Drawn into the scene's passes by the processor's own tests, as any group;
+  // but in no shadow map, not given to the card, and not among what ForEachAdded goes through (the ray tracing scene,
+  // the ground cover's discs): nothing of the game stands near it. `apartPixels`: how many times the smallest size
+  // on screen (minPixels) such scenery must have to be drawn at all (1: as the map's own).
+  // `apartLod`: its level of detail is chosen as if it stood that many times as far (1: as the map's own).
+  void ListGroupApart(uint32_t group) { groupsApart_.push_back(group); }
+  float apartPixels = 1, apartLod = 1;
+  // [surshadow] The groups listed apart in the shadow passes too (the sun's maps, the lamps'): by the same tests, with
+  // the shadows' own smallest size. Off: in no shadow map, as before.
+  bool apartShadows = false;
   // [gpuscenery] Where the world lists a group among the others, always in the same order (World: its square's number):
   // the card draws a level's props of all groups in that order, as the processor's list has them (cardScenery).
   void SetGroupOrder(uint32_t group, uint32_t order) {
@@ -176,6 +195,14 @@ class MeshRenderer {
   // The quality setting: scales that wish. 1 is full quality; 0.5 suits a slower card; a very large
   // value forces every model's finest level.
   float detail = 1;
+  // (level band) A unit whose size sat at the border of two levels went back and forth between them as it walked or the
+  // camera moved a little, its outline and its shadow with it. So a keyed model (a unit, a shell: what the frame before
+  // knew) leaves its level only once its size is this share past the border: finer from 1 + levelBand of it, coarser
+  // from 1 - levelBand. The scene's passes and the shadows' each keep their own level (the shadows wish for less). 0:
+  // as it was, the level by the size alone. `levelChanges`: how many times a keyed model's level in the scene changed
+  // from one frame to the next, counted over the run.
+  float levelBand = 0.1f;
+  int levelChanges = 0;
   float minPixels = 1.5f;         // smaller than this on screen: not drawn (a strategic icon's job)
   float shadowMinPixels = 12;     // smaller than this: casts no shadow
   float shadowDetail = 0.25f;     // shadows are drawn from coarser levels: this share of the triangles
@@ -309,7 +336,15 @@ class MeshRenderer {
     uint8_t flags = 0;  // Cull's
     uint32_t key = 0;   // Add's
     uint32_t mark = 0;  // MarkLast's (hidden outlines)
+    // (level band) the level it was drawn at in the frame before and in this one, by the scene's passes [0] and by the
+    // shadows' [1]; 255: not known
+    uint8_t levelWas[2] = {255, 255};
+    uint8_t levelNow[2] = {255, 255};
   };
+  // (level band) every keyed model's levels of the frame before by its key: an open table (key << 16 | the scene's level
+  // << 8 | the shadows'; 0: free), made anew by Begin from the frame's entries.
+  std::vector<uint64_t> levelsBefore_;
+  static size_t LevelSlot(uint32_t key, size_t room) { return (key * 0x9e3779b1u >> 7) & (room - 1); }
   Entry MakeEntry(const Model* model, const Mat4& world, Vec3 teamColor, float built, const Vec3* tint, const float* treads = nullptr) const;
   // (rows go to `out`: rowsOut_, or with motion on a copy kept on the processor first)
   void BuildRows(Entry* entry, float* out);
@@ -341,6 +376,8 @@ class MeshRenderer {
   // the visuals track's lattice for personal shields, a layer per faction (where it has made one)
   gfx::Texture shieldPatterns_;
   bool shieldPatternOf_[4] = {}, triedShieldPatterns_ = false;
+  gfx::Texture warpPatterns_;  // [warpin] (the factions' warp-in sheets, as the lattice's set)
+  bool warpPatternOf_[4] = {}, triedWarpPatterns_ = false;
   gfx::Buffer boneBuffer_;
   bool countedScene_ = true;
   std::vector<Entry> entries_;
@@ -360,8 +397,9 @@ class MeshRenderer {
   };
   std::vector<Group> groups_;
   std::vector<uint32_t> groupsListed_;
+  std::vector<uint32_t> groupsApart_;  // (surround: ListGroupApart)
   void Consider(const Cull& c, Entry& e, const View& view, bool shadowPass, bool glass, int part, uint8_t needed, float focal,
-                float smallest, float wish, std::vector<Item>* out) const;
+                float smallest, float wish, std::vector<Item>* out, float coarser = 1) const;
   // A pass's models are tested in pieces of up to kPieceModels, spread over the processor's cores;
   // each piece's items are put together in the pieces' order afterwards (the same order as one loop).
   static constexpr size_t kPieceModels = 1024;
@@ -369,6 +407,8 @@ class MeshRenderer {
     const Cull* culls;
     Entry* entries;
     size_t count;
+    float smallest;  // (surround: the smallest size on screen its models are drawn at)
+    float coarser;   // (surround: their level chosen as if they stood this many times as far)
   };
   std::vector<Piece> pieces_;
   std::vector<std::vector<Item>> pieceItems_;

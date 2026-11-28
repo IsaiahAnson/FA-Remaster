@@ -85,11 +85,14 @@ bool RefusesLoadOrder(Sim& sim, Unit* u, const Entity* target);
 // A transport task (load, unload, call-transport, ...) whose innermost step is a pushed move task: the unit's command
 // thread sleeps in that move task (TaskThreadAsleepOnMove).
 bool TransportTaskAsleepOnMove(const BuildTask* t);
+// A pod task's assist work (CUnitPodAssist: the repair / reclaim task it started, above it on the thread), or null.
+const BuildTask* PodWorkTask(const BuildTask* t);
 // CUnitRefuel 0x621490 on its own navigator goal (no move task of its own): the navigator's arrival wakes nobody.
 bool RefuelGoalWakesNobody(const Unit* u);
 // Children of the guard task: a ctor-B ferry (T guards a factory or a beacon) and a refuel at P.
 BuildTask* MakeGuardFerryTask(Sim& sim, Unit* T, Unit* G);
 BuildTask* MakeRefuelTask(Sim& sim, Unit* u, Unit* P);
+void TransportResetReservation(Unit* P);  // the patrol's and the guard's, before MakeRefuelTask
 // The task of an AssistCommander order: CUnitPodAssist, a drone or assist station (pod_assist.md).
 BuildTask* StartPodTask(Sim& sim, Unit* u, const UnitCommand& c);
 Unit* FindPlatform(Sim& sim, Unit* plane);
@@ -105,6 +108,9 @@ uint32_t LiveCommandCaps(lua_State* L, const Unit* u);
 // TransportLoadUnits (22) and Dock (39) share one case of the dispatch; TransportReverseLoadUnits (23), the unload
 // types (24, 25) and Ferry (17).
 BuildTask* StartTransportTask(Sim& sim, Unit* u, const UnitCommand& c);
+// The tasks a transport task holds (TaskChildren, sim/build.h): its pushed child and its work task; into out (room
+// for 2), returns how many.
+int TransportTaskChildren(const BuildTask& t, BuildTask** out);
 // The transport orders DispatchTask carries out without a task: DetachFromTransport (26), an unload order a
 // teleporter gets on an entity (its destination), a carrier's Dock on itself. true: done (the order is popped).
 bool TransportOrderOnTheSpot(Sim& sim, Unit* u, const UnitCommand& c);
@@ -140,6 +146,7 @@ bool LandBallisticTick(Sim& sim, Unit* u);
 // parent/children callbacks, a dying transport's cargo).
 float TransportOnKillBegin(Sim& sim, lua_State* L, Unit* u, float ratio);
 void TransportOnKillEnd(Sim& sim, lua_State* L, Unit* u);
+void TransportOnDestroyCarried(Sim& sim, Unit* u);  // Unit::OnDestroy 0x6a8a2b: a carried unit destroyed, not killed
 // Unit::GetTransportFerryBeacon 0x6a8890: the ferry beacon of the unit's current command (nullptr: none)
 Unit* UnitFerryBeacon(Sim& sim, const Unit* u);
 

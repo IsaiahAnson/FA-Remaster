@@ -102,6 +102,13 @@ struct EmitterBlueprint {
   // BlinkingLightsFx, red while its army's mass or energy store runs low, green, yellow; the beacons' blinkers):
   // Particles::statusLights.
   bool status = false;
+  // [hoverglow] Whether it is the Cybran gunships' hover exhaust (cybran_hover_01_emit: the movement effect Hover04 of
+  // the Renegade, the Jester and the Wailer): Particles::hoverExhaust.
+  bool hoverExhaust = false;
+  // [dustnight] Whether it is dust of the ground itself: what a unit's treads, feet, landing or take-off kick up and what a
+  // shell throws up where it lands (the terrain types' emitters /effects/emitters/tt_* and tti_*, and dust_cloud_*; not
+  // the water's): Particles::dustNight.
+  bool groundDust = false;
   int sortOrder = 0;
   float lodCutoff = 0;      // an emitter that hangs on something throws nothing out farther from the camera (0: no limit)
   float longestLife = 1;    // the longest a particle of it can live, in ticks
@@ -110,6 +117,8 @@ struct EmitterBlueprint {
   EmitterCurve xDirection, yDirection, zDirection, emitRate, particleLifetime, velocity, xAccel, yAccel, zAccel, xPos, yPos, zPos,
       size, startSize, endSize, initialRotation, rotationRate, frameRate, textureSelection, rampSelection, resistanceCurve;
 };
+
+class FxMirror;  // [fxmirror] fx_mirror.h
 
 class Particles {
  public:
@@ -155,6 +164,11 @@ class Particles {
   // The emitter throws out no more; what it threw lives out its time.
   void Stop(uint32_t emitter);
   bool Running(uint32_t emitter) const;
+  // [heldworld] How long an emitter of that blueprint has something to show, in ticks from its start: its own lifetime and
+  // the longest its last particles live. Below 0: until it is stopped. 0: the blueprint cannot be read (nothing would start).
+  // (Effects::QueueHeld asks before it knows whose the emitter is: the longest of the shared blueprint's and, in the
+  // remastered look, each faction's own.)
+  float ShowsFor(const std::string& blueprint);
   // Does that emitter glow (its particles add their light)? Then `rampPath` is its colour ramp's
   // file and `scale` how large a script has made it.
   // The scale an emitter was given (1 when it was not, or it is not running).
@@ -169,6 +183,15 @@ class Particles {
   // (or, hanging on something, farther away than its LODCutoff); when it is seen again it makes up
   // the last ticks it missed.
   void Update(double now, const View* view = nullptr);
+  // [views] The frame's views, all of them, while a frame has several (a split screen, a picture in the picture, the
+  // second window's view: WorldPicture::DrawViews sets them before the first view's Update and takes them away after the
+  // last). Update runs once a view, the first view first, and its rules are the original's for one camera: an emitter out
+  // of the picture waits, one whose blueprint says CreateIfVisible and that was never in it is stopped for good, as is one
+  // whose time ran out unseen. By the first view alone that stopped, before any further view was asked, every explosion
+  // and muzzle effect of such a blueprint (172 of the game's 2724, the units' death explosions among them) that only a
+  // further view showed (review of 2026-11-09, effects 4). With these, "out of the picture" means out of every one of
+  // them, and too far for its LODCutoff means too far from every one's eye. Empty: `view` alone, as with one view.
+  std::vector<View> frameViews;
   // [restart] (World::RestartGame, the interface's request 45 R1) A new game on the same map: every emitter and particle let
   // go of at once, the flashes and the hot air with them, the clock back at 0 and the random numbers begun again as at
   // first. The handles go on counting (one kept from before names nothing: Running says no), the blueprints read stay read.
@@ -198,6 +221,18 @@ class Particles {
   // smoke.h), with the map's view.
   void Gather();
   void DrawSmokeShadow(const View& sunView);
+  // [fxmirror] The particles as the water mirrors them (World::waterFxMirror; fx_mirror.h): before Draw, into the
+  // mirrored picture's pass (FxMirror::Begin), with the view it gave. All but what bends or darkens what is behind it
+  // and what lies flat; smoke lit as Draw lights it (the lights and shadow maps bound as for Draw). It gathers the
+  // particles as the smoke's shadow pass does (Draw then finds them gathered). MirrorReady: its pipelines made now
+  // (false: they cannot be).
+  void DrawMirror(const View& mirrored, const FxMirror& mirror);
+  bool MirrorReady();
+  // (how many particles live now: gathers them if that is not done yet this frame, as DrawMirror would)
+  int Gathered() {
+    if (!gathered_) Gather();
+    return liveParticles;
+  }
   // What is hot (lit smoke's fires, heat shimmer): the emitters running now whose particles add light in the colour
   // of something hot and that last (a fire on a damaged unit, an engine's exhaust: not an explosion's burst,
   // which throws a flash), the `most` nearest to `near`. `rampGlow` gives a ramp texture's colour (the world
@@ -230,6 +265,18 @@ class Particles {
   // The effects quality setting: the share of particles emitters throw out (1 all; 0.5 for a slower
   // card), but for those whose blueprint says KeepAtLowQuality.
   float quality = 1;
+  // [emitahead] Where a moving emitter's particles are born. An emitter throws a tick's particles when that tick of its
+  // own time begins, their births spread over the tick (InterpolateEmission). Before, they were laid along the way it
+  // had come during the tick BEFORE: each was born where its emitter had been a tick earlier, so a trail, an exhaust
+  // or a glow hung a tick's travel behind what carried it (a gunship's glow about a world unit behind the craft)
+  // whenever the clock and the game's beats ran in step, as they do in a game. The original lays a tick's particles
+  // between the two beats its picture is blended from, so they are born where the thing is drawn. On: what is thrown
+  // for a moment still to come waits with its emitter and is born at the frame that moment comes, where the emitter
+  // is then (between its places at the last frame and at this one, by the moment); an emitter that is stopped or
+  // hidden first gives birth to none of them, and one whose own time is over stays until its last are born. The
+  // numbers drawn at random are the same and in the same order, and an emitter that stands still throws exactly as
+  // before. Off: as before (viewer --emit-behind).
+  bool emitAhead = true;
   // The light of flashes and explosions (the remastered look's): what emitters started lately throw.
   // The world turns each into a small light, fading over its time; `color` it fills in from `ramp`
   // the first time (colored).
@@ -252,6 +299,17 @@ class Particles {
   // yellow and green ones) times this of `glow`: 0.4, as bright as the original draws them, not a 2.5-fold star that
   // blooms (1: as before, viewer --status-lights old). Their colours and beat are the game's: they tell the player of a stall.
   float statusLights = 0.4f;
+  // [hoverglow] (Chris, 2026-11-18, on a picture of the Renegade and the Wailer in flight: "Tone it down") the Cybran
+  // gunships' hover exhaust: six flat red glows a tick, each about the aircraft's size, laid over one another; at 2.5
+  // times their texture they summed to a white-hot blob as big as the aircraft, by day and by night. Times this of
+  // `glow` (1: as before, viewer --hover-exhaust old).
+  float hoverExhaust = 0.3f;
+  // [dustnight] (found 2026-11-18 on a night look at the UEF's land units: every tracked vehicle drew a pale plume
+  // behind it, three times as bright as the ground it came from; by day the same dust is as dark as that ground) the
+  // share of the night's air light ([smoke air light], below) that the ground's dust takes. That light keeps smoke from
+  // reading as a dark line against the night's pale haze; dust hugs the ground and is seen against it, and at the
+  // haze's full colour it glowed. 1: as before (viewer --dust-night old).
+  float dustNight = 0.3f;
   int liveParticles = 0;  // after the last Draw
   int liveEmitters = 0;   // after the last Update
   int quietEmitters = 0;  // of those: out of sight or too far away in the last Update
@@ -270,11 +328,19 @@ class Particles {
     const EmitterBlueprint* blueprint = nullptr;
     std::vector<Particle> particles;
   };
+  struct Pending {  // [emitahead] a particle thrown for a moment still to come
+    Particle p;
+    Vec3 from;          // where its emitter was when it was thrown: its place is counted from there
+    uint8_t snap = 0;   // the water's surface: 0 nothing, 1 laid on it, 2 kept under it, 3 kept over it
+    bool collide = false;  // its ground's height is read where it is born
+  };
   struct Emitter {
     uint32_t id = 0;
     const EmitterBlueprint* blueprint = nullptr;
     Set* set = nullptr;
     Vec3 position, positionBefore;  // now, and at the tick before (emission is spread between the two)
+    Vec3 frameBefore;               // [emitahead] at the frame before
+    std::vector<Pending> pending;   // [emitahead] thrown, not yet born
     Quat orientation;
     float scale = 1;
     float lifetime = 1, repeatTime = 1, lodCutoff = 0;  // the blueprint's, or what a script set
@@ -298,6 +364,7 @@ class Particles {
   const EmitterBlueprint* Blueprint(const std::string& path, const std::string& faction);
   Emitter* Find(uint32_t id);
   void Emit(Emitter* emitter, int tick);
+  void Release(Emitter* emitter, double before, double now);  // [emitahead] what of its pending is due is born
   float Random();  // 0..1
 
   gfx::Device* device_;
@@ -310,6 +377,10 @@ class Particles {
   gfx::Pipeline shadowPipeline_, heatPipeline_;
   bool litTried_ = false, litMade_ = false, heatTried_ = false;
   bool LitReady();
+  // [fxmirror] the mirrored variants (alpha, adding, premultiplied; lit smoke's alpha, premultiplied), made the first time
+  gfx::Pipeline mirrorPipelines_[3], mirrorLit_[2];
+  bool mirrorTried_ = false, mirrorMade_ = false;
+  const FxMirror* mirror_ = nullptr;  // (during DrawMirror)
   bool HeatReady();
   static bool Smoky(const EmitterBlueprint& bp, bool darkening);
   bool gathered_ = false;  // Gather has run since the last Update

@@ -23,6 +23,7 @@
 
 #include "card_memory.h"  // (photofix2)
 #include "gfx.h"
+#include "marks.h"
 
 #if defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR 1
@@ -79,6 +80,7 @@ struct wl_surface;
 #include "gfx_vulkan_dxc.h"
 #include "hitch_log.h"  // [hitches]
 #include "render_trace.h"  // [tracy]
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 // (Vulkan's structures are begun with their type alone, the rest zero)
 #if defined(__clang__)
@@ -537,6 +539,7 @@ struct TextureRec {
   int width = 0, height = 0, layers = 1, samples = 1, mips = 1;
   VkFormat format = VK_FORMAT_UNDEFINED;
   int pixelBytes = 4;  // textures: bytes a pixel (UpdateTexture; 0 for the block-compressed)
+  int blockBytes = 0;  // [terraform] the block-compressed: bytes a 4x4 block (UpdateTexture)
   VkImage image = VK_NULL_HANDLE;
   Allocation memory;
   VkImageView view = VK_NULL_HANDLE;      // as shaders read it (2D, array, cube, multi-sample)
@@ -647,6 +650,18 @@ class VulkanDevice final : public Device {
   void Destroy(Texture texture) override;
   void Destroy(Pipeline pipeline) override;
   bool RayTracing() const override { return rayTracing_; }
+  std::string RayTracingWhyNot() const override { return rayTracing_ ? std::string() : rayWhyNot_; }  // [cardlog]
+  std::vector<std::string> Report() override;                                                         // [cardlog]
+  // [devicelost] (gfx.h)
+  bool Lost() const override { return lost_.load(std::memory_order_acquire); }
+  std::string LostReason() const override {
+    std::lock_guard<std::mutex> lock(lostMutex_);
+    return lostReason_;
+  }
+  bool LoseForTest() override {  // (the next submit's or present's result taken for VK_ERROR_DEVICE_LOST: Seen)
+    loseNext_.store(true, std::memory_order_release);
+    return true;
+  }
   Structure CreateGeometry(const GeometryPart* parts, int count) override;
   void BuildScene(Structure* scene, const SceneInstance* instances, uint32_t count) override;
   bool RefitScene(Structure* scene, const SceneInstance* instances, uint32_t count, bool rebuild) override;  // [cardcost]
@@ -674,6 +689,15 @@ class VulkanDevice final : public Device {
   void Mark(const char* name) override;
   uint64_t MemoryInUse() override { return memory_.DeviceLocalBytes(); }
   bool MemoryBudget(uint64_t* budget, uint64_t* used) override;  // (photofix2)
+  uint64_t CardMemory() override {  // [gtx1080] (the largest heap of the card's own)
+    if (cardMemory_ > 0) return cardMemory_;
+    VkPhysicalDeviceMemoryProperties m;
+    vkGetPhysicalDeviceMemoryProperties(physical_, &m);
+    uint64_t own = 0;
+    for (uint32_t i = 0; i < m.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i)
+      if (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) own = std::max<uint64_t>(own, m.memoryHeaps[i].size);
+    return own;
+  }
   void TakeTimes(std::vector<std::pair<const char*, double>>* out) override { *out = lastTimes_; }
   bool SetFrameGeneration(std::function<bool()> make) override;
   bool FrameGenerating() const override { return generating_; }
@@ -859,6 +883,10 @@ class VulkanDevice final : public Device {
   void RecordExtras(VkCommandBuffer cmd, std::vector<VkSemaphore>* waits, std::vector<VkSemaphore>* signals, bool windowRead);
   void PresentExtras();
   VkFormat swapFormat_ = VK_FORMAT_UNDEFINED;
+  VkPresentModeKHR presentMode_ = VK_PRESENT_MODE_FIFO_KHR;  // [cardlog] (the window's chain's, for the report)
+  // [cardlog] what the report says (Report): why ray tracing is off; [gtx1080] the card memory imitated (0: the card's own)
+  std::string rayWhyNot_;
+  uint64_t cardMemory_ = 0;
   std::vector<VkImage> swapImages_;
   std::vector<VkImageLayout> swapLayouts_;
   std::vector<VkSemaphore> rendered_;  // per swap chain image: the frame drawn, for its showing to wait on
@@ -988,6 +1016,23 @@ class VulkanDevice final : public Device {
   uint32_t swapIndex_ = 0;
   bool waitAcquired_ = false;
   bool inFrame_ = false, rendering_ = false;
+  // [devicelost] The device's loss noticed and said (gfx.h, Device::Lost): Vulkan says it by VK_ERROR_DEVICE_LOST from the
+  // calls that hand work to the card or wait for it, so the result of every queue's submit, present, acquire and fence's
+  // wait goes through Seen, which gives the result back as it came. The first time one is VK_ERROR_DEVICE_LOST the reason
+  // is kept and one line said. `mayLose`: a submit or a present, whose result LoseForTest's switch turns into a loss once
+  // (Vulkan has no call that loses a device: with it the noticing and what the host then does are tried, not a real
+  // loss; the device goes on working, and the result goes back to the caller as it really was). Any thread (the
+  // presenter's present among them).
+  VkResult Seen(VkResult r, const char* where, bool mayLose = false) {
+    bool made = false;
+    if (mayLose && loseNext_.load(std::memory_order_relaxed)) made = loseNext_.exchange(false);
+    if (r == VK_ERROR_DEVICE_LOST || made) NoteLost(where, made);
+    return r;
+  }
+  void NoteLost(const char* where, bool made);
+  std::atomic<bool> lost_{false}, loseNext_{false};
+  mutable std::mutex lostMutex_;
+  std::string lostReason_;
   // the pass begun: its attachments, and whether it has begun drawing (begun again after a copy in its
   // middle, or without its depth for a pipeline drawn without, it loads what is there)
   uint32_t passColor_ = 0, passDepth_ = 0;
@@ -1228,6 +1273,10 @@ class VulkanDevice::ParallelRecorder final : public Recorder {
 };
 
 VulkanDevice::~VulkanDevice() {
+  // (--marks: what nobody destroyed before the device went. A number that grows from one build to the next is a leak.)
+  render::Mark("alive at the device's end: buffers", buffers_.size() - freeBuffers_.size(), 0);
+  render::Mark("alive at the device's end: textures", textures_.size() - freeTextures_.size(), 0);
+  render::Mark("alive at the device's end: pipelines", pipelines_.size() - freePipelines_.size(), 0);
   {  // [snowhitch] the thread making pipelines ahead: what it is making finished, the rest left
     std::lock_guard<std::mutex> lock(backgroundMutex_);
     backgroundStop_ = true;
@@ -1358,6 +1407,7 @@ bool VulkanDevice::Init(const DeviceDesc& desc, std::string* error) {
     struct stat st{};
     if (!dir.empty() && (mkdir(dir.c_str(), 0755) == 0 || (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)))) shaderCache_ = dir;
 #endif
+    TidyShaderCache(shaderCache_, desc.shaderCache.empty());  // [cacheclean] (the player's own folder alone)
   }
 
   // the instance: the window system's surface; on macOS MoltenVK, which a loader lists only when asked
@@ -1565,6 +1615,18 @@ bool VulkanDevice::Init(const DeviceDesc& desc, std::string* error) {
   // operations they ask for), ray queries in any shader, and buffers' device addresses (what builds read from)
   bool rays = deviceOffers(physical_, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && deviceOffers(physical_, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
               deviceOffers(physical_, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+  {  // [cardlog] why not, in words (the extensions the card lacks; the features: below)
+    std::string lacks;
+    for (const char* name : {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME})
+      if (!deviceOffers(physical_, name)) lacks += (lacks.empty() ? "" : ", ") + std::string(name);
+    if (!lacks.empty()) rayWhyNot_ = "this card's Vulkan driver offers no " + lacks + " (ray queries need all three)";
+  }
+  if (desc.noRayTracing) {  // [gtx1080] (as on a card without it: no extension of it enabled)
+    rayWhyNot_ = std::string("switched off by --no-ray-tracing (DeviceDesc::noRayTracing; this card itself ") +
+                 (rays ? "offers the ray query extensions)" : "has none either: " + rayWhyNot_ + ")");
+    rays = false;
+  }
+  const bool raysOffered = rays;  // [cardlog]
   VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
   VkPhysicalDeviceAccelerationStructureFeaturesKHR haveStructures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceRayQueryFeaturesKHR haveQueries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
@@ -1577,6 +1639,9 @@ bool VulkanDevice::Init(const DeviceDesc& desc, std::string* error) {
   vkGetPhysicalDeviceFeatures2(physical_, &have);
   nullDescriptors_ = nullDescriptors_ && haveRobust.nullDescriptor;
   rays = rays && have12.bufferDeviceAddress && haveStructures.accelerationStructure && haveQueries.rayQuery;
+  if (raysOffered && !rays)  // [cardlog]
+    rayWhyNot_ = std::string("the driver offers the ray query extensions but not their features:") + (have12.bufferDeviceAddress ? "" : " bufferDeviceAddress") +
+                 (haveStructures.accelerationStructure ? "" : " accelerationStructure") + (haveQueries.rayQuery ? "" : " rayQuery");
   presentWait_ = presentWait_ && havePresentId.presentId && havePresentWait.presentWait;
   if (!have.features.textureCompressionBC) fprintf(stderr, "render: Vulkan: this card reads no BC textures (most of the game's)\n");
   // frame generation's presenter (SetFrameGeneration) shows from a queue of its own: a second one of the drawing
@@ -1689,6 +1754,8 @@ bool VulkanDevice::Init(const DeviceDesc& desc, std::string* error) {
 #define VK_HAVE(name) && name
   rayTracing_ = rays VK_RAY_FUNCTIONS(VK_HAVE);
 #undef VK_HAVE
+  if (rays && !rayTracing_) rayWhyNot_ = "the driver did not give all of the ray tracing calls (vkGetDeviceProcAddr)";  // [cardlog]
+  if (desc.cardMemoryMB > 0) cardMemory_ = static_cast<uint64_t>(desc.cardMemoryMB) << 20;                          // [gtx1080]
   if (presentWait_) vkWaitForPresent_ = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device_, "vkWaitForPresentKHR"));
   presentWait_ = presentWait_ && vkWaitForPresent_;
   if (calibration)
@@ -1922,6 +1989,7 @@ bool VulkanDevice::CreateSwapchain(std::string* error) {
   sci.preTransform = caps.currentTransform;
   sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   sci.presentMode = mode;
+  presentMode_ = mode;  // [cardlog]
   sci.clipped = VK_TRUE;
   chainFirstId_ = presentIdNext_.load();  // (the present wait: ids before it were another chain's)
   VkResult r;
@@ -2120,7 +2188,7 @@ void VulkanDevice::Presenter() {
       job = presentJobs_.front();
       presentJobs_.pop_front();
     }
-    vkWaitForFences(device_, 1, &job.fence, VK_TRUE, UINT64_MAX);
+    Seen(vkWaitForFences(device_, 1, &job.fence, VK_TRUE, UINT64_MAX), "a wait for the card");
     const double spacing = pacing_.Ready(Now());
     if (job.between >= 0) {
       waiter.Until(lastShown_ + spacing);
@@ -2157,7 +2225,7 @@ void VulkanDevice::Show(uint32_t image, double* at, double readAt) {
   VkResult r;
   {
     std::lock_guard<std::mutex> lock(swapMutex_);
-    r = vkQueuePresentKHR(presentQueue_, &pi);
+    r = Seen(vkQueuePresentKHR(presentQueue_, &pi), "a present", true);
   }
   if (r != VK_SUCCESS) chainStale_ = true;  // (out of date or suboptimal: a new chain before the next frame)
   if (id) {
@@ -2174,7 +2242,7 @@ bool VulkanDevice::Acquire(VkSemaphore semaphore, uint32_t* image) {
     VkResult r;
     {
       std::lock_guard<std::mutex> lock(swapMutex_);
-      r = vkAcquireNextImageKHR(device_, swapchain_, 0, semaphore, VK_NULL_HANDLE, image);
+      r = Seen(vkAcquireNextImageKHR(device_, swapchain_, 0, semaphore, VK_NULL_HANDLE, image), "taking the window's next picture");
     }
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       if (r == VK_SUBOPTIMAL_KHR) chainStale_ = true;
@@ -2202,6 +2270,13 @@ bool VulkanDevice::MemoryBudget(uint64_t* budget, uint64_t* used) {
   if (heap < 0 || !b.heapBudget[heap]) return false;
   *budget = b.heapBudget[heap];
   *used = b.heapUsage[heap];
+  // [gtx1080] (DeviceDesc::cardMemoryMB) a smaller card imitated: the driver's budget scaled by the two sizes, as Direct3D 12's
+  // (what other programs hold of this card not taken off: they are this machine's, not the imitated one's)
+  if (cardMemory_ > 0 && m.memoryHeaps[heap].size > 0) {
+    *budget = std::min<uint64_t>(*budget, static_cast<uint64_t>(static_cast<double>(*budget) * static_cast<double>(cardMemory_) /
+                                                                static_cast<double>(m.memoryHeaps[heap].size)));
+    return true;
+  }
   // no more than this program could still take of what all programs together leave free on the card (card_memory.h:
   // the driver's budget barely heeds the others), where the card's id is known
   VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -2218,6 +2293,113 @@ bool VulkanDevice::MemoryBudget(uint64_t* budget, uint64_t* used) {
     if (CardMemoryUsedByAll(low, high, &all)) *budget = std::min<uint64_t>(*budget, *used + (card > all ? card - all : 0));
   }
   return true;
+}
+
+// [cardlog] (gfx.h, Device::Report) Asked of the driver now; what it does not answer is said so.
+std::vector<std::string> VulkanDevice::Report() {
+  std::vector<std::string> out;
+  char buf[640];
+  const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+  const auto version = [](uint32_t v) {
+    return std::to_string(VK_API_VERSION_MAJOR(v)) + "." + std::to_string(VK_API_VERSION_MINOR(v)) + "." + std::to_string(VK_API_VERSION_PATCH(v));
+  };
+  snprintf(buf, sizeof buf, "backend: Vulkan, the card's API %s (the program asks for 1.3%s); shaders by DXC (SPIR-V)", version(props_.apiVersion).c_str(),
+           props_.apiVersion >= VK_API_VERSION_1_3 ? "" : "; 1.2 with dynamic rendering and the second synchronization as extensions");
+  out.push_back(buf);
+  const char* kind = props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "a card of its own" : props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+                     ? "graphics in the processor" : props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "the processor itself (software)" : "another kind";
+  const uint32_t vendor = props_.vendorID;
+  const char* maker = vendor == 0x10de ? "NVIDIA" : vendor == 0x1002 ? "AMD" : vendor == 0x8086 ? "Intel" : vendor == 0x106b ? "Apple" : vendor == 0x13b5 ? "ARM"
+                      : vendor == 0x5143 ? "Qualcomm" : "another maker";
+  snprintf(buf, sizeof buf, "adapter: %s, vendor 0x%04x (%s), device 0x%04x, %s", props_.deviceName, vendor, maker, props_.deviceID, kind);
+  out.push_back(buf);
+  // its memory: the heaps, its own (device-local) and the computer's; the budget and the use of each where the driver says
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT b{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+  VkPhysicalDeviceMemoryProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+  if (memoryBudget_) p.pNext = &b;
+  if (memoryProperties2_) memoryProperties2_(physical_, &p);
+  else vkGetPhysicalDeviceMemoryProperties(physical_, &p.memoryProperties);
+  const VkPhysicalDeviceMemoryProperties& m = p.memoryProperties;
+  uint64_t own = 0, shared = 0;
+  std::string heaps;
+  for (uint32_t i = 0; i < m.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
+    const bool local = (m.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    own = local ? std::max<uint64_t>(own, m.memoryHeaps[i].size) : own;
+    shared += local ? 0 : m.memoryHeaps[i].size;
+    snprintf(buf, sizeof buf, "%sheap %u %.0f MB %s", heaps.empty() ? "" : "; ", i, mb(m.memoryHeaps[i].size), local ? "the card's own" : "the computer's");
+    heaps += buf;
+    if (memoryBudget_ && memoryProperties2_) {
+      snprintf(buf, sizeof buf, " (budget %.0f MB, used %.0f MB)", mb(b.heapBudget[i]), mb(b.heapUsage[i]));
+      heaps += buf;
+    }
+  }
+  if (cardMemory_ > 0)
+    snprintf(buf, sizeof buf, "memory: its own %.0f MB IMITATED (--card-memory; the card's real own memory %.0f MB), the computer's it may use %.0f MB",
+             mb(cardMemory_), mb(own), mb(shared));
+  else
+    snprintf(buf, sizeof buf, "memory: its own %.0f MB (the largest heap of its own), the computer's it may use %.0f MB", mb(own), mb(shared));
+  out.push_back(buf);
+  uint64_t budget = 0, used = 0;
+  const bool budgeted = MemoryBudget(&budget, &used);
+  out.push_back("memory now: " + heaps + (memoryBudget_ && memoryProperties2_ ? "" : " (the driver offers no VK_EXT_memory_budget: no budget or use known)"));
+  if (budgeted) {
+    snprintf(buf, sizeof buf, "memory now: the budget the renderer goes by %.0f MB%s, used %.0f MB; this program's own blocks on the card %.0f MB", mb(budget),
+             cardMemory_ > 0 ? " (the driver's, scaled by --card-memory)" : " (less what other programs hold)", mb(used), mb(MemoryInUse()));
+    out.push_back(buf);
+  }
+  // the driver: its version as its maker numbers it, and its own name and words where the driver says them (Vulkan 1.2)
+  const uint32_t v = props_.driverVersion;
+  if (vendor == 0x10de)
+    snprintf(buf, sizeof buf, "driver: version %u.%02u (NVIDIA's numbering of 0x%08x)", (v >> 22) & 0x3ff, (v >> 14) & 0xff, v);
+  else if (vendor == 0x8086)
+#if defined(_WIN32)
+    snprintf(buf, sizeof buf, "driver: version %u.%u (Intel's numbering on Windows of 0x%08x)", v >> 14, v & 0x3fff, v);
+#else
+    snprintf(buf, sizeof buf, "driver: version %s (0x%08x)", version(v).c_str(), v);
+#endif
+  else
+    snprintf(buf, sizeof buf, "driver: version %s (Vulkan's numbering of 0x%08x)", version(v).c_str(), v);
+  std::string driver = buf;
+  if (props_.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
+    VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &dp;
+    vkGetPhysicalDeviceProperties2(physical_, &p2);
+    snprintf(buf, sizeof buf, "; the driver says: %s, %s (conformance %u.%u.%u.%u)", dp.driverName, dp.driverInfo, dp.conformanceVersion.major,
+             dp.conformanceVersion.minor, dp.conformanceVersion.subminor, dp.conformanceVersion.patch);
+    driver += buf;
+  } else {
+    driver += "; its own name and words not read (a Vulkan before 1.2)";
+  }
+  out.push_back(driver);
+  if (rayTracing_)
+    out.push_back("ray tracing: yes (VK_KHR_acceleration_structure and VK_KHR_ray_query): the looks that trace rays can be drawn");
+  else
+    out.push_back("ray tracing: NO: " + rayWhyNot_ + "; the looks that trace rays fall back (the looks' report says each)");
+  for (std::string& line : ShaderReport(shaderCache_)) out.push_back(std::move(line));
+  const char* mode = presentMode_ == VK_PRESENT_MODE_FIFO_KHR ? "fifo (vsync)" : presentMode_ == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox (no tearing, no vsync wait)"
+                     : presentMode_ == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate (tearing allowed)" : "another";
+  const char* format = swapFormat_ == VK_FORMAT_B8G8R8A8_UNORM ? "BGRA8" : swapFormat_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA8" : "of another format";
+  snprintf(buf, sizeof buf, "output: %ux%u, swap chain %s (VkFormat %d), %zu images, present mode %s, vsync %s; the latency limiter %s (present wait %s); "
+           "whether the screen has variable refresh is not known to the program", swapExtent_.width, swapExtent_.height, format, static_cast<int>(swapFormat_),
+           swapImages_.size(), mode, vsync_ ? "on" : "off", latency_ ? "on" : "off", presentWait_ ? "offered" : "not offered");
+  out.push_back(buf);
+#if defined(_WIN32)
+  if (HMONITOR monitor = window_ ? MonitorFromWindow(static_cast<HWND>(window_), MONITOR_DEFAULTTONEAREST) : nullptr) {
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof mi;
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof dm;
+    if (GetMonitorInfoW(monitor, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+      char name[64] = {};
+      WideCharToMultiByte(CP_UTF8, 0, mi.szDevice, -1, name, sizeof name, nullptr, nullptr);
+      snprintf(buf, sizeof buf, "screen: %s, desktop %lux%lu at %lu Hz", name, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+      out.push_back(buf);
+    }
+  }
+#endif
+  out.push_back(SystemLine());
+  return out;
 }
 
 // (photomode) The picture a photo's frames draw their window into, and its depth (gfx.h).
@@ -2293,7 +2475,7 @@ void VulkanDevice::EndFramePhoto(std::vector<uint8_t>* capture, bool later) {
   si.pWaitDstStageMask = &wait;
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd;
-  vkQueueSubmit(queue_, 1, &si, f.done);
+  Seen(vkQueueSubmit(queue_, 1, &si, f.done), "a queue's submit", true);
   inFrame_ = false;
   if (capture) {
     capture->clear();
@@ -2303,7 +2485,7 @@ void VulkanDevice::EndFramePhoto(std::vector<uint8_t>* capture, bool later) {
       laterNumber_ = frameNumber_;
       laterBytes_ = bytes;
     } else if (reading) {
-      vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);
+      Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");
       capture->resize(static_cast<size_t>(bytes));
       std::memcpy(capture->data(), readbackMemory_.mapped, capture->size());
     }
@@ -2399,7 +2581,7 @@ void VulkanDevice::EndFrameGenerating(std::vector<uint8_t>* capture, bool presen
   si.pCommandBuffers = &cmd;
   si.signalSemaphoreCount = n;
   si.pSignalSemaphores = signals;
-  vkQueueSubmit(queue_, 1, &si, f.done);
+  Seen(vkQueueSubmit(queue_, 1, &si, f.done), "a queue's submit", true);
   if (latency_ || measureLatency) latencySlots_[cur_].handed = Now(), latencySlots_[cur_].order = ++handedCount_;
   inFrame_ = false;
   if (frameImage >= 0) {  // handed to the presenter, which shows them once the card has finished the frame
@@ -2411,7 +2593,7 @@ void VulkanDevice::EndFrameGenerating(std::vector<uint8_t>* capture, bool presen
     presentWake_.notify_one();
   }
   if (capture) {
-    vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);
+    Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");
     capture->resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4);
     std::memcpy(capture->data(), readbackMemory_.mapped, capture->size());
   }
@@ -2543,7 +2725,7 @@ void VulkanDevice::AcquireImage(Frame& f) {
       if (!CreateSwapchain(&error)) fprintf(stderr, "render: %s\n", error.c_str());
     }
     if (!swapchain_) break;
-    const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &swapIndex_);
+    const VkResult r = Seen(vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &swapIndex_), "taking the window's next picture");
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       imageHeld_ = waitAcquired_ = true;
       chainStale_ = r == VK_SUBOPTIMAL_KHR;
@@ -2583,10 +2765,10 @@ void VulkanDevice::LimitFrames(bool justInTime) {
     }
   } else if (held && !presentWait_) {
     // (the frame before the last)
-    vkWaitForFences(device_, 1, &frames_[(cur_ + 1) % kFrames].done, VK_TRUE, 100000000ull);
+    Seen(vkWaitForFences(device_, 1, &frames_[(cur_ + 1) % kFrames].done, VK_TRUE, 100000000ull), "a wait for the card");
   }
   Frame& f = frames_[cur_];
-  vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);  // (done already: its acquire semaphore free again)
+  Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");  // (done already: its acquire semaphore free again)
   AcquireImage(f);
   earlyAcquired_ = imageHeld_;
   const double t2 = Now();
@@ -2741,7 +2923,7 @@ VkCommandBuffer VulkanDevice::UploadCommands() {
   Upload& u = uploads_[upload_];
   if (!uploadOpen_) {
     // (the batch's commands and staging are free again once the card is done with its last use)
-    vkWaitForFences(device_, 1, &u.done, VK_TRUE, UINT64_MAX);
+    Seen(vkWaitForFences(device_, 1, &u.done, VK_TRUE, UINT64_MAX), "a wait for the card");
     for (auto& s : u.staging) {
       vkDestroyBuffer(device_, s.first, nullptr);
       memory_.Free(s.second);
@@ -2833,7 +3015,7 @@ void VulkanDevice::FlushUploads() {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &u.cmd;
-  vkQueueSubmit(queue_, 1, &si, u.done);
+  Seen(vkQueueSubmit(queue_, 1, &si, u.done), "a queue's submit", true);
   upload_ = (upload_ + 1) % kUploadBatches;
   uploadOpen_ = false;
   uploadBytes_ = 0;
@@ -2994,6 +3176,7 @@ Texture VulkanDevice::CreateTexture(const TextureDesc& desc) {
   rec.mips = desc.mips;
   rec.format = format;
   rec.pixelBytes = IsBlockCompressed(desc.format) ? 0 : BytesPerPixelOrBlock(desc.format);
+  rec.blockBytes = IsBlockCompressed(desc.format) ? BytesPerPixelOrBlock(desc.format) : 0;  // [terraform]
   VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ii.flags = desc.cube && desc.layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
   ii.imageType = VK_IMAGE_TYPE_2D;
@@ -3146,6 +3329,7 @@ std::unique_ptr<Device::Prepared> VulkanDevice::PrepareTexture(const TextureDesc
   rec.mips = desc.mips;
   rec.format = format;
   rec.pixelBytes = IsBlockCompressed(desc.format) ? 0 : BytesPerPixelOrBlock(desc.format);
+  rec.blockBytes = IsBlockCompressed(desc.format) ? BytesPerPixelOrBlock(desc.format) : 0;  // [terraform]
   VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ii.flags = desc.cube && desc.layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
   ii.imageType = VK_IMAGE_TYPE_2D;
@@ -3300,13 +3484,17 @@ Buffer VulkanDevice::FinishBuffer(std::unique_ptr<Prepared> prepared) {
 
 void VulkanDevice::UpdateTexture(Texture texture, int x, int y, int width, int height, const void* data, uint32_t pitch) {
   TextureRec* rec = Find(texture);
+  // [terraform] (a block-compressed texture: whole blocks only, its rows rows of blocks; gfx.h)
+  const bool blocks = rec && rec->pixelBytes <= 0 && rec->blockBytes > 0;
   if (!rec || rec->target || rec->storage || !inFrame_ || width <= 0 || height <= 0 || !data || rec->mips != 1 || rec->layers != 1 || x < 0 || y < 0 ||
-      x + width > rec->width || y + height > rec->height || rec->pixelBytes <= 0)
+      x + width > rec->width || y + height > rec->height || (rec->pixelBytes <= 0 && !blocks))
     return;
-  const size_t row = static_cast<size_t>(width) * static_cast<size_t>(rec->pixelBytes);
-  Span s = Allocate(row * static_cast<size_t>(height), 16);
+  if (blocks && ((x | y | width | height) & 3)) return;
+  const int rows = blocks ? height / 4 : height;
+  const size_t row = blocks ? static_cast<size_t>(width / 4) * static_cast<size_t>(rec->blockBytes) : static_cast<size_t>(width) * static_cast<size_t>(rec->pixelBytes);
+  Span s = Allocate(row * static_cast<size_t>(rows), 16);
   if (!s.cpu) return;
-  for (int r = 0; r < height; ++r) std::memcpy(s.cpu + static_cast<size_t>(r) * row, static_cast<const uint8_t*>(data) + static_cast<size_t>(r) * pitch, row);
+  for (int r = 0; r < rows; ++r) std::memcpy(s.cpu + static_cast<size_t>(r) * row, static_cast<const uint8_t*>(data) + static_cast<size_t>(r) * pitch, row);
   // (a copy cannot lie inside a pass: the pass is left and begun again after it, keeping what it drew)
   const bool wasRendering = rendering_;
   const bool hadDepth = renderingDepth_;
@@ -4042,6 +4230,7 @@ void VulkanDevice::OpenPipelineCache() {
 }
 
 void VulkanDevice::SavePipelineCache() {
+  if (lost_.load(std::memory_order_acquire)) return;  // [devicelost] (a lost device's cache is not written over the kept file)
   if (!pipelineCache_ || !pipelineCacheGrew_ || shaderCache_.empty()) return;
   pipelineCacheGrew_ = false;
   size_t size = 0;
@@ -4092,13 +4281,24 @@ void VulkanDevice::ReleaseGeneral() {
   general_.clear();
 }
 
+// [devicelost] (the class says what this is)
+void VulkanDevice::NoteLost(const char* where, bool made) {
+  std::lock_guard<std::mutex> lock(lostMutex_);
+  if (lost_.load(std::memory_order_acquire)) return;
+  lostReason_ = std::string("the graphics device is lost (VK_ERROR_DEVICE_LOST") +
+                (made ? ", made up by the viewer's test switch: the device itself still works" : ": the driver was reset or the card stopped answering") +
+                "); noticed at: " + where;
+  lost_.store(true, std::memory_order_release);
+  fprintf(stderr, "render: Vulkan: %s. Nothing more is drawn with this device; the host makes a new one\n", lostReason_.c_str());
+}
+
 void VulkanDevice::BeginFrame(const float clearColor[4]) {
   if (wantGenerating_ != generating_) SwitchFrameGeneration();  // (asked for during the frame before)
   if (wantLatency_ != latency_) SwitchLatency();
   // (the latency limiter, where the host did not wait before its input: its wait here)
   if (latency_ && !generating_ && !earlyAcquired_ && !imageHeld_ && !PhotoNow()) LimitFrames(false);  // (not for a photo's frames)
   Frame& f = frames_[cur_];
-  vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);
+  Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");
   RecycleUploads();  // [vkpresent]
   if (generating_) WaitPresented(cur_);  // (the presenter no longer waits on this slot's fence)
   if (latency_ && latencySlots_[cur_].timed) TakeWork();  // (as Direct3D 12's: the slot's frame before, done now)
@@ -4158,6 +4358,7 @@ void VulkanDevice::BeginFrame(const float clearColor[4]) {
   // the frame's memory: its pages and constants from the start, its descriptor sets anew
   f.page = 0;
   f.offset = 0;
+  render::Mark("Vulkan: texture sets in a frame", f.sets.size(), 8192);
   vkResetDescriptorPool(device_, f.descriptors, 0);
   f.sets.clear();
   f.constantSets.clear();
@@ -5075,6 +5276,7 @@ bool VulkanDevice::PrepareDraw() {
       static bool told = false;
       if (!told) fprintf(stderr, "render: Vulkan: out of descriptor sets this frame\n");
       told = true;
+      render::Mark("Vulkan: texture sets in a frame", 8192 + 1, 8192);
       return false;
     }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_->pipeline, 0, 1, &set, 0, nullptr);
@@ -5457,7 +5659,7 @@ void VulkanDevice::EndFrame(std::vector<uint8_t>* capture, bool present) {
   si.pCommandBuffers = &cmd;
   si.signalSemaphoreCount = static_cast<uint32_t>(signals.size());
   si.pSignalSemaphores = signals.empty() ? nullptr : signals.data();
-  vkQueueSubmit(queue_, 1, &si, f.done);
+  Seen(vkQueueSubmit(queue_, 1, &si, f.done), "a queue's submit", true);
   if (latency_ || measureLatency) latencySlots_[cur_].handed = Now(), latencySlots_[cur_].order = ++handedCount_;
   if (show) {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -5474,7 +5676,7 @@ void VulkanDevice::EndFrame(std::vector<uint8_t>* capture, bool present) {
       pid.pPresentIds = &id;
       pi.pNext = &pid;
     }
-    const VkResult r = vkQueuePresentKHR(queue_, &pi);
+    const VkResult r = Seen(vkQueuePresentKHR(queue_, &pi), "a present", true);
     if (r != VK_SUCCESS) chainStale_ = true;  // (out of date or suboptimal: a new chain before the next frame)
     imageHeld_ = false;
     if (id) {
@@ -5485,7 +5687,7 @@ void VulkanDevice::EndFrame(std::vector<uint8_t>* capture, bool present) {
   PresentExtras();  // [head2]
   for (ExtraWindow& w : extras_)  // ([head2] CaptureInWindow: the frame waited for, the picture copied out)
     if (w.reading) {
-      vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);
+      Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");
       w.capture->resize(static_cast<size_t>(w.width) * static_cast<size_t>(w.height) * 4);
       std::memcpy(w.capture->data(), readbackMemory_.mapped, w.capture->size());
       w.reading = false;
@@ -5493,7 +5695,7 @@ void VulkanDevice::EndFrame(std::vector<uint8_t>* capture, bool present) {
     }
   inFrame_ = false;
   if (capture) {
-    vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX);
+    Seen(vkWaitForFences(device_, 1, &f.done, VK_TRUE, UINT64_MAX), "a wait for the card");
     capture->resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4);
     std::memcpy(capture->data(), readbackMemory_.mapped, capture->size());
   }
@@ -5684,7 +5886,7 @@ bool VulkanDevice::ShowInWindow(int window, Texture picture) {
   }
   if (!w->chain || w->extent.width != static_cast<uint32_t>(w->width) || w->extent.height != static_cast<uint32_t>(w->height)) return false;
   if (!w->held) {
-    const VkResult r = vkAcquireNextImageKHR(device_, w->chain, 0, w->acquired[cur_], VK_NULL_HANDLE, &w->image);
+    const VkResult r = Seen(vkAcquireNextImageKHR(device_, w->chain, 0, w->acquired[cur_], VK_NULL_HANDLE, &w->image), "taking the window's next picture");
     if (r == VK_ERROR_OUT_OF_DATE_KHR) w->stale = true;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;  // (none free now: nothing drawn for it)
     if (r == VK_SUBOPTIMAL_KHR) w->stale = true;
@@ -5751,7 +5953,7 @@ void VulkanDevice::PresentExtras() {
     pi.swapchainCount = 1;
     pi.pSwapchains = &w.chain;
     pi.pImageIndices = &w.image;
-    const VkResult r = vkQueuePresentKHR(queue_, &pi);
+    const VkResult r = Seen(vkQueuePresentKHR(queue_, &pi), "a present", true);
     if (r != VK_SUCCESS) w.stale = true;
     w.held = false;
     w.show = {};

@@ -9,10 +9,19 @@
 -- uses it. If a later dialog changes that, the button is left out.
 do
     local RemasterGameCreateUI = CreateUI
+    local RemasterGoneSaid = {}
     local function ModuleLocal(name)
         for i = 1, 200 do
             local n, v = debug.getupvalue(RemasterGameCreateUI, i)
-            if not n then return nil end
+            if not n then
+                -- (the game's script has no such local any more, a FAF update: said once, so that the feature that
+                -- is left out does not go in silence; the lab's hook_contract.py says the same before a push)
+                if not RemasterGoneSaid[name] then
+                    RemasterGoneSaid[name] = true
+                    WARN("FA Remastered: /lua/ui/dialogs/keybindings.lua has no local '" .. tostring(name) .. "' where our hook reads it: a feature of ours is left out")
+                end
+                return nil
+            end
             if n == name then return v end
         end
     end
@@ -24,6 +33,17 @@ do
         for _, field in kFields do
             Prefs.SetToCurrentProfile(field, keys[field])
         end
+        -- FAF's map has none of this program's own actions (the bookmarks, the camera spots, ...): they come into it
+        -- where their key is free, and the note of the own actions the saved map has seen starts again. (Chris's test
+        -- of 2026-11-08: after the import Ctrl-Shift-B and Alt-1..9 did nothing: the dialog's save had noted every own
+        -- action as seen, so none was added to the imported map; keymapper.lua's GetUserKeyMap.)
+        if keys.UserKeyMap then
+            local map = {}
+            for key, action in keys.UserKeyMap do map[key] = action end
+            import('/lua/keymap/keymapper.lua').RemasterAddOwnKeys(map)
+            Prefs.SetToCurrentProfile('UserKeyMap', map)
+        end
+        Prefs.SetToCurrentProfile('UserKeyMapRemasterActions', nil)
     end
 
     function CreateUI()

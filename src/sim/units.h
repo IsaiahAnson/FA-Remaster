@@ -146,6 +146,22 @@ consteval int US(std::string_view s) {
   if (i == 0) throw "not an EUnitState name";
   return i;
 }
+// Unit::parentId (2026-11-21): the entity a unit hangs on, read as a number everywhere, written only by
+// Sim::SetParentId, which keeps the sim's list of the listed units that hang on something (Sim::AttachedUnits:
+// LoadedUnits takes a transport's cargo from it instead of walking every unit). Copy and assignment are deleted, so
+// no other write compiles.
+class ParentIdField {
+ public:
+  ParentIdField() = default;
+  ParentIdField(const ParentIdField&) = delete;
+  ParentIdField& operator=(const ParentIdField&) = delete;
+  operator uint32_t() const { return v_; }
+
+ private:
+  friend class Sim;
+  uint32_t v_ = 0;
+};
+
 class UnitStateSet {
  public:
   using Names = std::set<std::string, std::less<>>;
@@ -267,6 +283,7 @@ class Unit : public Entity {
   uint8_t terrainType = 0;
   int headState = 0;  // progress of the head command (sim/commands.cpp)
   int headType = 0;   // the head command's type when it was dispatched (CommandType; sim/commands.cpp HeadTaskType)
+  uint32_t headStartTick = 0;  // the beat the head command was dispatched (its task made; sim/commands.cpp StartHead)
   // The command dispatcher's result word (IAiCommandDispatchImpl +0x2c): 0 when it dispatches (0x598fc4) and when a
   // task is made with it as parent (CCommandTask ctor 0x5f095f); a child's end writes its result there through its
   // +0x28 (a patrol's repair: 1 done, else 2, ~CUnitRepairTask 0x5f8f40; its reclaim: 1 when the target is gone,
@@ -302,6 +319,9 @@ class Unit : public Entity {
   // set while the queue is cleared for a new order under which CUnitMoveTask's destructor (0x618700, the table
   // 0x618998) does NOT abort the navigator: a task whose move child is torn down then leaves the move running
   bool clearKeepsMove = false;
+  // the command thread is suspended in its CUnitFormAndMoveTask: set by the task's ctor (0x6194b8, +0x18 = 1), cleared by
+  // any resume (the navigator's event 0x6196db or the formation's at-goal event 0x619770 wake it; Sim::ResumeCommandThread)
+  bool formMoveAsleep = false;
   // the head Move task reserved its spot in the o-grid (CUnitMoveTask +0x92: a factory's rally Move put through
   // PrepareMove, ctor 0x618622); its dtor frees it (0x618891)
   bool moveTaskReserved = false;
@@ -329,7 +349,9 @@ class Unit : public Entity {
   // Factories: commands for the units they build (rally point, patrols): Issue* of move-like
   // commands to a factory land here; a finished unit takes them over.
   std::deque<std::shared_ptr<UnitCommand>> factoryCommands;
-  uint32_t parentId = 0;           // attached to (AttachBoneTo / AttachTo)
+  ParentIdField parentId;          // attached to (AttachBoneTo / AttachTo); written by Sim::SetParentId only
+  bool inAttached = false;         // in Sim::AttachedUnits
+  bool inUnitLists = false;        // between Sim::AddUnitToLists and RemoveUnitFromLists
   uint64_t attachSeq = 0;          // when it took that parent (Sim::NextAttachSeq); only the views read it
   uint32_t scriptBits = 0;         // u+0x498: the toggle buttons' state (sim/script_bits.cpp)
   int64_t toggleCaps = -1;         // u+0x48c: live toggle caps (-1 = not yet read from the blueprint)
@@ -358,6 +380,7 @@ class Unit : public Entity {
   int ogridRect[4] = {0, 0, 0, 0}; // a ground unit's reserved o-grid rect (ReserveOgridRect)
   int parentBone = -1, ownBone = -1;
   float shieldRatio = 0;
+  bool overchargePaused = false;  // Unit:SetOverchargePaused's last value, kept for the unit view (ui request 60)
   // AimMuzzlesAhead's walk of this beat (MOHO64_PAR_AIM): its beat and what it walked from
   uint32_t aimAheadTick = 0xffffffffu, aimAheadPoseVersion = 0;
   Vec3 aimAheadP0;
@@ -379,6 +402,10 @@ class Unit : public Entity {
   uint8_t recon[16] = {};          // per army index: Radar 1, Sonar 2, Omni 4, LOSNow 8, LOSEver 0x10
   bool killCleanup = false;        // killed: weapons and commands go at the next beat
   bool combatGone = false;         // ... and they went
+  bool commandQueueGone = false;   // ... and the command queue object went (Unit::KillCleanup 0x6a8790: unit+0x4b4)
+  // destroyed without a kill: the weapons had their OnDestroy in the destroy queue's drain, but the attacker and its
+  // weapons (their targets, their Lua objects) last until ~Unit deletes them, after the command queue (sim.cpp)
+  bool weaponsHeld = false;
   std::vector<AimController*> aimControllers;
   // The world transform of the unit's pose (CAniPose, set by the Unit constructor and then once per beat by
   // UpdateManipulators 0x63aa80 after the unit's motion): its bones hang on this, not on a transform a script
@@ -456,6 +483,7 @@ class Unit : public Entity {
   // a FAVORSWATER request changes) and its navigator's status (a formation follower holds while its leader thinks).
   bool snapAltFp = false;     // altFootprintNav || altFootprintForced
   int snapNavStatus = 0;      // LandNavStatus
+  bool snapNavGoodPath = false;  // LandNavHasGoodPath
   bool snapAirSteering = false;  // an aircraft's AirMotion::steering
 };
 
@@ -504,6 +532,8 @@ inline SplineView SeenSpline(const Unit* u) {
 class Prop : public Entity {
  public:
   Prop() { typeBits |= kTypeProp; }
+  static void* operator new(size_t n);  // (MOHO64_DEAD_TRAP: pages of its own, sim/write_trap.cpp)
+  static void operator delete(void* p);
   // For PropEvents (sim/sim_view.h): its place in the map file's prop list (-1: made after the start), and what
   // the host was last told of it.
   int mapIndex = -1;
@@ -524,6 +554,7 @@ class Prop : public Entity {
   uint32_t snapSeq = 0;
   int snapCell = -1;
   float snapAt[5] = {0, 0, 0, 0, 0};  // x, y, z, box x, box z
+  uint32_t snapArmies = 0xffffffffu;  // the armies its entry says have seen it (Sim::collectPropsSeen; PropSeenBy)
 };
 
 class ShieldEntity : public Entity {
@@ -556,12 +587,16 @@ class CollisionBeam : public Entity {
   float length = 0;
   bool enabled = true;
   int counter = 0;
+  // Whether its checks are heard by the weapon (ReTargetOnMiss): the attacker's impact listener (+0x270) is hung on
+  // the beam at its FIRST Enable, after the script's OnEnable (EnableCollisionCheck 0x6731f0, flag +0x295; see
+  // l_beam_Enable), and stays for good.
+  bool listening = false;
 };
 
 class Projectile : public Entity {
  public:
   Projectile() { typeBits |= kTypeProjectile; }
-  static void* operator new(size_t n);  // (as Unit's: MOHO64_PAR_WRITETRAP)
+  static void* operator new(size_t n);  // (as Unit's: MOHO64_PAR_WRITETRAP; MOHO64_DEAD_TRAP)
   static void operator delete(void* p);
   Entity* launcher = nullptr;
   Vec3 velocity;  // units per second
@@ -572,12 +607,17 @@ class Projectile : public Entity {
   // at launch, + scaleVel x 0.1 every beat (MotionTick 0x69be40), replaced outright by SetScale / SetDrawScale.
   // For a host that draws (ProjectileView::size); nothing in the simulation goes by it.
   Vec3 drawSize{1, 1, 1};
+  // The bone of its launcher that UnitWeapon:CreateProjectile(muzzle) launched it from, -1 when it was made any
+  // other way (Entity:CreateProjectile, a shell a shell threw). For a host that draws
+  // (ProjectileView::muzzleBone); nothing in the simulation goes by it.
+  int muzzleBone = -1;
   Vec3 prevPos;
   Vec3 prevPosBefore;         // prevPos before its last step (the committed position before the one its step began from)
   uint32_t prevPosTick = 0;   // the beat that step set prevPos in
   Vec3 heldVel;  // its velocity as the beat began (taken before its own step: what another shell leads it by)
   uint32_t steppedTick = 0;  // the beat of its last step (ProjectileStep: once per beat, between the units)
   uint32_t queuedInStepTick = 0;  // the beat its own step queued its Destroy (an impact)
+  bool noMotionTask = false;      // destroyed in its ctor: its motion task was popped, it never steps (CreateProjectile)
   bool warpedInStep = false;      // a script warped it inside its own step's sweep (l_Warp; MotionTick keeps that place)
   float velScale = 1;
   float hitFraction = -1;

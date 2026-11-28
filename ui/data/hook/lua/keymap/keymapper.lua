@@ -16,6 +16,7 @@ RemasterOwnKeys = {
     { key = 'Ctrl-Alt-F12', action = 'remaster_photo' },
     { key = 'Alt-P', action = 'remaster_photo_mode' },
     { key = 'Ctrl-Shift-P', action = 'remaster_palette' },  -- (the command palette; Chris: Ctrl-K stays Self-Destruct)
+    { key = 'Ctrl-F1', action = 'remaster_report_ask' },  -- (Report a Problem; F1 is FAF's key bindings, Ctrl-Alt-F1 its notify customiser, Ctrl-F1 free in its three presets)
     { key = 'Ctrl-T', action = 'remaster_timeline' },  -- (the replay timeline, shown or hidden; only while a replay plays)
     { key = 'Ctrl-Alt-V', action = 'remaster_follow_cam' },  -- (the follow camera; the hotbuild and alternative maps' debug key there)
     { key = 'Y', action = 'remaster_radial_ping' },  -- (the radial ping menu; Chris may pick another)
@@ -34,6 +35,15 @@ for remasterSpot = 1, 9 do
 end
 for remasterSpot = 1, 9 do
     table.insert(RemasterOwnKeys, { key = 'Alt-' .. remasterSpot, action = 'RestoreCameraPosition' .. remasterSpot })
+end
+-- The re-test panel (Chris's pick of 2026-11-09; /moho64ui/lua/retest.lua), only in a program started with --retest:
+-- Ctrl-Shift-R (R for re-test). Free in FAF's three presets and its debug keys, 3839 and 3840 (Ctrl-R is its
+-- "toggle economy", Shift-R and Alt-R its repair / spread attack / reclaim labels, Ctrl-Alt-R the hotbuild preset's
+-- reclaim labels). Without --retest the action does not exist, and a saved key map that holds it from a run with
+-- --retest is read without it (GetUserKeyMap below), so the game's key mapper never meets an action it does not know.
+local remasterRetest = rawget(_G, 'moho64ui_RetestList') and moho64ui_RetestList() and true or false
+if remasterRetest then
+    table.insert(RemasterOwnKeys, { key = 'Ctrl-Shift-R', action = 'remaster_retest' })
 end
 local remasterSeenKey = 'UserKeyMapRemasterActions'
 local remasterHotbuild = { hotbuilding = true, hotbuildingAlternative = true, hotbuildingExtra = true }
@@ -60,6 +70,12 @@ local function RemasterAddOwn(map, seen)
     return map
 end
 
+-- (for the FAF import, ui/data/hook/lua/ui/dialogs/keybindings.lua: a whole map from elsewhere, which never had the own
+-- actions, gets them where their key is free, as a preset does)
+function RemasterAddOwnKeys(map)
+    return RemasterAddOwn(map)
+end
+
 local RemasterGetDefaultKeyMap = GetDefaultKeyMap
 function GetDefaultKeyMap()
     return RemasterAddOwn(RemasterGetDefaultKeyMap())
@@ -69,6 +85,13 @@ local RemasterGetUserKeyMap = GetUserKeyMap
 function GetUserKeyMap()
     local map = RemasterGetUserKeyMap()
     if not map then return nil end
+    if not remasterRetest then  -- (the re-test panel's key from a run with --retest: see RemasterOwnKeys above)
+        local left = {}
+        for key, action in map do
+            if action ~= 'remaster_retest' then left[key] = action end
+        end
+        map = left
+    end
     local seen = {}
     for _, action in RemasterPrefs.GetFromCurrentProfile(remasterSeenKey) or {} do seen[action] = true end
     return RemasterAddOwn(map, seen)

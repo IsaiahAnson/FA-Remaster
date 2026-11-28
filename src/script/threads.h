@@ -38,6 +38,9 @@ class ThreadScheduler {
   // CTaskEvent::EventSetSignaled 0x406d90: event `o` has just been signalled; the threads waiting on it go to the
   // end of the run order now (see threads.cpp).
   void Signal(const ScriptObject* o);
+  // ~CTaskEvent 0x406c70: event `o` is deleted; every thread still waiting on it (on its waiter list: not signalled
+  // since it began to wait) is destroyed with it (0x406cd0: 0x409190 pops and deletes the thread's tasks).
+  void KillWaitersOn(const ScriptObject* o);
   void PushCurrent(lua_State* L);        // the running thread object, or nil
   lua_State* Current() const { return current_ ? current_->co : nullptr; }
   size_t Count() const { return threads_.size(); }
@@ -59,6 +62,7 @@ class ThreadScheduler {
     void** waitBox = nullptr;  // the event's `_c_object` box, while ObjectRebinds() is waitEpoch (WaitObject)
     uint32_t waitEpoch = 0;
     bool inWaiters = false;   // listed in waiters_
+    bool woken = false;       // its event's signal has put it at the run order's end; it tests the event at its turn
     int profSource = -1;      // MOHO64_PROFILE: the Lua timer's source for this thread (core/profile.h)
     const std::string* profLabel = nullptr;  // MOHO64_PROFILE_HITCH: its function's file:line, for the beat breakdown
     const void* traceZone = nullptr;  // the profiler build (core/trace.h): its resumes' zone, named by its function

@@ -58,8 +58,15 @@ table.insert(globalOpts, 4, {
     help = "What lies round the map, where no unit can go",
     key = 'RemasterMapEdge',
     values = {
-        { text = "No Machinery", help = "The land and sea go on past the map's edge, greyed out where units cannot go", key = 'beyond' },
+        -- (Chris, 2026-11-10: "On by default", the renderer's request 71 A: the land sculpted for the map past its edges
+        -- (its request 62) is what No Machinery shows on a map that brings one; a map without one is laid out again
+        -- mirrored, as before. The key stays 'beyond', so what a profile, a preset or a replay kept as 'beyond' shows
+        -- it too; the choice 'surround' of 2026-11-09 is gone: a profile that kept it is given this default by the
+        -- lobby (its key is no longer one of the values), and the program reads it as 'beyond'.)
+        { text = "No Machinery", help = "The land goes on past the map's edge: the map's own sculpted land on maps that bring it (Seton's Clutch Remastered), other maps laid out again mirrored; greyed out where units cannot go", key = 'beyond' },
         { text = "Machinery", help = "The frame of machinery round the map, as in the original game", key = 'frame' },
+        -- (the earlier look of No Machinery, kept as a choice: the map laid out again mirrored on every map)
+        { text = "Mirrored Map", help = "The map laid out again mirrored past its edge on every map, the earlier look of No Machinery", key = 'mirror' },
     },
 })
 
@@ -74,5 +81,21 @@ table.insert(globalOpts, {
     values = {
         { text = "Remastered", help = "FA Remastered's own order, made to use many processor cores (new games)", key = 'parallel' },
         { text = "Original", help = "The original game's order, one core at a time", key = 'original' },
+    },
+})
+
+-- Watch after Defeat (ours; Chris's pick of 2026-11-09): when the player's army is defeated and the game goes on (an
+-- allied AI still fights, or the others fight each other), the view goes free over the whole map by itself, where
+-- observing is allowed (FAF's lobby allows it in every single-player game). The original changes nothing by itself:
+-- the player sees his dead army's fog until he clicks an army's name in the score list; that is Off. The interface
+-- does it (ui/data/hook/lua/ui/game/gameresult.lua); the simulation is the same either way.
+table.insert(globalOpts, {
+    default = 1,
+    label = "Watch after Defeat",
+    help = "What your view does when your army is defeated and the game goes on",
+    key = 'RemasterWatchAfterDefeat',
+    values = {
+        { text = "On", help = "Your view goes free over the whole map by itself; a click on an army's name in the score list shows that army's view", key = 'on' },
+        { text = "Off", help = "As in the original game: the view stays your defeated army's until you click an army's name in the score list", key = 'off' },
     },
 })

@@ -45,10 +45,13 @@ int TargetPointBone(Sim& sim, Entity* e);  // the same draw, as the bone of the 
 struct AiTarget;
 int ShotEvent(Sim& sim, int impactType, const AiTarget& target, const Entity* hit, bool shell);
 void WeaponImpactEvent(Sim& sim, class UnitWeapon* w, int event);
-// The direction a standing unit turns its body to for a weapon slaved to the body (false: none).
-bool SlavedFaceVector(Sim& sim, Unit* u, Vec3* dir);
-// Every unit's combat data, read from its blueprint in Lua at the first use: on the sim's thread, before the pool's phases use it.
-void PrefetchCombatData(const std::vector<Unit*>& units);
+// CalcMoveCommon's face point for a weapon slaved to the body, made once a beat before the move (false: none), and
+// the no-point branch's AI.AttackAngle turn of it (false: no attack angle, the point unchanged).
+bool SlavedFacePoint(Sim& sim, Unit* u, Vec3* T);
+bool SlavedAttackAnglePoint(Sim& sim, Unit* u, Vec3* T);
+// Every unit's combat data (its blueprint's, read in Lua at the unit's first need) made now, serially, for a stage
+// whose turns run on the worker pool and may read it (parallel order's entity pass: SlavedFacePoint's AI.AttackAngle)
+void MakeCombatData(const std::vector<Unit*>& units);
 
 // Weapon blueprint values the engine reads (RUnitBlueprintWeapon), cached per blueprint table.
 struct WeaponBp {
@@ -178,8 +181,10 @@ class SlaveManipulator : public ScriptObject {
   Quat cur;                         // +0x84: the rotation given to the destination bone
   Quat srcLocal;                    // the source's local rotation in the pose that is being replaced
   bool enabled = true, alive = true;
+  bool signalled = false;           // +4 (CTaskEvent): each move sets it: at the source's rotation, or still turning
   int precedence = 0;
   uint32_t seq = 0;
+  int EventState() const override { return signalled ? 1 : 0; }
 };
 
 // CCollisionManipulator (CreateCollisionDetector 0x638020, ManipulatorUpdate 0x637c90): watches bones of a unit
@@ -337,6 +342,9 @@ void WeaponsStageDebug(Sim& sim);                                     // (MOHO64
 void WeaponsTickUnits(Sim& sim, const std::vector<Unit*>& units);  // one army's attacker stage
 // A unit leaves the world.
 void ReleaseUnitCombat(Sim& sim, Unit* u);
+// ~Unit deletes the attacker and its weapons (0x6a6c6b), after the command queue: the weapons a unit destroyed without
+// a kill kept from the drain (Unit::weaponsHeld) lose their targets and their Lua objects.
+void ReleaseUnitWeapons(Sim& sim, Unit* u);
 // The unit is deleted (EntityDb::Purge, after the destroy queue): ~Unit deletes its CAniActor (0x6a714c ->
 // ~CAniActor 0x63a930), and with it every manipulator on the actor; each one's Lua table loses its object then.
 void EndUnitManipulators(Unit* u);
@@ -344,7 +352,14 @@ void EndUnitManipulators(Unit* u);
 // Attack commands (CUnitAttackTargetTask), run as the unit's command task.
 BuildTask* StartAttackTask(Sim& sim, Unit* u, const UnitCommand& c);
 float GuardScanRadiusOf(Unit* u);
-Unit* GuardBestEnemy(Sim& sim, Unit* u);
+// The unit's blueprint in PATROLHELPER / COMMAND / SACU_BEHAVIOR, from its combat data (filled once per blueprint, as
+// COMMAND / BENIGN / STRUCTURE are): the patrol's reclaim helper asks them at every scan (commands.cpp
+// PatrolReclaimTarget), and BpInCategory looks the name up in a map keyed by string each time.
+// MOHO64_CATCACHE_CHECK=1 asks BpInCategory too at every call and stops on a difference.
+bool PatrolHelperOf(Unit* u);
+bool CommandOrSacuOf(Unit* u);
+// (viaBlip / pastDeath / fakeId: the enemy found is that unit's recon blip, as the acquire's FindBestEnemy gives it)
+Unit* GuardBestEnemy(Sim& sim, Unit* u, bool* viaBlip, bool* pastDeath, uint32_t* fakeId);
 // The patrol's search box (an OBB in xz: centre, unit direction along the leg, half extents across / along).
 struct PatrolBox {
   float cx = 0, cz = 0, dx = 0, dz = 1, side = 0, along = 0;
@@ -353,7 +368,7 @@ struct PatrolBox {
 // CUnitPatrolTask::FindTarget 0x61b710: the primary weapon's best enemy among the cached blips that touch the
 // box, within GuardScanRadius.
 Unit* PatrolFindTarget(Sim& sim, Unit* u, const PatrolBox& box);
-BuildTask* MakeAttackTaskOn(Sim& sim, Unit* u, Entity* e);
+BuildTask* MakeAttackTaskOn(Sim& sim, Unit* u, Entity* e, bool viaBlip = false, bool pastDeath = false, uint32_t fakeId = 0);
 // What the attack task's attacker-event listener (0x5f3ee0) wrote through the task's +0x28 into its parent's result
 // word (the dispatcher's +0x2c for a head attack and for a patrol's child): 1 (event 8), 2 (events 2, 3, 4, 5, 7 by
 // the unit's mobility), 0 when no event wrote (the CCommandTask ctor 0x5f095f cleared it).
@@ -416,7 +431,13 @@ void AnimatorStep(Sim& sim, Unit* u, ScriptObject* a);
 void AnimatorsUpdate(Sim& sim, Unit* u);
 // CUnitCommand::GetPosition 0x6e8a30's point without a formation (the target point of a unit target)
 Vec3 CommandPosGun(Sim& sim, const UnitCommand& c);
+// The same, false where GetTargetPosGun 0x5e2a90 gives the invalid vector (an entity target whose entity is gone: the
+// static NaN at 0x10c7aa4); CommandPosGun answers the order's own point there.
+bool CommandPosGunValid(Sim& sim, const UnitCommand& c, Vec3* out);
 void AnimTick(Sim& sim);
+// Sim::ProcessDestroyQueue, before the purged entities are deleted (Sim::FreeDead): an animator on a purged entity
+// that is no unit lets go of it and ends, as the next AnimTick would have ended it (by reading the entity).
+void AnimatorsDropPurged(Sim& sim);
 void ReleaseAnimators(Sim& sim);
 void RegisterAnimBindings(lua_State* L);
 

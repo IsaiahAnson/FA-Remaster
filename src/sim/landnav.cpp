@@ -526,6 +526,17 @@ void PathQueue(Sim& sim, PathTraveler* t) {
 }
 void PathCancel(Sim& sim, PathTraveler* t) {
   HPathTables& T = Tables(sim);
+  // The cancel also empties the finder's list of recent start boxes (+0x68): ResetPathState 0x5ad9c0 unlinks the
+  // finder (0x5ad9e4..0x5ada03) and calls the list clear 0x5aaf60 (0x5ada05..0x5ada08) whether or not a search was
+  // pending; the finder's own cancel 0x5aa550 does the same (0x5aa573..0x5aa576). So a new goal (SetGoal), an idle
+  // navigator (MakeIdle) or an emptied continuation starts the next continuations' "interesting" area afresh, and a
+  // waiting follower's RequestPath (no QueueSearch, so no clear there) after a new goal has none. Seen: FAF 3840 pro
+  // replay 4v4_setons_1 6125, army 1's 0x100038: its mode-3 continuation at 3843 (goal set at 3831, a waiting
+  // follower's request at 3832) still had the start boxes of its 3571 and 3617 continuations in ours, searched level
+  // 0 around them and spliced 38 cells (24 left at 3977, the original's 12); 2v2_3 7586, army 2's 0x2000be: ours' old
+  // boxes made level-0 steps down to (348,448), the original's route left at (352,456). (The traveler's own field:
+  // set at once, as the search's other inputs.)
+  t->boxes.clear();
   if (tl_navTurn && sim.DeferringScripts()) return sim.DeferAction([&T, t] { T.Cancel(t); });
   T.Cancel(t);
 }
@@ -686,6 +697,7 @@ void ResetPathState(Sim& sim, Unit* u, LandNav& n) {
   // splice) and the waypoint had 1.)
   n.state = 0;
   n.wait = 0;
+  n.adjacent = false;  // (0x5ada10: +0x96, the 'target was adjacent' flag of the periodic re-check)
   // 0x5ad9c0: the target is the cell the unit stood in at its last Execute (+0x28 := +0x24)
   n.target = n.cur;
   n.hasTarget = true;
@@ -729,6 +741,7 @@ void RequestContinuation(Sim& sim, Unit* u, LandNav& n, int mode) {
   n.fits = Fits(sim, u, n.cur) && UnitClearTo(sim, u, n, n.cur);
   if (u->unitStates.Has(US("Attacking"))) mode = 3;
   if (mode == 3) n.attackVariant = true;
+  n.adjacent = false;  // (0x5aedef: +0x96 cleared with the request; FollowSlot leaves it, see there)
   n.pf.mode = mode;
   n.pf.anchor = n.cur;
   int g[4] = {n.path[0].x, n.path[0].z, n.path[0].x + 1, n.path[0].z + 1};
@@ -992,7 +1005,13 @@ int FollowSlot(Sim& sim, Unit* u, LandNav& n) {
     n.following = true;
     n.lastFollow = p;
     n.state = 6;
-    n.adjacent = Manhattan(n.cur, n.target) <= 1;
+    // (0x5ae8b5..0x5ae936 write +0x6c, the target +0x28, +0x92, +0x84 and the state; not +0x96, the 'target was
+    // adjacent' flag of the periodic re-check, which keeps what the last SetTargetPoint gave it until ResetPathState,
+    // RequestPath or RequestContinuationPath clears it. Seen: FAF 3840 pro replay 2v2_5 6108, army 1's naval
+    // 0x100002 in a GrowthFormation move: its TryAdvance of 6095 took the path's goal corner (587,910) from
+    // (587,911), adjacent; from then on the original's 13-beat look-ahead toward its far slot is skipped and it
+    // follows the slot (max speed 6, speed-through 1 at 6108); ours had cleared the flag when it took the slot
+    // again, so the look-ahead failed over the shallows at 6108 and it turned back for (587,910).)
     if (n.path.size() > 1) n.path = {PathCell{n.goal[0], n.goal[1]}};
     return 1;
   }
@@ -1253,15 +1272,31 @@ bool UnitFitsAt(Sim& sim, const Unit* u, float x, float z) {
 // Seen: FAF 3840 pro replay 6v6_2 6722, army 5's Salem 0x500067 (urs0201: AltFootprint water only, forced by its
 // script at 6721) leaves its naval factory for the rally cell (855,573): the original keeps that cell and drives
 // straight out; ours found the cell unfit for the water-only footprint, took (851,569) and turned at once.
+//
+// A structure under the footprint makes the place unfit WHATEVER the footprint's IgnoreStructures flag: 0x720d90's
+// mobile branch (0x720e5e..0x720eba) takes Land + Seabed off the caps OCCUPY_Check 0x5652e0 gave (its mobile path,
+// OCCUPY_MobileCheck 0x564ab0: the terrain's) where the land grid (ogrid+0x38, GetRectOr 0x8d8460) holds a cell of
+// the blueprint footprint's rect, and Water where the water grid (+0x48) does; it has no test of the flag, which
+// only OCCUPY_FootprintFits 0x7209e0 reads (0x720a2b: test byte ptr [fp + 3], 1), the path search's and Reach's fit.
+// So a unit that drives over structures (Amphibious6x6, Amphibious3x3, Vehicle5x5) is still never SENT onto one:
+// its 1x1 goal moves to the first free ring place. Seen (weapons range, scene uefland, R0 appr, 3377 on): the
+// Fatboy MkII uelb0401 (no Footprint of its own: Amphibious6x6) attacks a T1 power generator at (251, 404); its
+// attack task's later goals are the generator's place, cell (248,401). The original's waypoints (from its headings)
+// are (243,393) at 3405 / 3446 and (242,394) at 3451: the end of a path to (242,395), the first ring candidate
+// (-6, -6); ours kept (248,401) and went by (244,400), (245,401).
+static bool FreeSpotGridFits(const PathGrid* g, int x, int z) {
+  if (!g) return true;
+  return FitsCaps(g->Caps(x, z), false, g->BlockedLand(x, z), g->BlockedWater(x, z)) != 0;
+}
 static bool FreeSpotFits(Sim& sim, const Unit* u, const PathCell& c) {
-  if (!(u->altFootprintNav || u->altFootprintForced)) return Fits(sim, u, c);
+  if (!(u->altFootprintNav || u->altFootprintForced)) return FreeSpotGridFits(Grid(sim, u), c.x, c.z);
   const MotionBlueprint& b = Bp(u);
   if (tl_navDry && b.gridOwner != &sim.navigation()) throw NavDryStop{};
   const PathGrid* g = FootprintGrid(sim, b);
   if (!g) return true;
   const float x = c.x + SX(u) * 0.5f, z = c.z + SZ(u) * 0.5f;
   const float bx = x - std::max<int>(1, b.footprint.sizeX) * 0.5f, bz = z - std::max<int>(1, b.footprint.sizeZ) * 0.5f;
-  return g->Passable(static_cast<int>(std::nearbyint(bx)), static_cast<int>(std::nearbyint(bz)));
+  return FreeSpotGridFits(g, static_cast<int>(std::nearbyint(bx)), static_cast<int>(std::nearbyint(bz)));
 }
 
 // The rings of the free-spot search 0x62b200 around a cell that does not fit: square rings stepping by the
@@ -1411,6 +1446,17 @@ void LandNavStop(Sim& sim, Unit* u) {
   n->active = false;
   n->hasTarget = false;
   u->unitStates.Erase(US("PathFinding"));
+}
+
+// Unit::KillCleanup 0x6a8790 deletes the navigator (0x6a8804..0x6a881a), and with it its CAiPathFinder, whose dtor
+// 0x5aa000 unlinks the finder from the army's path queue (the node +4, 0x5aa038..0x5aa051, and +0xc): a killed unit's
+// waiting search is never begun. (The unit's PathFinding state stays: the original's dead units keep it.) Seen: FAF
+// 3840 pro replay 1v1_4, army 0x1's xsl0105 0x1000fe, given a goal at 12391 and killed at 12392 with its search queued
+// behind the army's backlog of failed searches: probe P5D6 shows the original's queue going on without it at 12399;
+// ours began it (8 work units), and the backlog's phase moved: 0x100053's continuation came a beat early (12434).
+void LandNavGone(Sim& sim, Unit* u) {
+  LandNav* n = Nav(u);
+  if (n) PathCancel(sim, &n->pf);
 }
 
 void LandNavSetSpeedThrough(Unit* u, bool on) {
@@ -1569,19 +1615,34 @@ void LandNavStageBegin(Sim& sim) {
 static void LandNavTickParallel(Sim& sim, const std::vector<Unit*>& all) {
   (void)Tables(sim);
   AirTiersReady(sim);
-  for (Unit* u : all) {
-    if (u->motion.bp) {
-      FootprintGrid(sim, *u->motion.bp);
-      if (!u->motion.bp->altFootprint.name.empty()) AltFootprintGrid(sim, *u->motion.bp);
+  // (2026-11-13: the per-unit snapshot on the worker pool, the spline's with it (SteeringSnapshotUnit). A unit's part
+  // reads that unit and its blueprint, writes that unit only. The footprint grids a blueprint still lacks (a shared
+  // cache, made at its first read) are made afterwards on the sim's thread, by the same units in the same order as the
+  // one loop made them: nothing the parts copy depends on them.)
+  const size_t n = all.size();
+  std::vector<uint8_t> needGrid(n, 0);
+  const void* navp = &sim.navigation();
+  sim.workers().ParallelFor("navigators snapshot", n, 256, [&](size_t b, size_t e, int) {
+    for (size_t i = b; i < e; ++i) {
+      Unit* u = all[i];
+      if (const MotionBlueprint* bp = u->motion.bp)
+        needGrid[i] = bp->gridOwner != navp || (!bp->altFootprint.name.empty() && bp->altGridOwner != navp);
+      u->snapLayer = u->layer;
+      u->snapStates = u->unitStates.Bits();
+      u->snapForm = u->form;
+      u->snapAltFp = u->altFootprintNav || u->altFootprintForced;
+      u->snapNavStatus = LandNavStatus(u);
+      u->snapNavGoodPath = LandNavHasGoodPath(u);
+      u->snapAirSteering = u->motion.air && u->motion.air->steering;
+      SteeringSnapshotUnit(u);
     }
-    u->snapLayer = u->layer;
-    u->snapStates = u->unitStates.Bits();
-    u->snapForm = u->form;
-    u->snapAltFp = u->altFootprintNav || u->altFootprintForced;
-    u->snapNavStatus = LandNavStatus(u);
-    u->snapAirSteering = u->motion.air && u->motion.air->steering;
-  }
-  SteeringSnapshot(all);
+  });
+  for (size_t i = 0; i < n; ++i)
+    if (needGrid[i]) {
+      const MotionBlueprint& bp = *all[i]->motion.bp;
+      FootprintGrid(sim, bp);
+      if (!bp.altFootprint.name.empty()) AltFootprintGrid(sim, bp);
+    }
   sim.EnsureUnitGrid();
   std::optional<wtrap::Phase> trap;  // (MOHO64_PAR_WRITETRAP: the turns; the snapshot before and the commit after are serial)
   if (wtrap::On()) trap.emplace(sim.tick(), "navigators");
@@ -1745,6 +1806,16 @@ bool LandNavGoal(const Unit* u, Vec3* out) {
   *out = WorldOf(*Sim::From(u->luaState()), u, PathCell{n->goal[0], n->goal[1]});
   return true;
 }
+int LandNavPathState(const Unit* u) {
+  const LandNav* n = u->motion.nav.get();
+  return n ? n->state : 0;
+}
+
+bool LandNavHasGoodPath(const Unit* u) {
+  const LandNav* n = u->motion.nav.get();
+  return n && n->state == 5;  // (0x5a3eb0..0x5a3eb9: [nav+0x68]+0xc == 5; the status +0x54 is not read)
+}
+
 int LandNavStatus(const Unit* u) {
   const LandNav* n = u->motion.nav.get();
   if (!n || !n->active) return 0;

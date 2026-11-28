@@ -83,6 +83,7 @@ void LandNavBackground(Sim& sim);
 void LandNavSetGoalRect(Sim& sim, Unit* u, int x0, int z0, int x1, int z1, bool speedThrough);
 // The unit's move is aborted: the navigator forgets its goal (no event).
 void LandNavStop(Sim& sim, Unit* u);
+void LandNavGone(Sim& sim, Unit* u);  // KillCleanup deleted the navigator: its waiting search leaves the queue
 void LandNavSetSpeedThrough(Unit* u, bool on);
 // Per tick, the navigators' stages. CArmyImpl::OnTick 0x6ffd70 runs each army's brain stages in turn, army by army
 // (0x6ffe83..0x6ffe9f: navigators brain+0xa8, steering +0xac, attackers +0xb0), so an army's navigators come after
@@ -98,6 +99,10 @@ bool LandNavActive(const Unit* u);
 bool LandNavTarget(const Unit* u, Vec3* out);
 bool LandNavGoal(const Unit* u, Vec3* out);
 int LandNavStatus(const Unit* u);
+// CAiNavigatorLand::HasGoodPath 0x5a3eb0: the path navigator (+0x68) is in state 5 (following its path)
+bool LandNavHasGoodPath(const Unit* u);
+// The path navigator's state (+0xc; 0 without a navigator)
+int LandNavPathState(const Unit* u);
 // Structures changed occupancy in cells [x0, x1) x [z0, z1).
 void LandNavDirty(Sim& sim, int x0, int z0, int x1, int z1);
 // Before the occupancy (cells [x0, x1) x [z0, z1)) or the heights (vertices [vx0, vx1] x [vz0, vz1]) change: the

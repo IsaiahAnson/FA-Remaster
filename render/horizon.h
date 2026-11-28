@@ -46,6 +46,8 @@ class Horizon {
     float rain = 0, snow = 0;  // what falls (0..1)
     float fog = 0, wet = 0;    // how thick the air is, how wet the ground (0..1)
     float mist = 0;            // the mist on low ground this frame (World::mistNow)
+    float haze = 1;            // [hazeamt] the player's amount of haze (World::hazeMist): the standing fog banks by it
+    float fallIn = 1;          // how much of a falling light there is (SkyLight::fallIn): the clouds' shadows carried by it
     float cloudCover = 0.3f;
     bool cold = false;         // a cold climate
     uint32_t seed = 1;         // the weather's seed (World::weatherSeed)
@@ -68,12 +70,21 @@ class Horizon {
   bool ice = true, fog = true, showers = true, shadows = true;
   // The look (the viewer's --horizon-look name=value,...: Set).
   float floeSize = 16;        // the large floes' cells (world units across)
+  // [snowsur] How far out the floes begin at least (world units; 0: a few units out, as before). The world sets it for a
+  // map with a sculpted surround (World::surroundIceFrom): beside the map the sea past the edge is then open as the
+  // map's own winter sea is, and the floes and the pack ice lie far out, where the land beyond is lost in the haze.
+  float iceFrom = 0;
   float iceDrift = 0.08f;     // how fast the ice drifts with the wind (world units a second)
   float fogHeight = 14;       // how high a bank's middle stands over the water (world units)
   float fogThickness = 1;     // what the banks' density is multiplied by
   float showerSpeed = 1.2f;   // how fast the showers pass (world units a second)
+  // [veils] (the map scan of 2026-11-11: "smoke columns on the horizon") How much the showers are broad veils hanging
+  // from the clouds, wider than they are high, thin, and in snow of the haze's own tone, so that they hide what stands
+  // behind them; 0: the narrow columns they were, some forty units across and grey, which from the map read as plumes
+  // of smoke standing on the horizon. Set's "veil".
+  float showerVeil = 1;
   float shadowCarry = 0.4f;   // how much of the clouds' shadow is carried over the far sea where its own shading is lost
-  // Sets those named in a list "floe=11,fog=1,..." (floe, drift, fogheight, fog, showerspeed, shadow); false and why.
+  // Sets those named in a list "floe=11,fog=1,..." (floe, drift, fogheight, fog, showerspeed, shadow, veil); false and why.
   bool Set(const std::string& list, std::string* why);
 
   // Of the frame last begun, for the viewer to print: how much ice, fog and how many showers and icebergs.

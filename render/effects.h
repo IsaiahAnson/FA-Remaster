@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_set>
 #include <unordered_map>
@@ -47,6 +48,24 @@ class Effects {
 
   // Events in the order the simulation made them.
   void Queue(std::vector<FrameEffectEvent>&& events);
+  // [heldworld] The same while the world is not shown (WorldPicture::SetWorldShown off: the interface's jump back in a
+  // replay holds its last picture while the game played again runs ahead behind it, and the game's ren_Oblivion blacks the
+  // world out under a cinematic). No frame is prepared then, so nothing can take effect; but the simulation says each thing
+  // once, and what lasts must not be lost with what is of the moment (review of 2026-11-09, effects 3: after a jump back
+  // every structure built on the way stood without its pad, units without their running emitters and their beams, and an
+  // effect ended during a hold stayed for good). Kept, in the order they came, and queued before anything else the moment
+  // the world is shown again (the next Queue or Update):
+  //   a Create of what hangs on something, lies for good or for a time, or is still playing: emitters on an entity or at a
+  //     place, trails, beams, marks on the ground (a mark for a time until that has run out, an emitter with an end until
+  //     it would have nothing left to show: an explosion under way when the world is shown again is there, one long over
+  //     is not);
+  //   the last Call of each kind on such a one, or on an effect alive from before;
+  //   a Destroy of an effect alive from before. One made and destroyed within the hold goes with all that was said of it.
+  // Let go of, as before: flashes of light and the prints under feet and treads (a print is laid where its bone is at the
+  // moment, which no later frame has). `tick`: the moment the picture is asked for, the game's clock in beats, where the
+  // host gives one (a host that holds the picture may ask for moment 0: then all but the newest two beats' events count as
+  // past). Events of beats not yet reached are kept untouched, and queued after the others when the world is shown.
+  void QueueHeld(std::vector<FrameEffectEvent>&& events, double tick);
   // Lets every event up to `tick` take effect, moves what hangs on something to where that is in
   // `frame`, and lists this frame's beams. Call before Particles::Update and Ribbons::Update, whose
   // clock must be tick / 10 seconds.
@@ -58,10 +77,26 @@ class Effects {
   void Clear();
   // Where emitters that stay where they were made were moved out to since the last call (OffsetEmitter:
   // a shield's hit effects are made at its centre and moved out to where it was struck).
-  void TakeHits(std::vector<Vec3>* out) {
+  // [stephit] `entity`: what the emitter was made on (a shield's hit effects on the shield's own impact entity, never
+  // on a unit; a walking unit's footfall dust on the unit itself, moved out to its foot the same way).
+  struct MovedOut {
+    Vec3 at;
+    uint32_t entity = 0xffffffff;
+  };
+  void TakeHits(std::vector<MovedOut>* out) {
     out->swap(hits_);
     hits_.clear();
   }
+  // [devicelost] What the scripts made that still lasts, as the events that made it, for a world made anew after the
+  // graphics device was lost (World::Keep; the simulation says each thing once and cannot say it again): every effect
+  // that hangs on something still there (a unit's running emitters, its beams, an adjacency's links, a shot's trail) with
+  // the calls that changed it (the last of each kind), every mark laid on the ground for good (the pads under buildings,
+  // the deposits' marks) and every mark laid for a time that has not run out (scorches, craters), and the events not yet
+  // due. Queue them on the new world's effects. The hanging effects begin at `tick` (an emitter started "then" would
+  // throw out at once all it should have thrown since); the marks keep their own beat, so they fade and go when they
+  // would have. Not kept: what was made at a place and plays out there (an explosion's emitters under way), the prints
+  // under feet and treads, flashes of light. Reads this object alone: also right when the device is lost.
+  void Keep(std::vector<FrameEffectEvent>* out, uint32_t tick) const;
   // Does one of the game's own effects hang on that entity (so that no stand-in is needed for it)?
   bool OnEntity(uint32_t entity) const { return hanging_.count(entity) != 0; }
 
@@ -73,6 +108,12 @@ class Effects {
   // [scars] Whether an entity is a prop (a tree, a rock, a wreck: the world's scenery, standing or about to go): a flash
   // made on one is no explosion (Explosion). None: not known.
   std::function<bool(uint32_t)> isProp;
+  // [fogbeam] Does the army the picture is for see that place now (the world's sight; true where there is no fog of war)?
+  // Asked each frame for a beam or a trail that hangs on a thing in none of the frame's lists (Update), which no list can
+  // answer for. None: such a one stays as it was made (by the place's answer then, the event's `seen`), as an emitter on
+  // such a thing always does.
+  std::function<bool(Vec3)> seenAt;
+  int unlistedHidden = 0;  // [fogbeam] (this frame: effects on a thing in no list not shown because the army does not see the place)
   // [whitecaps] Where a unit is drawn, when the picture moves it from the game's place (a ship riding the lifted waves:
   // ocean.h, World::RideWaves): given the unit (its blueprint's name, the frame's unit, its model) and the game's place and
   // turn, those it is drawn at (true), so that what hangs on its bones (its bow spray, its wake's emitters) follows the hull
@@ -96,6 +137,23 @@ class Effects {
   int notShown = 0;    // events for kinds of effect that are not drawn yet (decals of kinds other than albedo and normals, anything new)
   float cpuMs = 0;     // Update on the processor, averaged over the last frames
   bool verbose = false;  // says each kind of light flash and decal once, as it first appears
+  // [warpin] (World::warpInColours, the modern look with the remastered effects) the light flashes a warp-in's or a
+  // teleport's own effect throws (UnitTeleport01..03's scripts: CreateLightParticleIntel with a ramp's name, which no
+  // emitter's folder reaches) take the army's faction's ramp where the visuals track has made one beside her warp-in
+  // textures, /remastered/textures/particles/warpin/<faction>_<ramp>.dds (her section 119, ask 3: ramp_blue_13 for the
+  // Aeon, the Cybran and the Seraphim; the UEF keeps the game's blue). The light and the glow on the ground both.
+  bool warpInColours = false;
+  // [stalelast] An emitter left at a place that the picture's clock has jumped more than ten seconds past is still
+  // started when its blueprint has not run out (Update's stale rule: endless ones, and long ones with time left);
+  // false: every such one is dropped, as before. `staleKept`: how many were kept so (for the check).
+  bool keepLastingStale = true;
+  // [unitfx] An emitter made on or at a unit is played as that unit has it where the visuals track made one
+  // (effects/emitters/by_unit/<unit>/<name>, ModelCache::EmitterByUnit); false: never, as before. `unitEmittersPlayed`:
+  // how many were (for the check).
+  bool unitEmitters = true;
+  int unitEmittersPlayed = 0;
+  int staleKept = 0;
+  int warpInFlashes = 0;  // (how many took a faction's ramp: for the check)
 
  private:
   enum class Kind { Emitter, Trail, Beam, TextureBeam };
@@ -124,10 +182,16 @@ class Effects {
     Vec3 glowColor;
     std::string faction;       // beams and trails: whose blueprint they play (FactionOf)
     bool buildBeam = false;    // (buildfx) a build beam (BuildEffects::IsBuildBeam)
+    bool unlistedUnseen = false;  // [fogbeam] made on an entity in no list where the army did not see (hidden while so)
+    bool unlisted = false;        // [fogbeam] made on an entity in no list, and it has been in none since (Update asks seenAt)
     bool original = false;     // (buildfx) made in the original effects' look whatever the world's (the stand's right side)
     float beamLength = -1e30f, beamThickness = -1e30f;  // (unitsfx) what SetBeamParam set (below -1e29: not set; exhausts.h)
+    // [devicelost] (Keep) the event that made it and the calls that changed it since, the last of each kind (the events
+    // themselves, moved here when they had taken effect: nothing is copied); empty for one that hangs on nothing
+    std::vector<FrameEffectEvent> made;
   };
   void Apply(const FrameEffectEvent& event, const Frame& frame);
+  void Remember(FrameEffectEvent&& event);  // [devicelost] (an event that has taken effect, kept where it made something lasting)
   void End(uint32_t id);
   // Where an entity's bone is in the frame. False when the entity is not in it.
   // `model`: where the unit's model is remembered between calls (may be null).
@@ -164,9 +228,24 @@ class Effects {
   Lights* lights_;
   ModelCache* models_;
   std::deque<FrameEffectEvent> pending_;
+  // [heldworld] (QueueHeld) what is kept while the world is not shown, by the order it came; and each effect's events
+  // among them, by the effect's number (the Create that made it, where it was made in the hold, and the calls on it)
+  std::map<uint64_t, FrameEffectEvent> held_;
+  std::unordered_map<uint32_t, std::vector<uint64_t>> heldOf_;
+  std::deque<FrameEffectEvent> heldLater_;  // (those of beats the hold has not reached yet, as they came)
+  uint64_t heldNext_ = 0;
+  size_t heldSwept_ = 0;  // (how many were kept after the last sweep)
+  double heldNow_ = 0;    // (the moment the hold has reached, in beats)
+  void Hold(FrameEffectEvent&& event);  // (one event whose beat has come)
+  void SweepHeld();       // (those that have run out let go of)
+  void ReleaseHeld();     // (the world is shown again: all of them into pending_)
   std::unordered_map<uint32_t, Effect> effects_;
   // the decals a script laid for good, by the effect's number: taken away when it destroys them
   std::unordered_map<uint32_t, uint32_t> decalOf_;
+  // [devicelost] (Keep) the events that laid them; and those that laid marks for a time (in the order laid; the ones
+  // run out dropped from the front now and then)
+  std::unordered_map<uint32_t, FrameEffectEvent> decalMade_;
+  std::deque<FrameEffectEvent> timedMade_;
   std::unordered_map<std::string, int> said_;
   std::unordered_map<uint32_t, int> hanging_;  // entity -> how many effects hang on it
   // this frame: what the glowing things on each shot come to (the shot's place in the frame's list ->
@@ -180,7 +259,7 @@ class Effects {
   std::unordered_set<uint64_t> shotCells_;  // squares of ground that have a shot's light this frame
   std::unordered_map<uint32_t, uint32_t> projectileAt_, beamAt_, entityAt_;  // this frame: entity id -> index in the frame's lists
   std::vector<std::string> armyFactions_;  // ArmyFaction's, for the beat armyFactionsTick_
-  std::vector<Vec3> hits_;                 // TakeHits
+  std::vector<MovedOut> hits_;             // TakeHits
   uint32_t armyFactionsTick_ = 0xffffffffu;
 };
 

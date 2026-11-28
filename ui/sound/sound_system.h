@@ -67,6 +67,10 @@ class SoundSystem {
   bool SetVolume(const std::string& category, float volume);
   bool GetVolume(const std::string& category, float* volume) const;
   bool Pause(const std::string& category, bool pause);
+  // Every category's pause mark off; how many were on. A session's end calls it: FAF's scripts pause "World",
+  // "Music" and "VO" with the game (gamemain.lua OnPause) and resume them only from OnResume, which a game left
+  // while paused never reaches, so the menu's music and the next game stayed silent (the review of 2026-11-09).
+  int ResumeAll();
   const std::vector<Category>& categories() const { return categories_; }
 
   // --- the world's sounds: what the simulation's scripts play at a place ---
@@ -92,7 +96,22 @@ class SoundSystem {
     for (const auto& entry : loops_) ids.push_back(entry.first);  // (a std::map: in order already)
     return ids;
   }
+  // The check for running sounds left behind (GameSession::CheckLoopEntities, every tenth beat): how many of the
+  // running sounds here belong to an entity the simulation no longer has, at the last check and the most at any check
+  // of this program's run; and a running sound's name, "bank/cue" ("" when the entity has none), for its log line.
+  void NoteGoneLoops(int count) { goneLoops_ = count, goneLoopsMost_ = count > goneLoopsMost_ ? count : goneLoopsMost_; }
+  int goneLoops() const { return goneLoops_; }
+  int goneLoopsMost() const { return goneLoopsMost_; }
+  std::string LoopName(uint32_t entity) const {
+    auto it = loops_.find(entity);
+    return it == loops_.end() ? std::string() : it->second.bank + "/" + it->second.cue;
+  }
   void StopWorld();
+  // The world's sounds off or on (the scripts' DisableWorldSounds / EnableWorldSounds: FAF's score screen switches
+  // them off, a game's start on). Off: the ones playing stop, no new one starts, the entities' running sounds are
+  // kept in mind and come back when it is on again and they can be heard. A session's end sets it on again.
+  void SetWorldEnabled(bool on);
+  bool worldEnabled() const { return worldOn_; }
   int worldPlayed() const { return worldPlayed_; }  // the world's sounds that were heard, loops counted when they start
 
   // The language of the voices (AudioSetLanguage): their banks are in /sounds/voice/<language>.
@@ -106,6 +125,15 @@ class SoundSystem {
   // Open the sound device and play; without it the sounds are mixed only when Mix is asked
   // (tests). False when there is no device.
   bool OpenDevice();
+  // (ours) With no device open: the mixer run by the clock, its sound dropped (sound/device.h OpenSilentDevice). For
+  // a live window that plays nothing aloud (no device to be had, --no-sound): its sounds still end when they would,
+  // so the categories' limits do not fill up and scripts that wait for a sound's end go on (the review of
+  // 2026-11-09, toolkit H2). A run without a window has neither: its tests move the sound on themselves.
+  void RunWithoutDevice();
+  // For tests: whether a device (or the clock in its place) runs, what it says of itself, and the end of it.
+  bool HasDevice() const { return device_ != nullptr; }
+  std::string DeviceState() const;
+  void CloseDevice();
   Mixer& mixer() { return mixer_; }
 
   // For tests and the log: how many cues were played, and the last one's wave ("Interface#11").
@@ -195,6 +223,8 @@ class SoundSystem {
   int duckState_ = 0, duckCount_ = 0;
   std::vector<int> ducking_;
   int worldPlayed_ = 0;
+  int goneLoops_ = 0, goneLoopsMost_ = 0;  // (NoteGoneLoops)
+  bool worldOn_ = true;  // (SetWorldEnabled)
   std::map<std::string, bool> complained_;
   Mixer mixer_;
   std::unique_ptr<OutputDevice> device_;

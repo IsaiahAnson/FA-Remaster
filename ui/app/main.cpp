@@ -18,6 +18,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,12 +32,13 @@
 
 #include "app/backdrop.h"
 #include "app/game_session.h"
+#include "app/menu_flight.h"
 #include "app/interface_scripts.h"
 #include "app/window.h"
+#include "core/build_stamp.h"
 #include "core/crash.h"
 #include "core/hostfs.h"
 #include "core/log.h"
-#include "core/placement.h"
 #include "core/trace.h"
 #include "core/vfs.h"
 #include "maui/control.h"
@@ -44,6 +46,11 @@
 #ifdef MOHO64UI_WORLD_PICTURE
 #include "render/remasters.h"
 #include "render/view.h"
+#include "render/world_picture.h"
+// (the renderer's log header, only for LogFlush: without its printf / fprintf macros, which would send this file's own
+// prints into the renderer's sink)
+#define RENDER_LOG_PRINT_NO_MACROS
+#include "render/log_print.h"
 #endif
 #include "script/mount.h"
 #include "script/script_state.h"
@@ -51,17 +58,18 @@
 #include "sim/sim.h"
 #include "sound/sound_system.h"
 #include "user/bindings.h"
+#include "user/events.h"
+#include "user/freeze_dump.h"
 #include "user/keymap.h"
+#include "user/notices.h"
+#include "user/retest.h"
 #include "user/user_state.h"
-
-#ifndef MOHO64_GIT_COMMIT  // (ui/build_ui.py passes the commit to this file only)
-#define MOHO64_GIT_COMMIT "unknown"
-#endif
 
 using namespace moho;
 
 namespace moho::ui {
 extern const char kBuildCommit[];  // (build_ui.py: the commit the program was built from)
+void LogMachineBlock();  // (machine_info.cpp: the machine's block at the log's head, the report bundle's part (b))
 }
 
 namespace {
@@ -110,16 +118,25 @@ int capturedFrames = 0, menuFrames = 0, loadingFrames = 0, frontFrames = 0, jump
 bool jumpHalf = false;
 bool gameSeen = false;
 bool fullScreen = false;          // --fullscreen: the live window fills the main screen, without a frame
+// --second-window WxH (or MOHO64UI_SECOND_WINDOW=WxH): the second head as a framed window of that size on the primary's
+// screen, also beside a windowed primary (tests, a PC with one screen: DisplayMode::secondWindowTest). Ours.
+std::string secondWindowArg;
 bool modeGiven = false;           // --fullscreen or --size: the command line chose the display mode (DisplayMode)
 int wantBackdrop = -1;            // --backdrop / --no-backdrop: the menu's moving background (by itself: in a live window)
+// --menu-flight: the main menu's flight's battle (app/menu_flight.h) without a window, no picture (tests); in a live
+// window it comes with the background (the option Menu Background).
+bool menuFlightHeadless = false;
 // --day-weather (a game starts at nine in the morning) / --day <hour> / --day-length <game seconds,
 // 0: the hour stands still> / --weather <kind> (changing, cold, dry, none, clear, cloudy, overcast,
 // rain, storm, fog, snow) / --no-weather: the day and the weather in the picture of a game whose
 // configuration does not say (a game from the lobby says: its options RemasterDayStart,
 // RemasterDayLength, RemasterWeather). Without them such a game has the map's own fixed light.
-// --map-edge frame|beyond: likewise the map's edge (RemasterMapEdge); without it, "beyond".
+// --map-edge frame|beyond|mirror: likewise the map's edge (RemasterMapEdge); without it, "beyond" (the map's own
+// sculpted land past its edges where it brings one; "mirror": the map laid out again mirrored, the earlier look).
 ui::GameSession::Sky sky;
 // --maps <folder> (may be given more than once): more map folders, beside the game's own at /maps
+// --mods-folder <folder> (may be given more than once; --mods is the file of mod uids above): more mod folders, beside the game's own at /mods: each folder in it
+//   that holds a mod_info.lua is a mod the mods manager lists (2026-11-12; for the tests' own UI mod, ui/tests/uimod)
 // (maps in the making). --remasters <folder> (may be given more than once): the remastered units' own files, one
 // folder per unit (render/remasters.h), each root mounted in turn: the stock units' (visuals/work) and, by the
 // launchers of games with a mod, that mod's own (visuals/work_mods/<mod>: Chris, 2026-10-20, item 22: no mod unit
@@ -127,7 +144,7 @@ ui::GameSession::Sky sky;
 // the ZEB95xx / ZEB96xx support factories: visuals/work_mods/faf_base), mounted only when the game's files are
 // FAF's (Chris, 2026-10-21: "only appear when its connected to faf"). --own <folder>: this program's own files
 // (ui/data); without it they are looked for beside the program.
-std::vector<std::string> moreMaps, remastersFolders, fafRemastersFolders;
+std::vector<std::string> moreMaps, moreMods, remastersFolders, fafRemastersFolders;
 // --remasters-mods <folder> (visuals/work_mods): the mods' remastered units, each mod's folder mounted only for a game
 // with that mod on (its MODS.json: GameSession::MountModRemasters).
 std::string remastersModsRoot;
@@ -143,6 +160,32 @@ bool originalM28 = false;
 std::string ourMods;
 std::string m28Variant;  // the variant's folder when it is used (else empty)
 bool noWorld = false;             // --no-world: a launched game gets no picture of the world (no graphics device is opened)
+// --shader-cache <folder> (checks): the pictures' devices keep their compiled shaders and the driver's pipelines there
+// ("-": none kept), not in the player's own folder (%LOCALAPPDATA%/FA Remastered/shaders, which every run without it
+// shares). A test that loses the graphics device on purpose (moho64ui_RecoverDevice("lose")) must give one: the
+// renderer's first such test wrote a short pipelines file over the player's.
+std::string shaderCache;
+// THE INSTALLED COPY (Chris, 2026-11-27: the installer; the ship model of 2026-10-18: our own folder, the player's game
+// files only read). A program started with NO --init that finds a file `install.cfg` beside itself is a player's
+// start: what Chris's launchers pass by hand comes from the folder the installer made.
+//   install.cfg   lines `name = value`; today one name, `faf` = the player's FAF folder (C:/ProgramData/FAForever when
+//                 the line is missing). Forged Alliance's own folder is not in it: FAF's client keeps it in
+//                 <faf>/fa_path.lua, and FAF's init file reads it there.
+//   the init file <faf>/bin/init_faf.lua, the player's own, as it is: FAF's game data, the game's own archives and the
+//                 player's maps and mods are mounted from where they lie; nothing of them is in our folder.
+//   LOCAL_APPDATA for the init file ALONE is a folder of ours (<our settings folder>/faf-init): FAF's init file empties
+//                 the original game's shader cache under LOCAL_APPDATA at every start (its own rule for its own
+//                 program), and through this answer it finds an empty folder of ours instead. Nothing of the
+//                 original's or of FAF's is written or deleted by a start of ours.
+//   a window      as --window (full screen or not as the Options have it), no echo to a console; not with --frames (a
+//                 test's run of a staged folder: the lab's suite/installed.sh).
+//   our art       beside the program, where the art packs put it: maps/ (--maps), units/ (--remasters), units-faf/
+//                 (--remasters-faf), units-mods/ (--remasters-mods); each only when it is there.
+// The settings, logs and replays are where a live window keeps them anyway: <LOCAL_APPDATA>/FA Remastered/.
+bool installed = false;
+std::string installProblem;                        // (why this installed copy cannot start; shown in a box)
+std::map<std::string, std::string> initFolders;    // (SHGetFolderPath answers for the init file alone)
+std::string shippedShaders;  // (--shipped-shaders: the folder of compiled shaders that came with the build; "" = beside the program)
 std::string sessionIn;            // --session file: a recorded game configuration to start a game from at once
 std::string gameLuaFile;          // --game-lua file: a host Lua file run in a launched game's state once its interface is up
 long long session_seed = -1;      // --seed N: the random seed of a launched game (default: from the clock)
@@ -150,6 +193,7 @@ int scanTicks = 0;              // --scan-ticks N: the replay timeline's scan st
 uint32_t fastForward = 0;         // --fast-forward N: a game runs ahead to beat N as fast as it goes (for measurements)
 std::string replayOut;            // --replay-out <prefix>: each game's orders, beat by beat (GameSession::replayOut)
 std::string sessionFile;          // --session-out file: where a launched game's configuration is written
+std::string retestFile;           // --retest file.md: the re-test list for the panel of our own (user/retest.h); none: no panel
 
 // The system's folders as this program answers SHGetFolderPath(name): the init file's (through the engine's
 // MountFromInitFile, given them as its answers: AnswerSystemFolders) and the preferences' places (BelowFolder).
@@ -179,15 +223,6 @@ std::string SystemFolder(const std::string& name) {
   return (data && *data ? std::string(data) : h + "/.local/share") + "/";
 #endif
 #endif
-}
-
-int l_SHGetFolderPath(lua_State* L) {
-  std::string name = luaL_checkstring(L, 1);
-  auto it = g_opts->folders.find(name);
-  std::string v = it != g_opts->folders.end() ? it->second : SystemFolder(name);
-  if (!v.empty() && v.back() != '/' && v.back() != '\\') v += '\\';
-  lua_pushstring(L, v.c_str());
-  return 1;
 }
 
 // A path below one of the system's folders (the --folder answers first, as SHGetFolderPath's).
@@ -225,58 +260,36 @@ void AnswerSystemFolders(Options& o) {
     o.folders.emplace(name, SystemFolder(name));  // (a --folder answer stays)
 }
 
-// The init file's `protocols` table: the schemes OpenURL may open (http, https, mailto, ... in FAF's). READ (FA exe):
-// the original takes it from the same run of the init file as `path` and `hook`
-// (StartupHelpers::DISK_SetupDataAndSearchPaths 0x459de0: the file run at 0x45a05e, "path" read at 0x45a0e7, "hook"
-// at 0x45a3a8, "protocols" at 0x45a45f, each of its values added to a set at 0x10a7bf0 by 0x45b670). The engine's
-// MountFromInitFile (script/mount.h), which mounts for us, does not hand that table out (ui/REQUESTS.md, engine 52):
-// until it does, the file runs once more here, in a state of its own over an empty file system, so nothing is
-// mounted, with its LOG / WARN / SPEW / print lines kept out of the log (the first run wrote them; the engine's own
-// debug notes on the file writes it blocks, FAF's shader cache clean-up, come twice). About 60-90 ms (2026-11-01,
-// the lab's init file; the mounting itself 5.5-7 s).
-std::vector<std::string> InitProtocols(const std::string& initFile) {
-  std::vector<std::string> protocols;
-  Vfs nothing;
-  ScriptState init(ScriptState::Kind::Init, &nothing);
-  init.onPrint = [](const std::vector<std::string>&) { return true; };
-  lua_State* L = init.L();
-  for (const char* quiet : {"LOG", "WARN", "SPEW", "_ALERT"}) {
-    lua_pushcfunction(L, [](lua_State*) -> int { return 0; });
-    lua_setglobal(L, quiet);
-  }
-  std::string dir = initFile;
-  size_t s = dir.find_last_of("/\\");
-  dir = s == std::string::npos ? "." : dir.substr(0, s);
-  lua_pushstring(L, dir.c_str());
-  lua_setglobal(L, "InitFileDir");
-  lua_pushcfunction(L, l_SHGetFolderPath);
-  lua_setglobal(L, "SHGetFolderPath");
-  auto src = hostfs::ReadFile(initFile);
-  if (!src || !init.DoString(*src, "@" + hostfs::DisplayPath(initFile))) return protocols;
-  lua_getglobal(L, "protocols");
-  if (lua_istable(L, -1)) {
-    for (int i = 1;; ++i) {
-      lua_rawgeti(L, -1, i);
-      if (!lua_isstring(L, -1)) {
-        lua_pop(L, 1);
-        break;
-      }
-      protocols.push_back(lua_tostring(L, -1));
-      lua_pop(L, 1);
-    }
-  }
-  lua_pop(L, 1);
-  return protocols;
-}
+// The init file's `protocols` table (the schemes OpenURL may open: http, https, mailto, ... in FAF's) comes from the
+// engine's MountFromInitFile, read in the same run of the init file as `path` and `hook`, as the original does
+// (StartupHelpers::DISK_SetupDataAndSearchPaths 0x459de0, "protocols" at 0x45a45f; ui/REQUESTS.md, engine 52, in
+// main 4dc89612). Until 2026-11-09 the file ran a second time here for it (60-90 ms, its notes twice).
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  // The small mode of the freeze's dump (user/freeze_dump.h): this program started by a run of itself that stands, to
+  // write that run's dump from outside. Before anything else: it opens no log, reads no option, makes nothing.
+  if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--dump-of") == 0)
+    return ui::DumpOfMain(std::strtoul(argv[2], nullptr, 10), std::strtoul(argv[3], nullptr, 10),
+                          argc == 5 ? std::strtoul(argv[4], nullptr, 10) : 0);
   Options o;
   g_opts = &o;
+  // What is wrong with an option's value, the first one found; said once all options are read (the log may be named
+  // after it), and the program does not start, as with an option it does not know.
+  std::string optionError;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+    // An option's value is the next word. A word that begins with "--" is the next option, not a value, and the last
+    // word has none after it: until 2026-11-10 either was taken as it came, so "--log --window" wrote a log named
+    // "--window" and the program stayed without its window (the review's row G).
+    auto next = [&]() -> std::string {
+      if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) return argv[++i];
+      if (optionError.empty())
+        optionError = "the option " + a + " wants a value" +
+                      (i + 1 < argc ? std::string(" (the next word is the option ") + argv[i + 1] + ")" : std::string(" (it is the last word)"));
+      return "";
+    };
     if (a == "--init") o.init = next();
     else if (a == "--drive") {
       std::string v = next();  // c=/path
@@ -308,10 +321,14 @@ int main(int argc, char** argv) {
     else if (a == "--game-lua") gameLuaFile = next();
     else if (a == "--session") sessionIn = next();
     else if (a == "--no-world") noWorld = true;
+    else if (a == "--shader-cache") shaderCache = next();
+    else if (a == "--shipped-shaders") shippedShaders = next();
     else if (a == "--no-sound") noSound = true;
     else if (a == "--fullscreen") fullScreen = windowed = modeGiven = true;
+    else if (a == "--second-window") secondWindowArg = next();
     else if (a == "--backdrop") wantBackdrop = 1;
     else if (a == "--no-backdrop") wantBackdrop = 0;
+    else if (a == "--menu-flight") menuFlightHeadless = true;
     else if (a == "--day-weather") sky.startHour = 9;
     else if (a == "--day") sky.startHour = static_cast<float>(std::atof(next().c_str()));
     else if (a == "--day-length") sky.dayLengthSeconds = static_cast<float>(std::atof(next().c_str()));
@@ -319,6 +336,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-weather") sky.weather = "none";
     else if (a == "--map-edge") sky.edge = next();
     else if (a == "--maps") moreMaps.push_back(next());
+    else if (a == "--mods-folder") moreMods.push_back(next());
     else if (a == "--remasters") remastersFolders.push_back(next());
     else if (a == "--remasters-faf") fafRemastersFolders.push_back(next());
     else if (a == "--remasters-mods") remastersModsRoot = next();
@@ -329,14 +347,16 @@ int main(int argc, char** argv) {
     else if (a == "--scan-ticks") scanTicks = std::atoi(next().c_str());
     else if (a == "--fast-forward") fastForward = static_cast<uint32_t>(std::strtoul(next().c_str(), nullptr, 10));
     else if (a == "--replay-out") replayOut = next();
+    else if (a == "--retest") retestFile = next();
     else if (a == "--size") {
-      modeGiven = true;
+      // (a size without its x, or of nothing, is said and nothing starts: until 2026-11-10 "--size 1920" kept
+      // 1920x1080 and still counted as the command line's choice of the display mode, modeGiven)
       std::string v = next();  // 1920x1080
       size_t x = v.find('x');
-      if (x != std::string::npos) {
-        width = std::atoi(v.substr(0, x).c_str());
-        height = std::atoi(v.substr(x + 1).c_str());
-      }
+      const int w = x == std::string::npos ? 0 : std::atoi(v.substr(0, x).c_str());
+      const int h = x == std::string::npos ? 0 : std::atoi(v.substr(x + 1).c_str());
+      if (w > 0 && h > 0) width = w, height = h, modeGiven = true;
+      else if (optionError.empty()) optionError = "the option --size wants <width>x<height>, as 1920x1080 (it got \"" + v + "\")";
     } else if (a == "--") {
       while (++i < argc) o.gameArgs.push_back(argv[i]);
     } else {
@@ -344,20 +364,188 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (!o.logFile.empty()) LogOpenFile(o.logFile);
+  // (the installed copy: see `installed` above)
+  if (o.init.empty()) {
+    std::string dir = hostfs::ProgramFolder();
+    if (dir.empty()) dir = ".";
+    if (const auto text = hostfs::ReadFile(dir + "/install.cfg")) {
+      installed = true;
+      std::string faf = "C:/ProgramData/FAForever";
+      std::istringstream lines(*text);
+      for (std::string line; std::getline(lines, line);) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || line.find_first_not_of(" \t") == std::string::npos || line[line.find_first_not_of(" \t")] == '#') continue;
+        auto trim = [](std::string v) {
+          const size_t a = v.find_first_not_of(" \t\r\n\""), b = v.find_last_not_of(" \t\r\n\"");
+          return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+        };
+        if (trim(line.substr(0, eq)) == "faf" && !trim(line.substr(eq + 1)).empty()) faf = trim(line.substr(eq + 1));
+      }
+      o.init = faf + "/bin/init_faf.lua";
+      if (!hostfs::IsFile(o.init) || !hostfs::IsFile(faf + "/fa_path.lua"))
+        installProblem = "FA Remastered needs Forged Alliance Forever (FAF) on this PC, started at least once, and did not find it in\n" + faf +
+                         "\n\nInstall FAF (faforever.com), start it once so that it fetches its game files, then start FA Remastered again. "
+                         "If FAF lies in another folder, run the FA Remastered installer again and choose that folder.";
+      if (o.frames <= 0) windowed = true;  // (a player's start; a test's run names its frames and stays as it is asked)
+      o.quiet = true;
+      if (hostfs::IsDirectory(dir + "/maps")) moreMaps.push_back(dir + "/maps");
+      if (hostfs::IsDirectory(dir + "/units")) remastersFolders.push_back(dir + "/units");
+      if (hostfs::IsDirectory(dir + "/units-faf")) fafRemastersFolders.push_back(dir + "/units-faf");
+      if (remastersModsRoot.empty() && hostfs::IsDirectory(dir + "/units-mods")) remastersModsRoot = dir + "/units-mods";
+    }
+  }
+  // The run's log. One named by --log; without it a run with a window writes one all the same (ours; Chris's pick of
+  // 2026-11-09, "always-on log": the engine's LogOpenDefault, core/log.h): moho64ui_<date>_<time>.log in the folder
+  // "logs" beside the preferences, its first line the build, the newest ten kept. A run without a window (tests,
+  // probes) writes none unless --log names it; MOHO64UI_DEFAULT_LOG=1 is a test's switch for the window's way.
+  std::string logName = o.logFile, dumpName;
+  if (!o.logFile.empty()) {
+    LogOpenFile(o.logFile);
+    dumpName = o.logFile + ".dmp";
+  } else if (windowed || std::getenv("MOHO64UI_DEFAULT_LOG")) {
+    const std::string prefs = hostfs::CleanPath(o.prefsFile.empty() ? DefaultPrefsFile() : o.prefsFile);
+    const size_t slash = prefs.find_last_of('/');
+    logName = LogOpenDefault((slash == std::string::npos ? std::string(".") : prefs.substr(0, slash)) + "/logs", "moho64ui");
+    // (the dump's name is the log's with .dmp, so that the clean-up of old logs takes it along)
+    if (logName.size() > 4) dumpName = logName.substr(0, logName.size() - 4) + ".dmp";
+  }
+  ui::SetMenuNoticeLog(logName);
+  // The machine's block (the report bundle's part (b), 2026-11-15): what this run ran on, before anything else is
+  // written, so that a log sent from another PC answers "what machine" by itself. Only where a log is written.
+  if (!logName.empty()) ui::LogMachineBlock();
+  // The log's orderly end is marked (the automatic report, user/report.cpp: a run that froze, was closed by force or
+  // lost its power writes no last line, and its next start writes the report for it): said here, so that a log of a
+  // build that never wrote the line is not taken for such a run; and the log goes to its disk every second from now.
+  // The last line is written when main is left by any of its returns, after everything made below here is gone (a
+  // run that hangs while it takes its world down has not closed in order either); a crash never comes here.
+  struct OrderlyEnd {
+    bool marked = false;
+    ~OrderlyEnd() {
+      if (!marked) return;
+      ui::StopLogKeeper();
+      Logf(LogLevel::Info, "moho64ui: closed in order");
+      LogFlush();
+    }
+  } orderlyEnd;
+  if (!logName.empty()) {
+    Logf(LogLevel::Info, "moho64ui: a run that closes in order ends this log with the line 'moho64ui: closed in order'");
+    ui::StartLogKeeper();
+    orderlyEnd.marked = true;
+  }
+#ifdef MOHO64UI_WORLD_PICTURE
+  // The renderer's lines into this log (its request 79, 2026-11-14: "the card's report" and the rest it prints went
+  // to stdout / stderr, which a game started from a shortcut has not: on another machine all of it was lost). Set
+  // before any picture is made, so the card's start-up report is caught. Each call is one whole line without its
+  // newline and without the lead "render: "; the level is the engine's log's (1 info: was stdout, 2 warning: was
+  // stderr). It is called on the thread that printed, from several threads at once: Logf takes the log's lock.
+  render::WorldPicture::SetLogSink([](int level, const char* line) {
+    // (at a crash this is called from the crash's hook, perhaps with the log's lock held by the crashing thread:
+    // the engine's LogCrashing, its gate 172 of 2026-11-17, makes Logf try the lock there and write anyway)
+    const LogLevel l = level <= 0 ? LogLevel::Debug : level == 1 ? LogLevel::Info : level == 2 ? LogLevel::Warning : LogLevel::Error;
+    Logf(l, "render: %s", line ? line : "");
+  });
+#endif
+  if (!optionError.empty()) {  // (to the console as an unknown option is, and to the log when one is named)
+    std::fprintf(stderr, "moho64ui: %s: not started\n", optionError.c_str());
+    LogSetEcho(false);
+    Logf(LogLevel::Error, "moho64ui: %s: not started", optionError.c_str());
+    return 2;
+  }
   ui::AllowTestFileWrites(!o.luaFile.empty() || !gameLuaFile.empty());  // (test runs only: user_state.h)
+  ui::SetRetestFile(retestFile);  // (--retest: the re-test list and its verdicts read, the panel of our own exists)
   InstallCrashHandler();  // (a fatal fault writes its place and frames to the log: src/core/crash.h)
+  // (a fault also leaves a small memory dump beside the log, and with a window one message that names both files for
+  // the player to send: the engine's CrashSetReport. A run without a window shows no message: a test must not wait.)
+  if (!logName.empty()) CrashSetReport(logName.c_str(), dumpName.c_str(), windowed);
+  // (and a freeze leaves one too, written from outside by a second run of this program once the main loop has stood
+  // for ten seconds: <the crash dump's name without .dmp>.freeze.dmp, user/freeze_dump.h)
+  if (dumpName.size() > 4) ui::SetFreezeDumpFile(dumpName.substr(0, dumpName.size() - 4) + ".freeze.dmp");
+#ifdef MOHO64UI_WORLD_PICTURE
+  // (at a crash, after the crash's own lines and before the dump: a line the renderer was half-way through printing
+  // on the crashing thread goes into the log too; the engine's batch 168 for the renderer's request 79)
+  CrashSetBeforeReport(render::LogFlush);
+  // The compiled shaders that came with the build (ui/REQUESTS.md 58, render 250bd4fd; Chris, 2026-11-20: "Yeah ask
+  // the renderer about the first start"): a first start with no shaders stored compiled 411 of them inside its first
+  // frames, 192 s to a moving picture; with this folder none, 18.5 s (the renderer's numbers). The folder
+  // "shaders_shipped" beside the program (an installer lays it down), or --shipped-shaders; read where the player's
+  // own cache has none, never written. Once, before the first picture opens. And the freeze watch learns to ask
+  // whether shaders are being compiled (user/events.h), so a first start at work is not taken for a program that hangs.
+  {
+    std::string folder = shippedShaders;
+    if (folder.empty()) {
+      const std::string beside = hostfs::ProgramFolder() + "/shaders_shipped";
+      std::error_code ec;
+      if (std::filesystem::is_directory(std::filesystem::path(std::u8string(beside.begin(), beside.end())), ec)) folder = beside;
+    }
+    if (!folder.empty()) render::WorldPicture::SetShippedShaderCache(folder);
+    Logf(LogLevel::Info, "moho64ui: compiled shaders shipped with the build: %s", folder.empty() ? "none (no folder shaders_shipped beside the program)" : folder.c_str());
+    ui::SetShaderWorkProbe([](int* compiled, int* fromCache, int* compiling) { render::WorldPicture::ShaderWork(compiled, fromCache, compiling); });
+  }
+  // MOHO64UI_CRASH_TEST=1 (a check, as the engine's --crash-test): half a line printed the renderer's way, then a fault
+  // on purpose: the log must hold the crash's lines and, after them, that half line (the lab's suite/crash_test.sh).
+  // MOHO64UI_CRASH_TEST=log: the same fault taken WHILE THE LOG'S LOCK IS HELD (the engine's LogTestFaultUnderLock, its
+  // gate 172): the crash's hook hands the renderer's half line to Logf, which must not wait for that lock (before the
+  // engine's LogCrashing it waited for ever: crash lines in the log, no dump, no window).
+  if (const char* crashTest = std::getenv("MOHO64UI_CRASH_TEST")) {
+    Logf(LogLevel::Info, "moho64ui: MOHO64UI_CRASH_TEST: half a line of the renderer's, then a fault on purpose");
+    render::LogPrintf("render: the crash test's half line");
+#ifdef _WIN32
+    // (the environment block held from the stack at the fault, the worst case for what a dump catches: the engine's
+    // dumps until its gate 170 (0x1040) then held a piece of it; its smaller dump since (0x1000) holds none, and this
+    // shows it at once if a later kind caught it again. The report masks it either way, user/report.cpp; the lab's
+    // suite/report.sh plants a piece in the dump to prove that.)
+    wchar_t* volatile environment = GetEnvironmentStringsW();
+    (void)environment;
+#endif
+    if (std::strcmp(crashTest, "log") == 0) LogTestFaultUnderLock();
+    volatile int* nowhere = nullptr;
+    *nowhere = 1;
+  }
+#endif
   if (o.quiet) LogSetEcho(false);
-  Logf(LogLevel::Info, "moho64: build %s", MOHO64_GIT_COMMIT);  // (ui/build_ui.py: the commit, "+dirty" with changes)
+  // (a --log file names the build too, as LogOpenDefault's log does in its first line: tools/lagwatch and
+  // tools/bench read it)
+  if (!o.logFile.empty()) Logf(LogLevel::Info, "moho64ui: build %s", BuildStamp());
+  if (!installProblem.empty()) {
+    Logf(LogLevel::Error, "moho64ui: an installed copy cannot start: %s", installProblem.c_str());
+#ifdef _WIN32
+    // (a player's start has no console to read: a box. MOHO64UI_NO_BOX=1: none, for tests)
+    if (!std::getenv("MOHO64UI_NO_BOX")) {
+      const std::wstring wide(installProblem.begin(), installProblem.end());  // (plain ASCII text and a path)
+      MessageBoxW(nullptr, wide.c_str(), L"FA Remastered", MB_OK | MB_ICONERROR);
+    }
+#endif
+    return 3;
+  }
   if (o.init.empty() || width < 1 || height < 1 ||
       (o.stage != "userinit" && o.stage != "setup" && o.stage != "frontend")) {
     std::fprintf(stderr,
                  "usage: moho64ui --init <init.lua> [--mods uids.txt] [--prefs file] [--import-prefs file|none]\n"
                  "                [--stage userinit|setup|frontend]\n"
                  "                [--size 1920x1080] [--window] [--frames N] [--dump-ui] [--screenshot file.png]\n"
-                 "                [--lua file [--lua-again]] [--list-bindings] [--log out.log] [--quiet] [--no-sound] [--fullscreen] [-- game arguments]\n");
+                 "                [--lua file [--lua-again]] [--list-bindings] [--log out.log] [--quiet] [--no-sound] [--fullscreen]\n"
+                 "                [--retest list.md] [-- game arguments]\n");
     return 2;
   }
+  // The shader compiler must be beside the program (dxcompiler.dll; the renderer's request 71 C, its answer to ui
+  // request 51: without it Direct3D's old compiler was used and the first map frame never came). Asked before any
+  // picture or window is made: the player is told in one sentence that names the full path, and nothing starts.
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (std::string why; !render::WorldPicture::ShaderCompilerReady(&why)) {
+    const std::string line = "FA Remastered cannot start: " + why;
+    std::fprintf(stderr, "moho64ui: %s\n", line.c_str());
+    LogSetEcho(false);
+    Logf(LogLevel::Error, "moho64ui: %s", line.c_str());
+#ifdef _WIN32
+    if (windowed) {  // (a headless run has nobody to read a dialog: the line above and the log are its answer)
+      std::wstring wide(line.size() + 1, L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, line.c_str(), -1, wide.data(), static_cast<int>(wide.size()));
+      MessageBoxW(nullptr, wide.c_str(), L"FA Remastered", MB_OK | MB_ICONERROR);
+    }
+#endif
+    return 3;
+  }
+#endif
   if (fullScreen && !ui::Window::ScreenSize(&width, &height)) fullScreen = false;  // the head is the screen
   AnswerSystemFolders(o);
   Vfs vfs;
@@ -410,9 +598,19 @@ int main(int argc, char** argv) {
     }
   }
   // The init file's `path` mounted and its `hook` taken by the engine's function, as its host does (script/mount.h;
-  // ui/REQUESTS.md, engine 1); its `protocols` read by ours (InitProtocols).
-  if (!MountFromInitFile(o.init, o.folders, vfs, cfg.hookDirs)) return 1;
-  cfg.protocols = InitProtocols(o.init);
+  // ui/REQUESTS.md, engine 1), its `protocols` in the same run (engine 52).
+  // (the installed copy: the init file's LOCAL_APPDATA is a folder of ours, so that FAF's init file empties no cache
+  // of the original game's; see `installed`)
+  std::map<std::string, std::string> initAnswers = o.folders;
+  if (installed) {
+    const std::string ours = BelowFolder("LOCAL_APPDATA", "FA Remastered/faf-init");
+    std::error_code made;
+    std::filesystem::create_directories(std::filesystem::path(std::u8string(ours.begin(), ours.end())), made);
+    initAnswers["LOCAL_APPDATA"] = ours;
+    Logf(LogLevel::Info, "moho64ui: an installed copy: the init file is the player's own %s; its LOCAL_APPDATA is %s", hostfs::DisplayPath(o.init).c_str(),
+         hostfs::DisplayPath(ours).c_str());
+  }
+  if (!MountFromInitFile(o.init, initAnswers, vfs, cfg.hookDirs, nullptr, &cfg.protocols)) return 1;
   for (const auto& [folder, at] : modFixes) {
     if (vfs.Mount(folder, at)) Logf(LogLevel::Info, "moho64ui: our mod fix %s from %s", at.c_str(), hostfs::DisplayPath(folder).c_str());
     else Logf(LogLevel::Warning, "moho64ui: %s could not be mounted", folder.c_str());
@@ -425,6 +623,9 @@ int main(int argc, char** argv) {
   }
   for (const std::string& folder : moreMaps) {
     if (!vfs.Mount(folder, "/maps")) Logf(LogLevel::Warning, "moho64ui: --maps %s: no such folder", folder.c_str());
+  }
+  for (const std::string& folder : moreMods) {
+    if (!vfs.Mount(folder, "/mods")) Logf(LogLevel::Warning, "moho64ui: --mods-folder %s: no such folder", folder.c_str());
   }
   // This program's own files: what it adds to the game's scripts (ui/data/hook, taken as one more
   // hook folder, so the game's files stay as they are). Beside the program, or in its source tree.
@@ -455,7 +656,84 @@ int main(int argc, char** argv) {
   }
 #endif
   Logf(LogLevel::Info, "moho64ui: %zu search paths, %zu files", vfs.MountCount(), vfs.FileCount());
+  // The game's and the mods' part of the report bundle's block (part (b), 2026-11-15: the machine's lines are at the
+  // log's head, these come once the files are mounted): whose game files (FAF's, with the version its
+  // /lua/version.lua names, or the original's alone) and every mod found under /mods (its folder's name, the
+  // mod_info.lua's name and version where it gives them). No paths.
+  {
+    // (its own test, the same as fafData's above: that one exists only in the build with the world's picture, and the
+    // headless build did not compile without it, 2026-11-15)
+    const bool fafFiles = vfs.Exists("/lua/version.lua");
+    std::string version = "unknown";
+    if (fafFiles) {
+      if (const auto text = vfs.ReadFile("/lua/version.lua")) {
+        // (FAF's file: "local Version = '3839'" or "local Version = 3839")
+        const size_t at = text->find("Version");
+        if (at != std::string::npos) {
+          size_t i = text->find('=', at);
+          if (i != std::string::npos) {
+            ++i;
+            while (i < text->size() && (std::isspace(static_cast<unsigned char>((*text)[i])) || (*text)[i] == '\'' || (*text)[i] == '"')) ++i;
+            size_t j = i;
+            while (j < text->size() && std::isalnum(static_cast<unsigned char>((*text)[j]))) ++j;
+            if (j > i) version = text->substr(i, j - i);
+          }
+        }
+      }
+    }
+    Logf(LogLevel::Info, "moho64ui: the game: %s", fafFiles ? ("FAF's game files, version " + version).c_str() : "the original game's files (no FAF version file)");
+    std::string mods;
+    int count = 0;
+    for (const std::string& info : vfs.FindFiles("/mods", "mod_info.lua")) {
+      // (only a mod's own mod_info.lua: /mods/<folder>/mod_info.lua)
+      const size_t slash = info.find('/', 6);
+      if (info.rfind("/mods/", 0) != 0 || slash == std::string::npos || info.find('/', slash + 1) != std::string::npos) continue;
+      std::string entry = info.substr(6, slash - 6);
+      if (const auto text = vfs.ReadFile(info)) {
+        auto field = [&](const char* key) -> std::string {
+          const size_t k = text->find(std::string("\n") + key);
+          if (k == std::string::npos) return "";
+          size_t q = text->find_first_of("'\"", k);
+          const size_t eol = text->find('\n', k + 1);
+          if (q == std::string::npos || (eol != std::string::npos && q > eol)) {
+            size_t i = text->find('=', k);  // (a number: version = 3)
+            if (i == std::string::npos || (eol != std::string::npos && i > eol)) return "";
+            ++i;
+            while (i < text->size() && std::isspace(static_cast<unsigned char>((*text)[i]))) ++i;
+            size_t j = i;
+            while (j < text->size() && (std::isalnum(static_cast<unsigned char>((*text)[j])) || (*text)[j] == '.')) ++j;
+            return text->substr(i, j - i);
+          }
+          const size_t end = text->find((*text)[q], q + 1);
+          return end == std::string::npos ? std::string() : text->substr(q + 1, end - q - 1);
+        };
+        const std::string name = field("name"), ver = field("version");
+        if (!name.empty() && name != entry) entry += " (" + name + (ver.empty() ? "" : " v" + ver) + ")";
+        else if (!ver.empty()) entry += " v" + ver;
+      }
+      mods += (count++ ? "; " : "") + entry;
+    }
+    Logf(LogLevel::Info, "moho64ui: the game: mods found: %d%s%s", count, count ? ": " : "", mods.c_str());
+  }
   Logf(LogLevel::Info, "moho64ui: built from commit %s", ui::kBuildCommit);
+  // The test and trial switches set in this run's environment (MOHO64UI_*, the engine's and the renderer's MOHO64_*),
+  // one line (the review of 2026-11-09, gates: a switch left on in a launcher changed a game without a word; the
+  // lab's launch_check.sh reads the launchers, this line says what a run really had). None set: no line.
+  {
+#ifdef _WIN32
+    char** env = _environ;
+#else
+    extern char** environ;
+    char** env = environ;
+#endif
+    std::string set;
+    for (; env && *env; ++env) {
+      if (std::strncmp(*env, "MOHO64", 6) != 0) continue;
+      if (!set.empty()) set += ", ";
+      set += *env;
+    }
+    if (!set.empty()) Logf(LogLevel::Info, "moho64ui: switches set in the environment: %s", set.c_str());
+  }
   // The interface's texture sizes taken ahead, on a thread of their own (maui/texture_info.h; ours, only about time):
   // waited for before a launch changes the game's preferences file in the file system (startGameInterface), and at
   // the end.
@@ -505,6 +783,9 @@ int main(int argc, char** argv) {
     Logf(LogLevel::Warning, "moho64ui: --prefs names the original game's own file: not used (it is never written); preferences in memory only");
     cfg.prefsFile.clear();
   }
+  // (ours) A preferences file cut off by a crash or a full disk is set aside and its backup taken, before the
+  // first-start test below and before any state reads it.
+  if (!cfg.prefsFile.empty()) ui::CheckPrefsFile(cfg.prefsFile);
   const bool firstStart = cfg.prefsFile.empty() || !hostfs::IsFile(cfg.prefsFile);
   // A recorded game needs its launch table kept too: a game launched from the lobby writes it
   // beside the record unless a place of its own was named.
@@ -516,7 +797,12 @@ int main(int argc, char** argv) {
   // them aloud; a run without a window mixes them when a test asks.
   ui::sound::SoundSystem sounds(&vfs);
   cfg.sound = &sounds;
-  if (windowed && !noSound && !sounds.OpenDevice()) Logf(LogLevel::Warning, "moho64ui: no sound device: the run is silent");
+  if (windowed && !noSound && !sounds.OpenDevice()) {
+    Logf(LogLevel::Warning, "moho64ui: no sound device: the run is silent");
+    ui::AddMenuNotice("No sound device was found: the game is silent until one is there.");
+  }
+  // (ours) A live window with no device still moves its sounds on, by the clock (SoundSystem::RunWithoutDevice).
+  if (windowed) sounds.RunWithoutDevice();
   // A live window never waits for the disk on its frame: a wave's bytes are brought in on the sound
   // system's own thread; a run without a window (the tests) brings them in there and then, so that a
   // cue sounds at once (MOHO64UI_SOUND_TOUCH=thread / here: either way for any run).
@@ -532,6 +818,7 @@ int main(int argc, char** argv) {
   if (session_seed >= 0) session.seedGiven = true, session.seed = static_cast<uint32_t>(session_seed);
   session.fastForwardTo = fastForward;
   session.wantPicture = !noWorld;
+  session.shaderCache = shaderCache;
   session.waitForWindow = windowed && directWindow;  // (a launched table's picture opens on the window)
   // (the game's time at the PC's clock: a window, or MOHO64UI_REAL_TIME below; then a local game measures its maxSP)
   session.paceByClock = windowed || std::getenv("MOHO64UI_REAL_TIME") != nullptr;
@@ -541,6 +828,7 @@ int main(int argc, char** argv) {
   session.sky = sky;
   session.replayOut = replayOut;
   session.recordFingerprint = !windowed || std::getenv("MOHO64UI_RECORD_FINGERPRINT") != nullptr;
+  ui::GameSession::FramesByCount() = !windowed;  // (no live window: the pictures go by the frame's count, not the clock)
   session.replayTable = !sessionIn.empty() ? sessionIn : sessionFile;  // (a lobby game's table is written there)
   session.numberTables = tableBesideRecord && sessionIn.empty();  // (the second game's beside its own record)
   if (session.numberTables) cfg.sessionFileNow = [&session] { return session.TableFile(); };
@@ -549,6 +837,16 @@ int main(int argc, char** argv) {
   session.scanFolders = o.folders;
   if (!m28Variant.empty()) session.scanMounts.push_back({m28Variant, "/mods/m28-variant"});
   session.remastersModsRoot = remastersModsRoot;
+  // (a mod's remasters are mounted in the launch call itself, a frame before the wait for the two reader threads
+  // at the load below: they are waited for there first, and the wait's length said when there was one)
+  session.beforeMount = [&texturePrefetch, &paintingsAhead] {
+    if (!texturePrefetch.thread.joinable() && !paintingsAhead.thread.joinable()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    texturePrefetch.Join();
+    paintingsAhead.Join();
+    Logf(LogLevel::Info, "moho64ui: the start-up's reader threads waited for before a mod's remasters are mounted (%.0f ms)",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  };
   for (const auto& [folder, at] : modFixes) session.scanMounts.push_back({folder, at});
   session.scanTicks = scanTicks;
   cfg.launchSession = [&session](lua_State* L, int config, std::string* why) { return session.Launch(L, config, why); };
@@ -565,16 +863,58 @@ int main(int argc, char** argv) {
   }
   session.userDir = cfg.userDir;
   cfg.launchReplay = [&session](lua_State* L, const std::string& file, std::string* why) { return session.LaunchReplay(L, file, why); };
-  cfg.currentReplay = [&session]() { return session.currentReplay; };
+  // (the replay put out to its disk first: the report copies the file as it is, report.cpp; the Replay dialog's copy
+  // gains by it too)
+  cfg.currentReplay = [&session]() { session.FlushReplay(); return session.currentReplay; };
+  // (the report's screenshot: what the window shows next, read back by the renderer; none where no window is drawn into)
+  cfg.captureWindow = [&session](std::function<void(const std::vector<uint8_t>& rgba, int w, int h)> got) {
+    if (!session.DrawsToWindow()) return false;
+    session.CaptureWindowInto(std::move(got));
+    return true;
+  };
   cfg.worldLoading = [&session]() { return session.Loading(); };
+  cfg.loadStep = [&session]() { return session.LoadStep(); };
   cfg.liveClock = windowed;  // (a test run's clock goes in fixed frame steps)
+  // (a live window's long frames name what ran long in them, by default: said before the first state is made, as the
+  // engine functions are wrapped for timing when they are registered; user_state.h, LongFrameDetail)
+  ui::SetLiveWindowRun(windowed);
   cfg.cardBackdrop = session.cardBackdrop();  // (the loading screen's film and the "IN TRANSIT" cover, where the window's picture shows)
+  // (tests: moho64ui_RecoverDevice, moho64ui_DeviceState; the graphics device's recovery, GameSession::ServeDevice)
+  cfg.recoverDevice = [&session](const std::string& mode, std::string* why) { return session.AskDeviceRecovery(mode, why); };
+  cfg.deviceState = [&session](lua_State* L) { session.PushDeviceState(L); };
+  cfg.cardMemoryNow = [&session](double* total, double* budget, double* used) { return session.CardMemoryNow(total, budget, used); };
+  cfg.suggestedPreset = [&session](int* preset, int* texture, int* shadow, std::string* reason) {
+    return session.SuggestedPreset(preset, texture, shadow, reason);
+  };
+  // (checks: MOHO64UI_CARD_IMITATION=<MB>: a smaller card imitated by the session's pictures, GameSession::cardImitationMB)
+  if (const char* mb = std::getenv("MOHO64UI_CARD_IMITATION")) session.cardImitationMB = std::atoi(mb);
 
   // The front end's background: the world's picture of a map behind the main menu, on a thread
   // of its own. In a live window unless told otherwise; not when a game starts at once.
   std::unique_ptr<ui::Backdrop> backdrop;
-  if ((wantBackdrop == 1 || (wantBackdrop < 0 && windowed)) && sessionIn.empty() && !noWorld) {
-    backdrop = std::make_unique<ui::Backdrop>(&vfs, "/maps/SCMP_009/SCMP_009.scmap");
+  // The main menu's flight (app/menu_flight.h): with the background in a live window shown by the renderer (its Flight
+  // mode, the option Menu Background), or without a window for tests (--menu-flight: its battle alone, no picture).
+  std::unique_ptr<ui::MenuFlight> menuFlight;
+  const bool backdropWanted = (wantBackdrop == 1 || (wantBackdrop < 0 && windowed)) && sessionIn.empty() && !noWorld;
+  if ((backdropWanted && windowed && directWindow) || (menuFlightHeadless && !windowed)) {
+    menuFlight = std::make_unique<ui::MenuFlight>(&vfs, gameHookDirs);
+    session.menuFlight = menuFlight.get();
+    cfg.menuFlightInfo = [&menuFlight, &backdrop, &session](lua_State* L) {
+      menuFlight->PushInfo(L);
+      session.PushWindowInfo(L);  // (the window's picture: the hand-over to a game, the kept first frame, the world's switches)
+      lua_pushstring(L, "mode");
+      lua_pushstring(L, backdrop ? ui::Backdrop::ModeName(backdrop->mode()) : "none");
+      lua_rawset(L, -3);
+    };
+  }
+  // (its mode as the player's option has it, once known: GameSession::FollowMenuMode; the flight's until then)
+  auto backdropMode = [&menuFlight]() {
+    const int option = ui::Looks().menuBackground;
+    return !menuFlight || option == 1 ? ui::Backdrop::Mode::Dusk : option == 2 ? ui::Backdrop::Mode::Still : ui::Backdrop::Mode::Flight;
+  };
+  if (backdropWanted) {
+    backdrop = std::make_unique<ui::Backdrop>(&vfs, backdropMode());
+    backdrop->SetShaderCache(shaderCache);
     cfg.backdrop = backdrop.get();
     session.menuBackdrop = backdrop.get();
   }
@@ -610,6 +950,7 @@ int main(int argc, char** argv) {
       ui::SavePreferencesOf(front->L());
     } else {
       Logf(LogLevel::Warning, "moho64ui: the original game's preferences were not taken over (%s: %s): a fresh start", source.c_str(), why.c_str());
+      ui::AddMenuNotice("The original game's profile and settings could not be taken over (" + why + "): this is a fresh start.");
     }
   }
   bool ok = front->Boot();
@@ -623,9 +964,18 @@ int main(int argc, char** argv) {
   // and the window opens on the screen chosen (the original's device took adapter 0 only).
   // MOHO64UI_SCREENS=2560x1440@240,1920x1080@60 (tests without a window): those screens, side by
   // side, in place of the PC's; MOHO64UI_SECOND_HEAD=1: the Secondary Adapter lists the screens.
+  // [head2] The Secondary Adapter lists the other screens (on a PC with two or more: keymap.cpp
+  // SetupSecondaryAdapterSettings) where the second head's world can be shown: the renderer's picture in the window
+  // (built with it, a window, not --gdi), whose second window draws it (the renderer's answer to ui request 48: Direct3D
+  // 12 and Vulkan both). Not probed here: the second window is made only once a second head is chosen; should it not
+  // open, the log says why and head 1 shows its interface without the world (GameSession::UseSecondWindow). INFERRED rule
+  // (ours): the original lists adapter 1's modes whenever the PC has one.
   ui::DisplayMode& display = ui::Display();
   display.overridden = windowed && modeGiven;
   display.secondHeadShown = std::getenv("MOHO64UI_SECOND_HEAD") != nullptr && std::string(std::getenv("MOHO64UI_SECOND_HEAD")) == "1";
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (windowed && directWindow) display.secondHeadShown = true;
+#endif
   display.screens.clear();
   if (const char* fake = std::getenv("MOHO64UI_SCREENS")) {
     int x = 0;
@@ -687,11 +1037,15 @@ int main(int argc, char** argv) {
     if (windowed && !modeGiven) {
       ui::ExecuteConsoleCommand(front->L(), "SC_PrimaryAdapter " + primary);
       fullScreen = display.request != ui::DisplayMode::kWindowed;
+      // (ours, Chris 2026-11-13: the window opens where and as large as the player's last one, never under 1024x768)
+      display.placeKept = true;
+      ui::ReadWindowPlace(front->L());
       const ui::DisplayScreen& on = display.screens[static_cast<size_t>(fullScreen ? display.screen : 0)];
       if (fullScreen) {
         width = on.width, height = on.height;
       } else {
-        width = (std::min)(display.windowedWidth, on.width), height = (std::min)(display.windowedHeight, on.height);
+        width = (std::min)((std::max)(display.windowedWidth, 1024), on.width);
+        height = (std::min)((std::max)(display.windowedHeight, 768), on.height);
       }
       display.request = ui::DisplayMode::kNone;
       front->SetHeadSize(width, height);
@@ -700,14 +1054,60 @@ int main(int argc, char** argv) {
            width, height, fullScreen ? (" on screen " + std::to_string(display.screen + 1)).c_str() : "");
     }
     // The Secondary Adapter: the original opens a second head on that screen, both heads in full screen
-    // (CScApp::CreateDevice 0x8d0712: secondary_adapter not "disabled" and primary_adapter not "windowed"; the
-    // second head's mode from secondary_adapter, 0x8d08b3). Not shown here yet (DisplayMode::secondScreen).
+    // (CScApp::CreateDevice 0x8d0712: secondary_adapter not "disabled" (0x8d0721..0x8d0755) and primary_adapter not
+    // "windowed" (0x8d075a..0x8d0793); the second head added at 0x8d07e8, its mode from secondary_adapter, 0x8d08b3;
+    // both full screen, 0x8d082e / 0x8d0838). Decided once here, as the original makes its device once (the option is
+    // restart = true): a second head when the PC has 2 screens or more, the Secondary Adapter names one of them other
+    // than the primary's, and the primary is full screen; it is that screen's own size (a full screen here never
+    // switches the screen's mode). Else one head, and the log says which condition failed (docs/ui-dualscreen.md 3.2).
+    // Without a window no second window opens: one head unless MOHO64UI_HEADS=2 (tests: MOHO64UI_HEAD1_SIZE=WxH, else
+    // head 0's size). The test window (--second-window / MOHO64UI_SECOND_WINDOW=WxH): head 1 a framed window of that
+    // size on the primary's screen, whatever the option and the primary.
     const int second = ui::ScreenOfModeKey(secondary, 1);
     display.secondScreen = -1;
-    if (second >= 0 && !primaryWindowed && second < static_cast<int>(display.screens.size()) && second != display.screen) {
+    display.heads = 1;
+    display.secondWindowTest = false;
+    std::string noSecond;  // (why there is none, when the option asks for one)
+    std::string word = secondary;
+    for (char& c : word) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (word == "DISABLED" || word == "OVERRIDDEN") {
+    } else if (second < 0) {
+      noSecond = "the Secondary Adapter names no screen (" + secondary + ")";
+    } else if (primaryWindowed) {
+      noSecond = "the primary is windowed (the original's rule: a second head only beside a full screen)";
+    } else if (display.screens.size() < 2) {
+      noSecond = "the PC has one screen";
+    } else if (second >= static_cast<int>(display.screens.size())) {
+      noSecond = "the Secondary Adapter's screen " + std::to_string(second + 1) + " is not there";
+    } else if (second == display.screen) {
+      noSecond = "the Secondary Adapter names the primary's own screen";
+    } else {
       display.secondScreen = second;
-      Logf(LogLevel::Info, "moho64ui: the Secondary Adapter names screen %d: a second head is not shown yet (one root frame)", second + 1);
+      if (!windowed) noSecond = "the Secondary Adapter names screen " + std::to_string(second + 1) + ", but there is no window";
     }
+    auto sizeOf = [](const char* text, int* w, int* h) {
+      return text && std::sscanf(text, "%dx%d", w, h) == 2 && *w > 0 && *h > 0;
+    };
+    const char* testWindow = !secondWindowArg.empty() ? secondWindowArg.c_str() : std::getenv("MOHO64UI_SECOND_WINDOW");
+    int w1 = 0, h1 = 0;
+    if (windowed && testWindow && sizeOf(testWindow, &w1, &h1)) {
+      display.heads = 2, display.secondWindowTest = true, display.secondWidth = w1, display.secondHeight = h1;
+      Logf(LogLevel::Info, "moho64ui: a second head: a framed window of %dx%d on the primary's screen (the test window)", w1, h1);
+    } else if (!windowed && std::getenv("MOHO64UI_HEADS") && std::string(std::getenv("MOHO64UI_HEADS")) == "2") {
+      if (!sizeOf(std::getenv("MOHO64UI_HEAD1_SIZE"), &w1, &h1)) w1 = width, h1 = height;
+      display.heads = 2, display.secondWidth = w1, display.secondHeight = h1;
+      Logf(LogLevel::Info, "moho64ui: a second head of %dx%d without a window (MOHO64UI_HEADS=2)", w1, h1);
+    } else if (display.secondScreen >= 0 && windowed) {
+      const ui::DisplayScreen& s = display.screens[static_cast<size_t>(display.secondScreen)];
+      display.heads = 2, display.secondWidth = s.width, display.secondHeight = s.height;
+      Logf(LogLevel::Info,
+           "moho64ui: a second head: full screen on screen %d, %dx%d at %d pictures a second (its world view's picture waits "
+           "for the renderer's second window: its interface only)",
+           display.secondScreen + 1, s.width, s.height, s.rate);
+    }
+    if (display.heads < 2 && !noSecond.empty()) Logf(LogLevel::Info, "moho64ui: no second head: %s", noSecond.c_str());
+    cfg.heads = display.heads, cfg.head1Width = display.secondWidth, cfg.head1Height = display.secondHeight;
+    front->SetSecondHead(cfg.heads, cfg.head1Width, cfg.head1Height);
   }
   // The player's options take effect at the start, as in the original (its app start-up runs
   // /lua/options/optionslogic.lua's Apply: StartupHelpers::OPTIONS_Apply, FA exe 0x8c6cf0, called
@@ -723,6 +1123,9 @@ int main(int argc, char** argv) {
                               "ConExecute('SC_AntiAliasingSamples ' .. tostring(o.antialiasing or 4))",
                               "=(anti-aliasing at start-up)"))
     Logf(LogLevel::Warning, "moho64ui: the anti-aliasing option could not be read at the start");
+  // (the flight's session described in the front end's state, its scenario run there as a launch's is: once; a PC
+  // without SETONS_R falls back to Dusk, GameSession::FollowMenuMode)
+  if (ok && menuFlight) menuFlight->Describe(front->L());
   beginBackdrop();
   if (ok && o.stage != "userinit") ok = front->StartMainScript();
   // The game's own command line with /map <name> or /scenario <file> (after "--"): that map is
@@ -751,6 +1154,7 @@ int main(int argc, char** argv) {
     }
     if (!started) {
       Logf(LogLevel::Error, "moho64ui: Unable to launch %s: %s", commandLineMap.c_str(), lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
+      ui::AddMenuNotice("The map " + commandLineMap + " could not be launched.");
       commandLineMap.clear();
     }
     lua_settop(L, top);
@@ -776,12 +1180,18 @@ int main(int argc, char** argv) {
   // The front end's state stays as it is and is no longer shown.
   std::unique_ptr<ui::UserState> game;
   ui::UserState* shown = front.get();
+  // The heads' sizes the state shown has now, for the states made next (a window may have been resized).
+  auto takeHeadSizes = [&]() {
+    cfg.width = shown->ui().width(), cfg.height = shown->ui().height();
+    if (cfg.heads >= 2 && shown->ui().width(1) > 0) cfg.head1Width = shown->ui().width(1), cfg.head1Height = shown->ui().height(1);
+  };
   // A new front end, its main menu up (after a game is left, or when a launch did not load).
   auto freshFrontEnd = [&]() {
     if ((wantBackdrop == 1 || (wantBackdrop < 0 && windowed)) && !noWorld) {
       session.menuBackdrop = nullptr;
       backdrop.reset();
-      backdrop = std::make_unique<ui::Backdrop>(&vfs, "/maps/SCMP_009/SCMP_009.scmap");
+      backdrop = std::make_unique<ui::Backdrop>(&vfs, backdropMode());
+      backdrop->SetShaderCache(shaderCache);
       cfg.backdrop = backdrop.get();
       session.menuBackdrop = backdrop.get();
       beginBackdrop();  // (the game's picture is gone: the samples may follow the option again)
@@ -875,7 +1285,7 @@ int main(int argc, char** argv) {
       // PreGameData file stays the replay's own.)
       const bool held = session.Rewinding();
       if (!held) {
-        cfg.width = shown->ui().width(), cfg.height = shown->ui().height();
+        takeHeadSizes();
         ui::SavePreferencesOf(front->L());  // (DoPreload writes the preferences first: the game's state reads them)
       }
       texturePrefetch.Join();  // (long done: nothing else reads the file system's list while it changes)
@@ -958,6 +1368,7 @@ int main(int argc, char** argv) {
       lap("(start: the session's load finished)");
       if (!finished) {  // (the original: "map %s failed. aborting session.", back to the front end)
         Logf(LogLevel::Error, "moho64ui: the game did not load: %s; back to the front end", why.c_str());
+        ui::AddMenuNotice("The game could not start: " + why + ".");
         prepared = Prepared{};  // (made before the session's end: its categories are the session's)
         if (!sessionIn.empty() || !commandLineMap.empty()) ok = false;  // (the run's own game: its exit code says so)
         session.End();
@@ -972,7 +1383,7 @@ int main(int argc, char** argv) {
     lap("(start: the beat waited for, the menu's background stopped)");
     // (A new state is made for the size the head has NOW: the window may have been resized. Held, a jump back: the
     // game's size as it was left; a resize meanwhile reaches the new state when it is first shown, run_window.cpp.)
-    if (!session.Rewinding()) cfg.width = shown->ui().width(), cfg.height = shown->ui().height();
+    if (!session.Rewinding()) takeHeadSizes();
     ui::UserState::Config gameCfg = cfg;
     gameCfg.bootScript = "/lua/SessionInit.lua";
     gameCfg.modUids = session.modUids();
@@ -993,6 +1404,7 @@ int main(int argc, char** argv) {
     gameCfg.pace = &session.pace;
     gameCfg.timeline = session.timeline();  // (a replay's timeline; nullptr in a game played)
     gameCfg.gameMoments = [&session](bool start) { return session.GameMoments(start); };  // (the score screen's)
+    gameCfg.watchMoment = [&session](uint32_t tick, const std::string& name, std::string* why) { return session.AskWatchMoment(tick, name, why); };
     if (prepared.state) {  // (made on the loading thread: given the session's links)
       Logf(LogLevel::Info,
            "moho64ui: the game's state was made on the loading thread: the state %.0f ms, its rules %.0f ms, %s %.0f ms (then %d "
@@ -1118,7 +1530,7 @@ int main(int argc, char** argv) {
   };
   auto rewind = [&]() {
     session.WaitForWorker();
-    cfg.width = shown->ui().width(), cfg.height = shown->ui().height();  // (the head's size now: the new state's)
+    takeHeadSizes();  // (the heads' sizes now: the new state's)
     if (game) ui::SavePreferencesOf(game->L());
     shown = front.get();
     game.reset();
@@ -1126,6 +1538,7 @@ int main(int argc, char** argv) {
     std::string why;
     if (session.Rewind(&why)) return;
     Logf(LogLevel::Error, "moho64ui: the replay could not be started over: %s", why.c_str());
+    ui::AddMenuNotice("The replay could not be started over: " + why + ".");
     session.End();
     Logf(LogLevel::Info, "moho64ui: the game is left: back to the front end");
     freshFrontEnd();
@@ -1150,11 +1563,27 @@ int main(int argc, char** argv) {
       return;
     }
     session.WaitForWorker();  // (the game's state goes and a new one may come: not while a beat runs)
-    cfg.width = shown->ui().width(), cfg.height = shown->ui().height();  // (the head's size now)
+    takeHeadSizes();  // (the heads' sizes now)
     if (game) ui::SavePreferencesOf(game->L());  // (what the game changed: the next front end reads the file)
     shown = front.get();
     game.reset();
     sounds.StopAll();
+    if (request == 3) {
+      // (ours: the score screen's "watch this moment", GameSession::AskWatchMoment. The game ends, a front end's
+      // state is made anew as for a restart, and the game's replay is launched in it; the session then runs ahead
+      // to the moment. When the replay cannot start the menu comes up and says why in its notice line.)
+      const std::string file = session.TakeWatchReplay();
+      session.End();
+      Logf(LogLevel::Info, "moho64ui: the game is left for its replay: %s", file.c_str());
+      auto fresh = std::make_unique<ui::UserState>(&vfs, cfg);
+      if (fresh->Boot() && fresh->StartMainScript()) front = std::move(fresh), shown = front.get();
+      std::string why = "it has none";
+      if (!file.empty() && session.LaunchReplay(front->L(), file, &why)) return;
+      Logf(LogLevel::Error, "moho64ui: the game's replay could not be opened: %s", why.c_str());
+      ui::AddMenuNotice("The game's replay could not be opened: " + why + ".");
+      freshFrontEnd();
+      return;
+    }
     if (request == 2) {
       // (The loading screen comes up in a front end's state made anew: the old one stood still
       // through the game, its first loading screen's script threads asleep in it, and at the
@@ -1167,6 +1596,7 @@ int main(int argc, char** argv) {
         return;
       }
       Logf(LogLevel::Error, "moho64ui: the game could not be started over: %s", why.c_str());
+      ui::AddMenuNotice("The game could not be started over: " + why + ".");
     }
     session.End();
     Logf(LogLevel::Info, "moho64ui: the game is left: back to the front end");
@@ -1177,12 +1607,35 @@ int main(int argc, char** argv) {
     float eye[3], focus[3], right[3], zoom = 0;
     if (game && ui::CameraListener(game->L(), eye, focus, right, &zoom)) sounds.SetListener(eye, focus, right, zoom);
   };
+  // The graphics device lost for good (GameSession::ServeDevice: no device could be made again, or the map could not
+  // be opened again; the renderer's request 71 B, point 4): the program closes in order. One sentence for the player,
+  // in the log and, where there is a window, in a message box (as the missing shader compiler's above); the loops
+  // end after this frame and what follows them runs as at any end (the preferences written, the session's lines).
+  session.closeProgram = [&ok](const std::string& sentence) {
+    std::fprintf(stderr, "moho64ui: %s\n", sentence.c_str());
+    Logf(LogLevel::Error, "moho64ui: %s", sentence.c_str());
+#ifdef _WIN32
+    if (windowed) {  // (a headless run has nobody to read a dialog)
+      std::wstring wide(sentence.size() + 1, L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, sentence.c_str(), -1, wide.data(), static_cast<int>(wide.size()));
+      // (in front of the program's own window, which may fill the screen)
+      MessageBoxW(nullptr, wide.c_str(), L"FA Remastered", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    }
+#endif
+    ok = false;  // (the run's exit code says so)
+    ui::RequestExit();
+  };
   int done = 0;
   if (windowed) {  // live: real time, the mouse, until the window is closed (or for --frames frames)
     // The world is shown by the renderer in the game's window itself, the interface laid over it
     // on the card (no picture read back and copied again): the renderer track's way, with Chris's
     // go-ahead (2026-10-15). --gdi: the old way (see directWindow).
     ui::WindowHooks hooks;
+    {  // (the window's icon: the game's own, from its exe beside the init file, as an install has them)
+      const size_t slash = o.init.find_last_of("/\\");
+      const std::string folder = slash == std::string::npos ? std::string() : o.init.substr(0, slash + 1);
+      for (const char* exe : {"ForgedAlliance.exe", "SupremeCommander.exe"}) hooks.iconFrom.push_back(folder + exe);
+    }
     if (directWindow) {
       hooks.opened = [&](void* handle) {
         session.window = handle;
@@ -1192,6 +1645,13 @@ int main(int argc, char** argv) {
       hooks.direct = [&]() { return session.DrawsToWindow(); };
       hooks.present = [&](const ui::SoftwareTarget& layer, const ui::IntRect& changed) { session.PresentToWindow(layer, changed); };
       hooks.waitForFrame = [&]() { session.WaitForNextFrame(); };
+      // [head2] The second head's window: the renderer's second window on the window's picture (GameSession)
+      hooks.secondOpened = [&](void* handle, int w, int h) { return session.UseSecondWindow(handle, w, h); };
+      hooks.secondOn = [&]() { return session.SecondWindowOn(); };
+      hooks.secondLayer = [&](const ui::SoftwareTarget& layer, const ui::IntRect& changed) { session.GiveSecondLayer(layer, changed); };
+      hooks.secondDrawn = [&]() { return session.SecondWindowDrawnLastFrame(); };
+      hooks.secondCapture = [&](const std::string& path) { return session.CaptureSecondWindow(path); };
+      hooks.secondClosing = [&]() { session.CloseSecondWindow(); };
       // The game's beats on a thread of their own, the window showing the world meanwhile
       // (MOHO64UI_BEATS_HERE=1: on this thread, as before).
       session.beatsOnThread = std::getenv("MOHO64UI_BEATS_HERE") == nullptr;
@@ -1203,7 +1663,10 @@ int main(int argc, char** argv) {
       if (std::getenv("MOHO64UI_SHOW_ONLY_DURING_BEATS") != nullptr) hooks.busy = [&]() { return session.running() && session.BeatRunning(); };
       hooks.clock = [&](double seconds) { session.AdvanceClock(seconds); };
     }
+    // (the window's title while the picture is made anew after the graphics device was lost: GameSession::ServeDevice)
+    hooks.title = [&](std::function<void(const std::string&)> setTitle) { session.windowTitle = std::move(setTitle); };
     hooks.catchingUp = [&]() { return session.CatchingUp(); };
+    hooks.framePeriod = [&]() { return session.MenuFramePeriod(); };  // (the menu's flight: at most 60 frames a second)
     // (the hold ends at the top of the frame after the one its beat was reached in: that frame still showed the picture)
     hooks.held = [&]() {
       if (session.RewindArrived()) finishRewind();
@@ -1211,17 +1674,9 @@ int main(int argc, char** argv) {
     };
     hooks.statsLines = [&](std::vector<std::string>* lines) { session.StatsLines(lines); };
     hooks.frameGenerationOn = [&]() { return session.FrameGenerationOn(); };
-#ifdef _WIN32
-    // On trial (the engine, 2026-11-04): the window's frame thread on the big-cache processors, as the sim's beat
-    // thread is (core/placement.h). Off unless MOHO64UI_PIN_FRAME=1, until the frame times on Chris's game decide.
-    if (const char* pin = std::getenv("MOHO64UI_PIN_FRAME"); pin && std::strcmp(pin, "1") == 0) {
-      const uint64_t mask = place::BigCacheMask();
-      if (mask && SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask)))
-        Logf(LogLevel::Info, "moho64ui: the frame thread on the big-cache processors (%d of them)", place::BigCacheCount());
-      else
-        Logf(LogLevel::Info, "moho64ui: MOHO64UI_PIN_FRAME: no big-cache processors here; the frame thread stays where it is");
-    }
-#endif
+    // (The window's frame thread is not pinned to the big-cache processors, where the sim's beat thread is: tried on
+    // 2026-11-04 with a switch MOHO64UI_PIN_FRAME, it LOST, 11.20 -> 16.40 ms a frame in the middle at 4K, the two
+    // threads sharing that half; docs/ui-benchmarks.md. The switch went on 2026-11-12, docs/ui-switches.md.)
     done = ui::RunWindow([&]() -> ui::UserState& { return *shown; }, width, height, o.frames,
                          [&](double seconds, ui::SoftwareTarget& target) {
                            // (MOHO64UI_LONG_FRAMES: the host step's parts, for the log of a long frame)
@@ -1229,12 +1684,17 @@ int main(int argc, char** argv) {
                            auto timed = [&](const char* what, auto&& f) {
                              MOHO_ZONE("ui: host step");  // (its name as the zone's text)
                              MOHO_ZONE_TEXT(what, std::strlen(what));
+                             ui::FramePartScope part(what);  // (the freeze watch, user/events.h)
                              if (longFrames.thresholdMs <= 0) return f();
                              const auto t0 = std::chrono::steady_clock::now();
                              f();
                              longFrames.Note(what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                            };
                            session.InterfaceRendered();  // (what the interface's drawing handed to the card is this frame's)
+                           // (the graphics device lost: where the window's picture shows the frame it asks after
+                           // showing it, PresentToWindow; here for the pictures read back, --gdi and a window whose
+                           // picture would not open: between the interface's drawing, which drew them, and the next)
+                           if (!session.DrawsToWindow()) session.ServeDevice();
                            timed("(host: the picture opened)", [&] { session.OpenPictureIfDue(); });
                            if (session.Loading()) ++loadingDrawn;
                            timed("(host: the sounds)", [&] {
@@ -1256,6 +1716,28 @@ int main(int argc, char** argv) {
                              // first front end's too, before any game)
                              static const int captureAt = std::getenv("MOHO64UI_CAPTURE_FRAME") ? std::atoi(std::getenv("MOHO64UI_CAPTURE_FRAME")) : 300;
                              if (!game && !gameSeen && !session.Loading() && ++frontFrames == captureAt) session.CaptureWindow(windowCapture + "_front.png");
+                             // (the main menu's flight at battle ticks: MOHO64UI_MENUFLIGHT_CAPTURES=600,1500,2050 gives
+                             // <prefix>_flight_<tick>.png for each, its first loop)
+                             if (menuFlight && !game && !session.Loading()) {
+                               static std::vector<int> flightAt = [] {
+                                 std::vector<int> at;
+                                 const char* list = std::getenv("MOHO64UI_MENUFLIGHT_CAPTURES");
+                                 for (const char* c = list; c && *c;) {
+                                   at.push_back(std::atoi(c));
+                                   c = std::strchr(c, ',');
+                                   if (c) ++c;
+                                 }
+                                 return at;
+                               }();
+                               for (int& t : flightAt)
+                                 if (t > 0 && menuFlight->loops() == 0 && menuFlight->tick() >= static_cast<uint32_t>(t) &&
+                                     menuFlight->state() == ui::MenuFlight::State::Running) {
+                                   session.CaptureWindow(windowCapture + "_flight_" + std::to_string(t) + ".png");
+                                   Logf(LogLevel::Info, "moho64ui: the menu's flight captured at tick %u", menuFlight->tick());
+                                   t = 0;
+                                   break;
+                                 }
+                             }
                              if (game && ++capturedFrames == captureAt) session.CaptureWindow(windowCapture + "_game.png"), gameSeen = true;
                              if (!game && gameSeen && !session.Rewinding() && ++menuFrames == 300) session.CaptureWindow(windowCapture + "_menu.png");
                              if (!game && session.Loading() && ++loadingFrames == 90) session.CaptureWindow(windowCapture + "_loading.png");
@@ -1274,6 +1756,10 @@ int main(int argc, char** argv) {
                            timed("(host: the game's beats)", [&] { session.Advance(seconds); });
                          },
                          fullScreen, hooks);
+    // The window closed while a game still loads (2026-11-09, the review): the launch is dropped first. With beats in
+    // the load its thread parks until a frame serves it, and no frame comes any more, so the wait below never ended:
+    // the program stayed on without a window, the preferences were not written, a launcher's .bat never returned.
+    if (session.Loading()) session.End();
     session.WaitForBeat();  // (a beat still on its thread at the end: done before anything looks at the game again)
     if (done < 0) ok = false;
   } else {
@@ -1289,7 +1775,22 @@ int main(int argc, char** argv) {
 #endif
       Logf(LogLevel::Info, "moho64ui: without a window, at the PC's clock (MOHO64UI_REAL_TIME)");
     }
+    // The frame watchdog (2026-11-12, the review of 2026-11-09, section 6: "a frame over 100 ms goes unnoticed in
+    // tests"): each frame's own work is timed by the PC's clock, the interface's frame (its scripts, the program's
+    // per-frame work, the world's picture where one is made) and what is done for the interface round a beat (the
+    // beats' step less the simulation's own time). A frame over 100 ms is logged, and the run's end says how many
+    // there were and the longest. Loads are not in it: the game's start and its end are steps of their own below, and
+    // a game's first five frames (the world's picture opens in them: 5 s in a run that reads it back) are logged as
+    // such and not counted.
+    // A run without a window only: a window's long frames are MOHO64UI_LONG_FRAMES' (run_window.cpp). The lab's
+    // suite reads the lines (long_frames.sh).
+    int longFrames = 0, gameFrom = -1000;
+    bool wasInGame = false;
+    double longestFrameMs = 0;
+    auto msBetween = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     for (; done < o.frames && !ui::ExitRequested(); ++done) {
+      ui::NoteFrame();  // (the freeze watch, user/events.h)
+      ui::NoteFramePart("a frame's work round the interface (a game's start or end, the beats)");
       double seconds = 1.0 / 60.0;
       if (realTime) {
         const auto now = Clock::now();
@@ -1298,15 +1799,57 @@ int main(int argc, char** argv) {
       }
       if (session.RewindArrived()) finishRewind();
       if (session.Rewinding() && game) heldUiSeconds += seconds;
-      if (!(session.Rewinding() && !game)) shown->Frame(seconds);  // (a jump back held: not the front end from before)
+      const auto frameFrom = Clock::now();
+      {
+        ui::FramePartScope part("the interface's frame");
+        if (!(session.Rewinding() && !game)) shown->Frame(seconds);  // (a jump back held: not the front end from before)
+      }
+      const double frameMs = msBetween(frameFrom, Clock::now());
+      // (--menu-flight: the main menu's battle while no game is there, as the window's menu would show it; its end
+      // starts it over at once, nothing to cover)
+      if (menuFlight && !game && !session.Loading() && !session.running() && !startingUp) {
+        using FS = ui::MenuFlight::State;
+        if (menuFlight->state() == FS::Idle) menuFlight->Begin();
+        menuFlight->WaitLoaded();  // (its load waited for: these frames go faster than the PC's clock, a test's waits count them)
+        menuFlight->Advance(seconds, true);
+        if (menuFlight->state() == FS::Ended) menuFlight->Restart();
+      }
+      const auto beatsFrom = Clock::now();
+      const double simBefore = ui::Times().simBeats;
       session.Advance(seconds);
+      const double roundBeatMs = (std::max)(0.0, msBetween(beatsFrom, Clock::now()) - (ui::Times().simBeats - simBefore) * 1000.0);
+      const bool inGame = static_cast<bool>(game);
+      if (inGame && !wasInGame) gameFrom = done;
+      wasInGame = inGame;
+      if (frameMs + roundBeatMs > 100.0) {
+        const bool first = inGame && done - gameFrom <= 5;
+        if (!first) ++longFrames, longestFrameMs = (std::max)(longestFrameMs, frameMs + roundBeatMs);
+        // (with MOHO64UI_LONG_FRAMES set: what ran long in it, as a window's long frames are told: the engine functions
+        // the scripts called, the host's parts, a Lua collection; the six longest)
+        std::string inIt;
+        std::vector<std::pair<const char*, double>>& notes = ui::LongFrames().notes;
+        std::stable_sort(notes.begin(), notes.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (size_t i = 0; i < notes.size() && i < 6; ++i) {
+          char one[200];
+          std::snprintf(one, sizeof one, "%s%s %.0f", i ? ", " : "; in it: ", notes[i].first, notes[i].second);
+          inIt += one;
+        }
+        Logf(LogLevel::Info, "moho64ui: a long frame: %.0f ms (frame %d: the interface's frame %.0f ms, round the beat %.0f ms%s)%s", frameMs + roundBeatMs,
+             done, frameMs, roundBeatMs,
+             first ? "; a game's first frames, not counted" : inGame ? (session.Loading() ? "; a game loading" : "; in a game") : "; in the front end",
+             inIt.c_str());
+      }
+      ui::LongFrames().notes.clear();  // (this frame's)
       listen();
       sounds.Update(static_cast<float>(seconds));
       leaveOrRestart();
       startGameInterface();
+      session.ServeDevice();  // (the frame's end: a picture drawn in it found the graphics device lost, GameSession::ServeDevice)
       if (realTime) std::this_thread::sleep_until(last + std::chrono::microseconds(16667));
     }
+    Logf(LogLevel::Info, "moho64ui: long frames (over 100 ms of the interface's work): %d, the longest %.0f ms", longFrames, longestFrameMs);
   }
+  ui::EndFrames();  // (the freeze watch: what follows is the program's end, not a frame)
   if (o.frames) Logf(LogLevel::Info, "moho64ui: ran %d frames", done);
   // (the program closes: CScApp::Destroy writes the preferences; in a jump back held before the new interface is there,
   // the game's were written when it went, and the front end shown holds older ones)
@@ -1338,6 +1881,11 @@ int main(int argc, char** argv) {
     if (target.SavePng(screenshot)) Logf(LogLevel::Info, "moho64ui: screenshot %s", screenshot.c_str());
     else Logf(LogLevel::Error, "moho64ui: cannot write %s", screenshot.c_str());
   }
+  // (the report bundle's first part: what the player did last, in the log of every run that ends in order; ours)
+  ui::LogLastEvents("the program ends", 200);
+#ifdef MOHO64UI_WORLD_PICTURE
+  render::LogFlush();  // (a line the renderer was half-way through printing on this thread: into the log now)
+#endif
   ui::ReportStubCalls();
   if (o.listBindings) ui::ListBindings();
   return ok ? 0 : 1;

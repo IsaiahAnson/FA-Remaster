@@ -7,8 +7,10 @@
 // How its sound manager limits and fades is not read; what is here follows the sound files' own
 // settings. How it ducks the other sounds under a voice is read (sound/sound_system.h, at Duck).
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/log.h"
@@ -148,9 +150,18 @@ int l_HasLocalizedVO(lua_State* L) {
   lua_pushboolean(L, s && s->HasLanguage(luaL_checkstring(L, 1)));
   return 1;
 }
-// DisableWorldSounds(), EnableWorldSounds(): the world's own sounds (units, weapons) are not
-// played yet, so there is nothing to switch.
-int l_Nothing(lua_State*) { return 0; }
+// DisableWorldSounds(), EnableWorldSounds(): the world's own sounds (units, weapons) off and on (FAF's score screen
+// switches them off before its own, score.lua CreateDialog; gamemain.lua switches them on). INFERRED what the
+// original's do beyond the names: SoundSystem::SetWorldEnabled says what ours does. (Until 2026-11-10 they did
+// nothing: the battle went on sounding under the score screen; the review of 2026-11-09, toolkit T5.)
+int l_DisableWorldSounds(lua_State* L) {
+  if (sound::SoundSystem* s = System(L)) s->SetWorldEnabled(false);
+  return 0;
+}
+int l_EnableWorldSounds(lua_State* L) {
+  if (sound::SoundSystem* s = System(L)) s->SetWorldEnabled(true);
+  return 0;
+}
 
 // moho64ui_SoundInfo() -> {played = cues played so far, wave = the last one's wave ("Interface#11"),
 // world = how many of them were sounds of the world, duck = the duck now (0..1)}
@@ -160,6 +171,9 @@ int l_SoundInfo(lua_State* L) {
   lua_pushstring(L, "played");
   lua_pushnumber(L, s ? s->played() : 0);
   lua_rawset(L, -3);
+  lua_pushstring(L, "worldOn");  // (the world's sounds switched on: DisableWorldSounds / EnableWorldSounds)
+  lua_pushboolean(L, !s || s->worldEnabled());
+  lua_rawset(L, -3);
   lua_pushstring(L, "wave");
   lua_pushstring(L, s ? s->lastWave().c_str() : "");
   lua_rawset(L, -3);
@@ -168,6 +182,17 @@ int l_SoundInfo(lua_State* L) {
   lua_rawset(L, -3);
   lua_pushstring(L, "duck");
   lua_pushnumber(L, s ? s->duck() : 0);
+  lua_rawset(L, -3);
+  // (the running sounds whose entity the simulation no longer has: at the game's last check, every tenth beat, and
+  // the most at any check of this run; GameSession::CheckLoopEntities)
+  lua_pushstring(L, "goneLoops");
+  lua_pushnumber(L, s ? s->goneLoops() : 0);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "goneLoopsMost");
+  lua_pushnumber(L, s ? s->goneLoopsMost() : 0);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "loops");  // (the entities' running sounds kept now, heard or not)
+  lua_pushnumber(L, s ? static_cast<double>(s->LoopEntities().size()) : 0);
   lua_rawset(L, -3);
   return 1;
 }
@@ -223,6 +248,34 @@ int l_SoundPlace(lua_State* L) {
   lua_pushnumber(L, right);
   return 2;
 }
+// moho64ui_SoundCategory(name) -> {limit = sounds of it at a time (255: none), replace = whether a new sound takes
+// the oldest one's place when it is full (else it is not played), behaviour = the file's own number for that,
+// sounds = how many of its sounds sound or wait now, voices = how many voices those are}; nil: no such category
+int l_SoundCategory(lua_State* L) {
+  sound::SoundSystem* s = System(L);
+  const std::string name = luaL_checkstring(L, 1);
+  int index = -1;
+  for (size_t i = 0; s && i < s->categories().size(); ++i)
+    if (s->categories()[i].name == name) index = static_cast<int>(i);
+  if (index < 0) return 0;
+  const sound::Category& cat = s->categories()[static_cast<size_t>(index)];
+  int voices = 0;
+  const int sounds = s->mixer().CountOf(index, nullptr, &voices);
+  lua_newtable(L);
+  auto field = [&](const char* name, double value) {
+    lua_pushstring(L, name);
+    lua_pushnumber(L, value);
+    lua_rawset(L, -3);
+  };
+  field("limit", cat.maxInstances);
+  field("behaviour", cat.fullBehaviour);
+  field("sounds", sounds);
+  field("voices", voices);
+  lua_pushstring(L, "replace");
+  lua_pushboolean(L, cat.replaceOldest);
+  lua_rawset(L, -3);
+  return 1;
+}
 // moho64ui_SoundVoices() -> a text: one line for every voice that plays or waits
 int l_SoundVoices(lua_State* L) {
   sound::SoundSystem* s = System(L);
@@ -269,6 +322,41 @@ int l_SoundMix(lua_State* L) {
   return 1;
 }
 
+// moho64ui_SoundDevice(kind, milliseconds [, lostAfterMs, awayMs]) -> what the device says of itself, the frames
+// mixed meanwhile; nil when there is none to be had (or one runs already: a live window's). For tests in a run
+// without a window, which has no device: one is opened here, left to run for that many REAL milliseconds (the run
+// waits), and closed again. Kind "silent": the mixer on the clock with no output (SoundSystem::RunWithoutDevice).
+// Kind "output": the system's default output, as a live window opens it; it plays what the mixer holds (nothing,
+// unless the test started a sound), and with lostAfterMs it loses its output that long after it opened and finds
+// none for awayMs after that (sound/device.h SetDeviceTestLoss; the Windows session device).
+int l_SoundDevice(lua_State* L) {
+  sound::SoundSystem* s = System(L);
+  const std::string kind = luaL_checkstring(L, 1);
+  const int ms = static_cast<int>(luaL_checknumber(L, 2));
+  if (!s || s->HasDevice() || ms < 0 || ms > 10000 || (kind != "silent" && kind != "output")) {
+    lua_pushnil(L);
+    return 1;
+  }
+  if (kind == "output") {
+    sound::SetDeviceTestLoss(static_cast<int>(luaL_optnumber(L, 3, -1)), static_cast<int>(luaL_optnumber(L, 4, 0)));
+    const bool open = s->OpenDevice();
+    sound::SetDeviceTestLoss(-1, 0);
+    if (!open) {
+      lua_pushnil(L);
+      return 1;
+    }
+  } else {
+    s->RunWithoutDevice();
+  }
+  const int64_t before = s->mixer().framesMixed();
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  const std::string state = s->DeviceState();
+  s->CloseDevice();
+  lua_pushstring(L, state.c_str());
+  lua_pushnumber(L, static_cast<lua_Number>(s->mixer().framesMixed() - before));
+  return 2;
+}
+
 int l_GetCueBank(lua_State* L) {
   std::string bank, cue;
   moho::SoundNames(L, 1, &bank, &cue);
@@ -301,16 +389,18 @@ void RegisterSoundBindings(lua_State* L) {
   SetGlobal(L, "PauseVoice", l_PauseSound);
   SetGlobal(L, "AudioSetLanguage", l_AudioSetLanguage);
   SetGlobal(L, "HasLocalizedVO", l_HasLocalizedVO);
-  SetGlobal(L, "DisableWorldSounds", l_Nothing);
-  SetGlobal(L, "EnableWorldSounds", l_Nothing);
+  SetGlobal(L, "DisableWorldSounds", l_DisableWorldSounds);
+  SetGlobal(L, "EnableWorldSounds", l_EnableWorldSounds);
   lua_register(L, "moho64ui_SoundInfo", l_SoundInfo);
   lua_register(L, "moho64ui_SoundBanks", l_SoundBanks);
   lua_register(L, "moho64ui_SoundBanksRead", l_SoundBanksRead);
   lua_register(L, "moho64ui_SoundListener", l_SoundListener);
   lua_register(L, "moho64ui_SoundAt", l_SoundAt);
   lua_register(L, "moho64ui_SoundVoices", l_SoundVoices);
+  lua_register(L, "moho64ui_SoundCategory", l_SoundCategory);
   lua_register(L, "moho64ui_SoundPlace", l_SoundPlace);
   lua_register(L, "moho64ui_SoundMix", l_SoundMix);
+  lua_register(L, "moho64ui_SoundDevice", l_SoundDevice);
 }
 
 }  // namespace moho::ui

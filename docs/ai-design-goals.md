@@ -327,3 +327,291 @@ the duels showed. The duels are 1v1 on SETONS_R against FAF's adaptive AI and M2
     out (17 attacks against 2) but those attacks traded worse (lost per killed 10.1 against 7.3) and the duels lasted
     no longer. The army's own estimate of the fights it goes into is what decides here, not the rule that sends it.
 
+37. **The army is recalled for the enemy in the base, not for the enemy that could come (helpers aicore4 / aicore5 /
+    aicore6, 2026-11-09 to 11; refines 20 and 36's third item).** The recall took every unit home while enemy mass of
+    300 or more *could come* to a base zone, and renewed itself every think; against M28 and FAF that was most of the
+    game, so the army sat at home with no operation in 71-95% of the minutes, and the guard posts at the outlying
+    extractors, which get only the units the defence leaves, had no guard at all in most minutes. Now the recall
+    counts the enemy *in* the base zone; a defence sends 1.5 times the enemy in the zone plus a quarter of what else
+    can come; and a new attack needs the free army to be 2.5 times the enemy army known within 600 of our start, so
+    that coming out again (36's finding: it went out and traded worse) happens only with a real edge.
+    Judged on main 3f942bb3 (16 seeds a set, full games with fog on SETONS_R, paired by seed against the same build
+    without it; tools/board.py --games b144 hb3w): against FAF's veteran AI 9 wins of 16 against 3, score +11.9
+    (p 0.071), 13 seeds better and 3 worse, extractor mass lost by minute 20 down 4.1k a game (p 0.009); against FAF's
+    rush AI 11 wins of 16 against 4, +10.8 (p 0.016), 11 better and 5 worse; against M28 no win either way (0 of 16),
+    +0.4 (p 0.71), 9 better and 7 worse: not worse. The guard posts at the outlying extractors stood without a guard
+    in 9-10% of the minutes 8-20 against FAF (50-56% before) and in 53% against M28 (96% before). Landed as batch 156
+    (2026-11-12). It is the first half of Chris's line of 2026-11-06 (hold back when losing, then come back out, where
+    M28 only sits); whether a fight is worth coming out for is still the army's own estimate (36).
+
+38. **Never in an ally's base (Chris, 2026-11-04, goal 31; built 2026-11-10).** The rule had no code. An ally's base
+    is the zones within 150 of land travel of its start that are nearer to its start than to ours; their mass points
+    are left out of our list, so no engineer of ours is sent there. In the all-AI 4v4 on SETONS_R one army held an
+    extractor in an ally's base from minute 5 to 20 before; none now, with the same extractors in all (112 / 119 / 106
+    / 104 against 114 / 117 / 107 / 105 at minutes 5 / 10 / 15 / 20). With no ally nothing changes: a 1v1 duel is
+    identical beat for beat. Still open: the other build sites (power, factories, defences) and the reclaim trips
+    do not yet ask whose base a zone is. Landed as batch 147 (2026-11-11).
+
+39. **How the extractors are kept alive (Chris, 2026-11-11).** His words, after the raid bench below: "for mass
+    extractors not every single one must be protected at all cost I think early on a basic level of defense is good
+    enough but establishing map control, navy, air, land and pushing in and keeping a strong deterrent force for each
+    unit type is better at keeping those mexes alive vs building defenses around them though you still can just
+    early on it shouldn't be the focus and a few turrets throughout should be more than enough since a big army of t1
+    + t2 navy patroling stops air attacks and navy from taking out mexes while a small air force at key choke points
+    and undefended areas by navy helps cover those." So the goal is: (1) early, a basic level only - a few turrets,
+    spread, cheap, never one per extractor and never the focus; (2) the main answer is active - map control and
+    pushing in, with a deterrent force kept in each domain (land, navy, air); (3) a patrolling T1 + T2 navy covers
+    the extractors in its reach against air and naval raids; (4) a small air force stands at key choke points and
+    over what the navy does not cover. Candidates are judged against this as well as by the scoreboard: a change
+    that wins by turrets everywhere is against the design (the goals stay adjustable when games show a better way,
+    with the reason written here).
+
+40. **What a raid costs and what stops it (the raid bench, 2026-11-10).** A scripted bench without AI or fog: three
+    T2 extractors (2,700 mass) of ours, Seraphim T1 tanks walking in from 134 away. Undefended, 6 tanks kill all
+    three in 90 seconds. One T1 point defence (275 mass) at the group stops 12 tanks with no extractor lost, one T2
+    point defence stops 24. T1 artillery standing at the extractors holds too: at 1.5 times the raiders' mass it
+    loses 0-4% of the extractors, at 0.8 times 8-33%; our T1 tanks are the worst guard (a third lost at 1.5 times).
+    So what the games lose (16k mass of extractors by minute 20 against FAF, two thirds of it 150-300 from the
+    start) is lost where nothing of ours stands in time, not because our units cannot hold: the answer is where the
+    army stands and how early it exists (39's main line), and a single turret pays only at the few richest groups.
+
+41. **Tried on 2026-11-10 / 11 for "hold what we own"; each on hb3 (37), paired by seed against it.** First on the
+    base before the engine's batch 144 (8 seeds a set, the first 21 minutes; extractor mass saved by minute 20 a
+    game): (a) *the early army on the pros' curve* (aicore3's form of 2026-11-06, then "not proven" on M28 minutes;
+    the pros' replays open with tanks and engineers from the first factory, 4,230 mass of army at minute 10 where
+    ours had 1,100-1,600): army at minute 10 3,700-4,500, extractors saved 6.7k against FAF veteran (p 0.008), 3.4k
+    against FAF rush, 9.8k against M28 (p 0.02), five FAF games won before minute 21, but two of eight commanders
+    dead before minute 21 against M28. (b) *A few turrets* (the defence's class is the raid's - point defence for a
+    land raid, anti-air where aircraft hit our structures, the base too - one defence at a raided or rich zone, at
+    most four of a class on the map): 1.8k saved against FAF veteran, 4.9k against M28, nothing against FAF rush;
+    within the noise. (c) *Every raided zone gets its detachment* (not only the first the defence can hold): 2.4k
+    and 1.7k saved against FAF, 1.8k more lost against M28; within the noise. (d) *The defence by what attacks the
+    place without a cap* (up to three defences at every raided zone): our income at minute 20 fell by 64 against
+    FAF rush (p 0.008) and four of eight commanders died before minute 21 against M28. Dropped: the mass went into
+    turrets, which is also what 39 speaks against.
+    Again on main 3f942bb3 (after the engine's batch 144, which changed every AI game), 16 seeds a set, each
+    candidate's first 21 minutes against hb3's full games cut there (tools/board.py --to 21): (a) the early army:
+    extractor mass saved by minute 20 6.6k against M28 (p 0.002), 4.6k against FAF veteran (p 0.002), 6.2k against FAF
+    rush (p 0.005); the army at minute 10 3,950-4,840 mass against 970-1,280; 6 FAF games won before minute 21, and
+    against M28 no commander lost before it (hb3: 2 of 16); the price: our income at minute 10 lower (98-127 against
+    121-132; it is back ahead by minute 20, +37 to +52, p 0.06-0.13) and more T1 bombers lost against M28 by minute 20
+    (29 against 16). It serves 39's main line (an army that holds the map early) and the pros' openings (tanks from
+    the first factory), and goes on to full games (16 seeds x 3) before any verdict. (b) a few turrets: 2.5k saved
+    against FAF rush (p 0.03), nothing against FAF veteran or M28. (c) a detachment for every raided zone: mixed -
+    against FAF rush 4.4k saved and income at minute 20 +37 (p 0.004 / 0.009), income +37 against FAF veteran
+    (p 0.03), but 3.6k more lost against M28 (p 0.08). (e) the free army stands in the middle of the economy it
+    protects (39's map control, first land form): no effect (2.6k more lost against M28, p 0.12; FAF within 0.5k). (f)
+    the navy patrols the coastal water zones beside our economy (39's navy line, first form): no effect (all within
+    1.2k, p 0.19 or more). (g) the interceptors go where enemy aircraft last hit our structures (39's air line, first
+    form): no effect (1.6k more lost against FAF veteran, p 0.025; FAF rush +0.1k; 16 full games against M28: score
+    +0.7, p 0.36, extractors 0.2k more lost, p 0.89). (e)-(g) are first forms of Chris's land, navy and air lines that
+    moved nothing yet; the lines stay the direction.
+
+42. **The early army landed; the bombers' rule did not (2026-11-13; full games of 41's (a), and of one more).**
+    *The early army on the pros' curve* (41 (a)) in full games on main 3f942bb3, 16 seeds a set, paired by seed
+    against 37's build (tools/board.py --games hb3w ea8w): against FAF's veteran AI 12 wins of 16 against 9, score
+    +12.1 (p 0.136), 12 seeds better and 4 worse, extractor mass saved by minute 20 4.6k a game (p 0.002), the
+    games shorter (33 minutes against 43) and the trade better (mass lost per mass killed 0.60 against 1.12);
+    against FAF's rush AI 12 of 16 against 11, +12.6 (p 0.005), 13 better and 3 worse, 6.2k saved (p 0.005), 23
+    minutes a game against 38; against M28 no win either way (0 of 16), +1.7 (p 0.276), 9 better and 7 worse, 6.6k
+    saved (p 0.002): not worse. The army at minute 10 is 3,950-4,840 mass against 970-1,280. The price is as in the
+    screens: income at minute 10 lower (98-127 against 121-132), ahead again by minute 20 (+37 to +52, p 0.06-0.13);
+    against M28 more T1 bombers are lost (30 a game against 17). By the kept rule (better beyond the noise against
+    FAF, not worse against M28) it landed as batch 161 (2026-11-13). With 37, our AI now wins 24 of these 32 games
+    against FAF's two AIs where the build before 37 won 7; against M28 it has still won none of 16, and that is
+    where the next candidates are aimed (Chris's lines of 2026-11-06: combined arms, a retreat and a return as one
+    group; 39's deterrent forces).
+    *No T1 bombers against ships that shoot at aircraft* (the bombers died there after minute 15: 58-60 lost a game
+    against FAF, 5.2-5.4k mass): with the rule our AI in effect has no T1 bombers (none lost, none at minute 20); the
+    games are not better: against FAF's rush AI score -2.5 (p 0.054), 11 seeds worse and 4 better, 0.6k more
+    extractor mass lost (p 0.015); against FAF's veteran AI -1.4 (p 0.79), 7 and 7; against M28 +1.3 (p 0.11), 10
+    better and 4 worse, no win. Not taken: the games say the bombers that die over ships are not a plain loss, and
+    what to do with that mass instead is a question for the combined-arms candidates, not for a ban.
+
+43. **A ledger of the games lost to M28, and the navy's factories (helper aicore8, 2026-11-13).** No more blind
+    rules: the 16 full games of 42's build against M28 were taken apart from their logs (what killed our mass,
+    where, when; four replayed with a read-only probe that gives every kill its place, proven identical beat for
+    beat). Over the 16 games we lose 2,407k mass and kill 438k (5.5 to 1). The five largest causes: (1) *ships
+    shelling our coastal base*, 818k, a third of all we lose (a BlackOps bombardment ship 495k, cruisers 232k), from
+    100-150 away; M28's navy is 23.9k mass by minute 20 against our 2.5k, and our aircraft go at the ships one at a
+    time (112k of anti-ship aircraft lost for 111k of ships killed by air); (2) *mobile artillery*, 607k, the
+    largest killer before minute 20: it takes the outlying extractors (24 a game by minute 20, half of them by
+    artillery never seen) while our army stands in the base; (3) *the base's defence feeds units into fire it
+    cannot answer*: 68 defence decisions had the estimate at 0.82 and the real share at 0.18; (4) M28's tanks and
+    bots finishing the base, 335k; (5) gunships, 206k, and our commander in 7 of 16 games. Against FAF's veteran
+    AI, whose army is mostly direct fire, the same army trades 0.77 to 1.
+    *Why our navy did not exist:* not the ships wanted (the rule of 22 asked for more than we had) but the
+    factories: one naval factory until minute 16-18 where M28 has four by minute 10; that one stops building to go
+    to T2; factories ordered after minute 14 are killed half built (of 38 finished naval factories lost over the
+    16 games, 26 went to torpedo bombers); and under fog the known enemy ship mass is about half the real one.
+    *The change (landed as batch 163):* on a naval map two naval factories from minute 5 and one more every two
+    minutes, up to four, built while the sea is still empty. Full games on main 3f942bb3, 16 seeds a set, paired
+    by seed against 42's build (tools/board.py --games ea8w nvy1w): against M28 score +2.7 (p 0.021), 13 seeds
+    better and 3 worse, the games last 29.2 minutes against 26.0, still no win (0 of 16); against FAF's veteran AI
+    12 of 16 won as before (+1.7, p 0.71, 8 and 8); against FAF's rush AI 12 of 16 as before (-0.2, p 0.95, 9 and
+    7). It is the first change that moves the M28 result beyond the noise, and it is not worse against FAF: the
+    kept rule's sense (better beyond the noise somewhere, not worse elsewhere). It serves 39's deterrent force at
+    sea and 22's answer to ships from the sea, and adds no turret. In its 21-minute screens nothing moved: the
+    ships' damage falls after minute 15-20, so a navy change needs full games to be judged. The next limit, seen
+    in its first game: the four factories stand idle once the ships wanted (22's rule, by the known enemy mass) are
+    built, while M28 has two to four times that.
+    Four more candidates from the same ledger are in screens (one change each over 42's build): the anti-ship
+    aircraft strike as one wing; a defence that loses the real trade rests and the army regroups; the commander's
+    refuge is the inland base zone our mobile anti-air covers most; the ships fight only as a gathered fleet.
+    Nothing new was proposed for cause (2): 36, 41 and 42 already tried near it.
+
+44. **The lag after a kill, and the navy's cost to the commander (helper aicore9, 2026-11-14; read by the engine
+    lead).** Chris's test of 13 November: "when a greater threat is killed there is a minor lag before it attacks".
+    The measure (aicore9's lag1.py): a fight in which at least 1,000 mass of enemy mobile units died while no
+    operation of ours ran, and the seconds until our next operation. Against FAF's veteran AI the base build
+    (43's) waited a median 68 s (32 such fights over 16 games), against FAF's rush AI 96 s; the ratio was 2-6
+    there, above every attack threshold: what held the army was the strength it still *remembered* of units it
+    had seen die (they faded over 60 s as if they had only walked out of sight) and the scouts' waits.
+    *Forget what was seen to die* (pk1w, landed as batch 169): a mobile enemy unit that dies in the army's sight
+    leaves its memory at once, and the strength remembered drops by that unit's rating (the native
+    `Remastered.AISeenDead`: it only counts, until an army's own script asks it to forget, as ours does). Full games, 16 seeds a set, paired by seed against 43's build: against
+    FAF's veteran AI 15 of 16 won and none lost (the base 12 and 4), score +10.4 (p 0.027), 13 seeds better and 3
+    worse; against FAF's rush AI +4.9 (p 0.231), 9 and 7; against M28 +0.1 (p 0.949), 9 and 7, no win either way.
+    The lag: 41 s against 68 s (veteran, p 0.078 over the pooled fights) and 74.5 s against 96 s (rush, p 0.469).
+    Better beyond the noise against one AI and not worse against the others: the kept rule. (The lead of 14
+    November had asked for the lag itself shorter at p < 0.05 as well; it is shorter in both sets, but not by
+    that much: noted for the check.)
+    *No scouts' look at a target the army sees now* (pk2w): the lag shorter (49 s against 68 s, p 0.235; 76 s
+    against 96 s, p 0.469), the games not better (veteran +2.6, p 0.83; rush -2.3, p 0.15; M28 identical in all
+    16). Not taken.
+    *The navy's cost:* a probe of 43's navy candidate (the navy grows with the navy it sees, nvy2w: -1.6 against
+    M28, p 0.12, 4 better and 12 worse) found its losses in the commander, not at sea: in every first fall-back one
+    tactical missile of a Seraphim T2 launcher, unseen from 196-255 away, took half the commander's health while 5-9
+    of our engineers stood within 20 and none repaired it (the repair rule took only idle engineers); its refuge
+    (726, 190) had no anti-air and no point defence at all; and the naval factories were ordered 12-26 times a game
+    for 4-5 that stood. Three answers, each alone against 43's build on M28: an order cap per site (nvy3w, with
+    nvy2w) -1.0 (p 0.30), 7 better and 9 worse; the refuge where our anti-air is (cmr2w) -0.4 (p 1.0), 14 of 16
+    games identical; the engineers beside a hurt commander repair it (acr1w) +0.2 (p 0.62), 4 and 3. All three
+    together (nvc1w) -1.5 (p 0.10), 7 and 9. None taken. One anti-missile defence by the commander's work area once a
+    missile has hit it (tmd1w: one, not a ring) works as meant (seed 16016: hit at tick 10370, ordered 10 s later),
+    but on 43's build a missile reaches the commander in only 2 of 16 games, so a set cannot judge it: kept for a
+    navy candidate that makes missiles the commander's danger again.
+
+45. **Three answers from 43's ledger, in full games on today's AI (helper aicore10, 2026-11-15; read by the engine
+    lead).** 43's ledger names the ships shelling our base, and our anti-ship aircraft and ships thrown in one by one,
+    as the largest causes of the games lost to M28. Three answers built on 13 November were only screened (21-minute
+    games end before that damage) and are now ported, each alone, onto main's AI (44's build) and played in full
+    against M28, 16 seeds, paired against a fresh set of main's own (the engine's fixes since 11 November play some
+    seeds differently from the older sets, so those cannot pair): main itself 0 of 16 won, 29.5 minutes a game.
+    *The anti-ship aircraft strike as one wing* (they gather at the start and go once they weigh 0.6 of the ships'
+    mass, at least 4): score -0.2 (p 0.86), 8 better and 8 worse; the trade better (5.65 mass lost per mass killed
+    against 7.11, 30 bombers lost a game against 34), the outcome not. *The ships fight only as a gathered fleet* (a
+    fight starts when 70% of our ship mass is at the home water): +3.2 (p 0.85), 5 better and 11 worse; the +3.2 is
+    almost all one game, the first win against M28 of any of our builds (seed 15015, minute 13.8), and that win was
+    not the fleet's: M28's commander walked 298 from its start and our T1 artillery killed it. *A defence that loses the trade rests 3 minutes and the
+    army regroups* (600 mass lost for at least twice its kills in 60 s): -0.4 (p 0.50), 4 better, 4 the same, 8 worse,
+    and more extractor mass lost by minute 20 (-504, p 0.029). None taken (the kept rule). What it says: one change at
+    a time does not move M28's games; the wing's better trade (and the fleet's ships, +555 mass at minute 20 in 11
+    of 14 seeds) point to the two together, with more ships (43: M28 has two to four times our navy by minute 20),
+    as the next candidate.
+
+46. **The forgetting of 44 checked again on today's engine, and kept (the check of the Opus days, 2026-11-17).** 44's
+    change (batch 169) had landed on the games' outcome alone: the wait after a won fight was shorter, but only at
+    p 0.078 where the condition set for it was p under 0.05, its sets had run on the engine of 11 November, and no
+    gate run plays our own AI. So it was played again, not argued: 112 full games on main's engine (after batches
+    145-171), main's AI against the same AI with operations.lua as before 44, paired by seed (tools/board.py's score;
+    the lags by `_scratch/engine/ai_20261114/lagperm.py`). Against FAF's veteran AI, 32 seeds (the 16 of 44 and 16
+    new ones): 27 won, 2 not ended, 3 lost with the forgetting, against 21 / 1 / 10 without; score +10.5 (p 0.018), 21
+    seeds better, 1 the same, 10 worse; income at minute 20 +38 (p 0.006). The old seeds alone +10.7 (p 0.024, 15
+    wins against 12), the new seeds alone +10.9 (12 wins against 9; 8 better and 7 worse, p 0.18 by themselves: the
+    same size, not significant alone). The wait after a won fight: a median 40.5 s against 82 s (p 0.008 over the
+    pooled fights; by seed p 0.020): the condition of 14 November is met on today's engine. Against FAF's rush AI
+    12 of 16 won either way, score +4.7 (p 0.25), the wait 47.5 s against 96 s (p 0.059); against M28 no win either
+    way, score 0.0 (p 0.98), 9 better and 7 worse. Better beyond the noise against one AI in outcome and in the
+    thing it was made for, not worse against the others: KEPT. What the check changes is the record, not the code:
+    a change to what a player's game does is judged on the engine it lands on, and a condition set for a landing is
+    met before it, or the change waits.
+
+47. **The wing and the fleet together (2026-11-17).** 45 ended on trying its two better halves at once: the
+    anti-ship aircraft as one wing and the ships as a gathered fleet, on main's AI (46's), 16 full games against M28,
+    paired by seed with main's own set on the same engine. Score +1.4 (p 0.26), 10 seeds better, 1 the same, 5 worse;
+    the games last 31.5 minutes against 29.5; mass lost per mass killed 5.41 against 7.11 (the wing alone 5.65, the
+    fleet alone 8.60); still no win in 16. The best direction of any M28 candidate since 43's, and not beyond the
+    noise: not taken. Its Lua is the two files of 45's candidates unchanged (the wing's brain.lua, the fleet's
+    navy.lua). What is still missing by 43's ledger is the size of the navy itself (M28 has two to four times ours
+    by minute 20): the next candidate adds ships to these two, and by 46's lesson it is judged on today's engine,
+    with FAF's sets before any landing.
+
+48. **Four more navies against M28, and what they say: it is not the navy (2026-11-18).** 47 asked for the wing and
+    the fleet with more ships. Four candidates over 47's build (wf1m), each 16 full games against M28 on the same
+    engine and seeds as 45-47's sets, paired with main's (a set takes 25 minutes now):
+    *more ships by the ships seen* (44's nvy2, with 44's one anti-missile defence by the commander: wfn1m): score
+    +1.9 (p 0.18), 9 better and 7 worse; 6,160 mass of ships at minute 20 against main's 4,620 (12 of 16 seeds
+    higher), the land army 632 lower, mass lost per mass killed 7.35 (wf1m 5.41); a missile hit the commander in 5
+    games, the defence was ordered in 2.
+    *The navy from minute 3* (kNavalFrom 3: wfe1m): +4.2 (p 0.70), 8 and 8, one win. Its first naval factory is
+    ordered at the same tick as before in every seed looked at (minute 7.2 to 8.3): until the opening ends (kOpening,
+    6 minutes) an engineer takes the opening's extractors and power before it reaches the navy's rule, whatever
+    kNavalFrom says. What changed is only how many factories are wanted once the opening is over.
+    *A ship floor growing twice as fast, to 8,000* (wfg1m): +0.6 (p 0.64), 8 and 8.
+    *The first naval factory in the opening too, before its extractors, the navy from minute 4* (wfo1m): the factory
+    is ordered at minute 4.5 and at minute 10 ours has 2 factories and 560 mass of ships in all 16 games where main
+    has none (M28: 3 and 1,710); score +0.8 (p 0.53), 8 and 8, no win; our income at minute 10 is 119 against main's
+    127.
+    None passes the kept rule; none is taken. One win in 64 games.
+    *What the five sets (47's and these) say together.* Earlier ships, more ships, ships gathered, aircraft gathered:
+    each does what it was built to do, and the games do not change. The snapshots of every set show why: M28's income
+    is 161 mass against our 127 at minute 10, 250 against 188 at minute 15 and 445 against 216 at minute 20, when it
+    has about 20,000 mass of ships and 12,000 to 15,000 of land units against our 5,000 and 5,000 to 8,000. From
+    minute 15 to 20 its income nearly doubles and ours stands still, while we lose about 11,000 mass of extractors by
+    minute 20 (43's ledger: half of them to artillery never seen). An army half the size cannot be arranged into a
+    win; the next candidates belong to the economy between minutes 10 and 20 (what the extractors' upgrades wait for,
+    24 and 14; what keeps the outlying extractors, 39 to 42), judged the same way, and the navy rules wait for an
+    income that can pay for them. The candidates' Lua stays in the helpers' folders (exe_wfn1m, exe_wfe1m,
+    exe_wfg1m, exe_wfo1m); boards: `_scratch/engine/ai_20261114/fable_wfn1_board.txt`, `fable_wf48_board.txt`.
+49. **Where the income goes, and four answers; one is kept (helper aieco, 2026-11-20; read by the engine chat).** A
+    ledger of both economies each minute over 16 full games against M28 on main 42438fcc (the snapshot is read-only sim
+    Lua in the bench's orders file, each game proven identical by fingerprint with and without it). At minute 20 our
+    income is 188 mass a second against 437. Of the gap, about 140 is extractors held: at minute 10 we own as many as
+    M28 (45), then lose about 20 by minute 20, nearly all T2, to artillery, ships and aircraft, and rebuild 3, while
+    14 points on our own side stand free (2 home, 3 near, 9 far) and none on M28's; M28 loses 360 mass of extractors
+    in 14 games. About 86 is mass storage beside extractors (M28 about a hundred storages, 27 % over the extractors'
+    blueprint output at 20; ours none: our rule asked for a mass bar over 80 %, which it never is after minute 9). At
+    minute 10 the gap is reclaim (33). Power: 2,395 energy a second against 7,024 at 20; about 100 T1 generators, 0 to
+    3 T2. Engineers: 50 (a cap) against 140 to 150. A probe of why free points stay free: near the base 70 % of the
+    samples were "unsafe" (an enemy seen within a minute in the zone or a land neighbour); far out 64 % were promised
+    to an engineer walking minutes from the base. (A first reading that 12 % of our spending never reached a unit was
+    the sampler's own error: entity ids are reused after deaths. Per-unit memory is keyed by the unit since.)
+    Four candidates, each 16 full games against M28 paired by seed with that base:
+    *mass storage beside finished T2 / T3 extractors* (S): worse, score -2.6 (p 0.009), 3 better and 12 worse; it built
+    4 to 17 storages a game and only after minute 15, because it waited while any T1 extractor could still upgrade.
+    *A nearer builder takes over a promised point from minute 10* (R1): not kept, -1.8 (p 0.12); 2 to 48 takeovers a
+    game, the free far points unchanged (9 against 10), extractor mass lost up 2.2k (p 0.063).
+    *T1 builders assist T2 / T3 generators instead of building T1 ones* (E): not kept; energy at minute 15 lower in 13
+    of 16 games (-162, p 0.003): with about five T2 engineers, busy elsewhere, the larger generators still arrive only
+    at minutes 18 to 20. A form that could work puts T2 engineers on power first.
+    *A lost extractor near the base is rebuilt unless an enemy that shoots ground is in that same zone now* (R2:
+    RebuildUnsafe in brain.lua, R.groundSeen in operations.lua; the home ring, 60 of the start, holds back 100 ticks,
+    the near ring, to 200 on our side, 300; neighbours do not count; other points as before): KEPT. Against M28 income
+    at minute 15 +9.9 (12 of 15 seeds higher, p 0.038), the land army at 15 +402 (p 0.048), energy at 20 +667
+    (p 0.025), 8 extractors rebuilt a game for 3.5, engineers lost not higher (-295, p 0.23); score +5.0 (p 0.44), of
+    which nearly all is one early win (seed 15015, the seed of the one earlier win). Against FAF's veteran AI 15 wins
+    of 16 for 14, +6.2 (p 0.26), 10 better and 5 worse; against FAF's rush AI 14 of 16 for 16 (one game not ended, one
+    lost), -2.0 (p 0.75), 8 and 8, income at 20 +20 (p 0.054). By the kept rule (better beyond the noise on its aim
+    against M28, not worse beyond it elsewhere) it landed as batch 190 (2026-11-21). What the four say together: more
+    building does not help while the ground is not held; the raids decide. Boards and tables:
+    `_scratch/engine/keep_20261120/aieco`.
+50. **What players do, by position (helper proled, 2026-11-21; Chris: "even though its team it should give you a good
+    idea of what a ai should do in specific positions like naval, air, land").** The same ledger for the 142 players
+    of the 22 high-level replays' first 18 minutes, read out of our own engine's replay of each (a read-only probe in
+    an orders file; all 22 games identical by fingerprint with and without it; a probe must never call GetPosition:
+    the one shared vector per entity it rewrites is held by the game's scripts). Roles on Seton's Clutch by slot, 24
+    players: the far corners air (6 of 6), the two pond slots a side navy (12 of 12), the front land (5 of 6).
+    The gaps to our AI, largest first: extractor upgrades (a Seton's half has 32 T2 of 54 extractors at minute 10 and
+    42 of 50 at 15; ours 5 of 45 and 24 of 40; M28 too keeps 40 T1 at 15, which is why goal 49's ledger did not show
+    it); storage beside the extractors (27 to 46 a slot by minute 15, a quarter to a third of the extractors' output;
+    1v1 players build almost none); reclaim (1v1 players 32 to 45 mass a second in minutes 10 to 17, ours 13); power
+    (a half has 9 T2 and 2 T3 generators at 15, ours 82 T1); engineers (a half 186 T1, 34 T2, 6 T3 at 15; ours 45 and
+    5); air (an air factory before 6:00 for most, at 2:05 to 2:40 for many; 1v1 players 1.4k of aircraft by minute 10,
+    ours 0.04k); lost extractors rebuilt (1v1 players 5 of 9 by 15, ours 0 of 6 before R2); one job a slot. The
+    openings, exact to the beat: a land factory first for 122 of 142; by 5:00 a player has started 13 to 17
+    extractors, 12 to 14 power generators, about 19 engineers and a hydrocarbon plant; the commander's first
+    enhancement is the gun, at 6 to 9 minutes in land roles and 11 to 13 in 1v1. Candidates from it, in work: the
+    extractor upgrades on the players' curve, engineers by income with reclaim, storage in bulk after the upgrades.
+    The study: `_scratch/engine/proled/PROLEDGER.md` (ledger.csv has every player and minute, openings.md the build
+    orders).

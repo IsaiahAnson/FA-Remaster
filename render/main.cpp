@@ -13,7 +13,7 @@
 // --createlog  only for recordings that do not name their units (older ones): the engine's log of the
 //           same run made with MOHO64_DEBUG_CREATE=1
 // --init <init file> --sim <replay> [--mod-uids <file>] [--simlog <file>]
-// --init <init file> --session <game configuration> [--seed N]
+// --init <init file> --session <game configuration> [--seed N] [--stream <file>] [--our-mods <folders>]
 //           the same with a new game: the configuration a lobby hands over at Launch (a Lua file with
 //           GameConfig = { ... }); its AI armies play, nobody gives orders yet
 //           the simulation itself plays the replay inside the viewer (no recording needed): the game's
@@ -41,6 +41,9 @@
 //           is its ren_DecalFadeFraction, 0.5 the stock game's, 0.25 FAF's (without it: as before, the last fifth)
 // --lod-scale <s>  [lodscale] the camera's LOD scale (Camera::lodScale, the original's cam_SetLOD): 0.7 FAF's Level of
 //           Detail "Extreme", finer levels from 1 / 0.7 farther (without it: 1)
+// --level-band <share>  (level band) how far past the border of two levels of detail a unit's size must be before it
+//           changes its level (MeshRenderer::levelBand; without it 0.1, 0: no band, as it was); with it placed units
+//           are held as the game's are, and the run's last line counts how often a unit's level changed
 // --lights <n>  n small coloured lights circling the spot placed units stand at (to see and to measure them)
 // --ghost <blueprint>,<x>,<z>,<size x>,<size z>[,blocked]  [glitches] a building's ghost there (World::ghosts) with the outline of
 //           its site round it, 4 pixels wide, as the interface sets them while it is placed (green; red when `blocked`); may
@@ -78,6 +81,22 @@
 // --picture-restart  [restart] with --picture: after its checks, the moment drawn, the map begun again in place
 //           (WorldPicture::RestartMap), the same game started again in a simulation of its own and run to that moment,
 //           drawn again; the pixels that differ printed, both pictures beside the --picture file
+// --picture-restart-held  [heldworld] --picture-restart as the interface's jump back in a replay does it: while the game
+//           played again runs ahead to the moment, the picture is asked for every few milliseconds with the world not shown
+//           (WorldPicture::SetWorldShown(false), a black frame), then shown again and drawn; printed too: the effects alive,
+//           the marks on the ground and the emitters at the moment, the first game's and the second's (review of
+//           2026-11-09, effects 3: what the game said of lasting effects during the hold was let go of)
+// --picture-hold <beats>[,shown]  [heldworld] with --picture: from where --tick asks the game is played on for that many
+//           beats, three frames a beat, with the world not shown (WorldPicture::SetWorldShown(false), as the game's
+//           ren_Oblivion under a cinematic), then shown again: the effects alive, the marks on the ground and the emitters
+//           printed, the picture written beside the --picture file (<base>_hold.png). `shown`: the same beats with the
+//           world shown all the while (what the numbers should be).
+// --views-fx <x>,<z>|alone[,<frames>[,<every>]]  [views] with --picture: the game played on for <frames> frames (90), a third
+//           of a beat each, drawn as a split screen: the left half the game's camera, the right a second camera of the same
+//           distance, pitch and heading over x, z; every <every>-th frame (6) written beside the --picture file
+//           (<base>_vfx_<frame>.png) and every frame's living particles and emitters printed. `alone`: the same frames
+//           with the game's camera alone, no views (to compare a half with: --size of the half, --cam over its place).
+//           (review of 2026-11-09, effects 4: an effect that only a further view sees)
 // --views split|inset[:<unit id>]  [views] with --picture: several views in one picture (WorldPicture::SetViews, views.h;
 //           views_test.h): the window split in two halves (the right a second camera), or a follow camera behind a unit
 //           (480x270, every 2nd frame) over the game's; pictures beside the --picture file, the picking calls and the times
@@ -119,6 +138,19 @@
 //           simulation's wait left out), the longest frame's stages, and a line "render: --timings-stats: key=value ..."
 //           for scripts; --timings-csv <file> (turns --timings on): every counted frame a row, every stage a column
 //           (render/tools/bench_render.py, the renderer's benchmark set, reads them)
+// --log-sink-test <file>  [logsink] the renderer's lines through a sink as a host installs one (render/log_print.h,
+//           WorldPicture::SetLogSink), set before the device is made: each line appended to <file> as "<level> <line>"
+//           (1 info: printed on stdout, 2 warning: on stderr; the lead "render: " cut off), nothing to stdout or stderr.
+//           First a self-check of the lines' gathering per thread: 8 threads at once print 200 lines each in three
+//           pieces with a whole stderr line between the first two, and one ends with an unfinished line (handed over
+//           as it ends); every "sinktest:" line in the file must be whole and alone (1600 "line <n> in pieces end",
+//           1600 "warning <n>", the unfinished one, and "8 threads done" after them all).
+// --shells-as-before  (shell curve) with a game: shells, beams and the scripts' entities between two beats as they were
+//           drawn before (on along the first beat's speed; SimFrames::shellBlend). --shell-log <file>: every frame a line
+//           per shell ("s <beat> <id> <x> <y> <z>") and per beam ("b <beat> <id> <start> <end>") as drawn
+// --far-step <units>  (far step) with a game: a unit farther than this from where it was a beat before is set there, not
+//           drawn on the way (a teleport, a script's Warp; SimFrames::farStep, 10). 0: every unit is moved, as it was.
+//           --unit-log <file>: every frame a line per unit ("u <beat> <id> <x> <y> <z>") as drawn
 // --fight-scan <beats>  [rbench] with a game: every that many beats (on the way to --tick too) where the most shots are
 //           in flight (as --find fight), printed: to find a battle's moment and place for a benchmark's camera
 // --hitch-log [ms]  [hitches] every frame that took longer than ms from the last one's end (25 unless given), or loaded or
@@ -146,6 +178,10 @@
 // --preview <unit id>=<folder>  a remastered model's meshes and LabPBR textures, in place of that unit's
 // --place <unit id>  stand that unit at the camera's starting point (to look at a model without a recording); a remastered one
 //           with the game's own model beside it, unless --place-alone
+// --place-army <0..7>  [placearmy] which of the viewer's army colours placed units wear (0 blue, as before; 1 red,
+//           2 grey, 3 yellow, 4 orange, 5 purple, 6 pink, 7 green): a faction's pictures in its own colour
+// --emit-behind  [emitahead] a moving emitter's particles born along the way it came a tick before, as until 2026-11-27
+//           (Particles::emitAhead off): a trail or an exhaust hangs a tick's travel behind what carries it
 // --look    modern (the default: physically based lighting) or original (the game's own formulas)
 // --inspect <what>  a view for checking art (modern look): every lit surface shows one of its own numbers in
 //           place of its lit colour: albedo, normals, roughness, metal, occlusion, shadow, lights (the small
@@ -160,13 +196,35 @@
 // --ground-matt  [leftover] dry ground matt at grazing light (World::groundMatt; modern look): the sun's highlight on the
 //           ground fades as the sun sinks toward it (dusk and dawn), where the ground is dry; wet ground, puddles and
 //           lying snow keep theirs
+// --surround-shine  [surmatt] with --ground-matt: the land outside the map keeps its highlight at grazing light, as before
+//           (World::surroundMatt off)
+// --ground-matt-light-only  [matteye] with --ground-matt: the fade by the light's height over the ground alone, as before
+//           (World::groundMattEye off; by default the highlight fades as the eye skims the ground's slope too)
+// --puddle-sun-mirror  [puddlesun] the sun's highlight on rain puddles as sharp as the mirror they are, as before
+//           (World::puddleSunSoft off: a puddle along the sun's mirrored ray blazes white, with a dotted outline)
+// --layer-normals-raw  [layernormals] a remastered ground layer's small shapes laid by its mask's raw value, as before
+//           (World::layerNormalsOwn off: on SETONS_R the absent layers' stones on grass and sand, hairlines between them;
+//           --layer-normals-own is taken and changes nothing: the default)
 // --pan <dx,dz>  the camera's point moves that far every frame (world units): a moving camera that repeats
 // --clouds-3d  volumetric clouds (clouds.h, World::volumetricClouds; modern look, a time of day): the clouds as
 //           real volumes lit by the sun, in place of the sky's own layer (--clouds sets how much of the sky)
 // --clouds-mix n  [cloudmix] the 3D clouds' heaps placed at random and of mixed sizes (1, the default; 0: in rows and of
 //           one size, as before; above 1 more big ones)
 // --plain-night  [starry] the night sky as before (not deep and starry, with the band in colour, the moon's halo, shooting stars)
+// --rain-under-shadow  [rainover] a storm's rain keeps to where its clouds' shadow lies, as before (World::rainUnderClouds
+//           off; by default it falls under the clouds themselves)
 // --no-storm-cells  [stormcells] a storm's 3D clouds as before (not in a few towering cells with dark bases)
+// --pause-mark-high  [pausemark2] the pause mark above the unit's top, as before (not centred on its icon place, the
+//           original's); --pause-marks-own: over the focus army's own units only (World::pauseMarksOnAllies off)
+// --allies <army>,<army>,...  (checks) the armies allied with --focus's (from 1; World::alliedArmies, which the interface
+//           sets from the game): their life bars and pause marks show as the focus army's own
+// --shell-start-old  [shellstart] a new shell drawn from its first place on, one step out of its muzzle, as before (not
+//           from where it was made: SimFrames::shellStart)
+// --mirror-grain <bits>  [mirrorgrain] the mirror's grain trials named by their bits (Water::mirrorGrain: 1 the rain's fade,
+//           2 the Fresnel by a calmer surface, 4 by the waves' true slopes, 8 by the pixel's footprint; the default is 9;
+//           0: as before 2026-11-14); the four switches named above add theirs to none
+// --fog-frame-old  [fogframe] the fog of war's dimming outside the map let go from the edge on, as before (not held as far
+//           out as the farthest zoom shows)
 // --cloud-zoom  (cloudzoom) zooming out through the clouds (cloud_zoom.h, World::cloudZoom; with --clouds-3d): the game's
 //           camera rises through the cloud layer as it zooms out, the clouds then lie below it, thinning the higher it is;
 //           --cloud-zoom-look name=value,... tunes it (CloudZoom's numbers, cloud_zoom.h: band, erode, keep, partErode,
@@ -186,7 +244,17 @@
 // --shadow-mask-smooth <share>  [shadowmask] how smooth the ground's depth must be round a pixel for the mask to serve there
 //           (SunMask::smoothness, 0.002)
 // --ray-reflections  reflections by ray tracing (World::rayReflections; the shaders built for it, gRayShaders; where the
-//           device has ray tracing): smooth surfaces mirror what their rays meet
+//           device has ray tracing): smooth surfaces mirror what their rays meet; [mirrorfine] on the water the mirror image
+//           of what stands far off with soft edges (Water::mirrorFine; --no-mirror-fine: two rays a pixel, all or
+//           nothing, as before: flat bars at a low angle); [mirrorgrain] trials against the grain of the mirror image seen
+//           low in the rain, none on by default (Water::mirrorGrain): --rain-tilt-fade the rain's rings and roughening of the
+//           water left out where they are finer than about two pixels (as the fine ripples are); --mirror-fresnel-calm how
+//           much the water mirrors (the Fresnel term) by a calmer surface, without them and the fine ripples;
+//           --mirror-true-slopes that, and the ocean's waves in it by their true slopes, not the steeper ones drawn;
+//           --mirror-fresnel-footprint [a,b,length[,view]] the Fresnel term by the drawn surface where a pixel is small
+//           against the waves, by that calm one where it takes in a wave's face or more: blended by the water a pixel covers
+//           along the line of sight over `length` world units, from a to b of it (0.0125,0.05,2); view 1: the share in red;
+//           low,lower: only for a line of sight low over the water, let go from that sine of its angle to the next (0.15,0.3)
 // --ray-light-shadows [rays|all]  the small lights' shadows by rays (World::rayLightShadows; the shaders built for it, as
 //           --ray-reflections; where the device has ray tracing): flashes, shots and lamps shadowed by what stands between;
 //           `rays` the most a place casts (1..4; 4 unless given), `all`: one for every light (exact, to compare with)
@@ -234,6 +302,8 @@
 // --leaf-light  the sun's light through leaves, grass blades and plants (World::leafLight; modern look)
 // --lamp-colour team|faction  [lampcolour] a unit's own faint glow (its 'hull' lamps) in its army's colour (team, the
 //           default) or its faction's own (faction: UEF blue whatever the army's colour; World::lampsTeamColour)
+// --head-lamp-colour file|faction|team  [headcolour] the colour of the units' head lamps (their lights of Kind 'head'):
+//           as their files have them (the default), their faction's, or their army's (World::headLampColour)
 // --hull-glow old|<strength>  [hullglow] a unit's own glow as before (old: as strong and as far as its lamps' list says, the
 //           army's colour as it is, all of it in the air, glows lying over each other adding up), or that strength (0.75 unless
 //           given; World::hullGlow, hullReach, hullEvenColours, hullAir, hullShare)
@@ -244,6 +314,15 @@
 // --status-lights old|<share>  [statuslights] the game's signal lamps (a factory's red blinker while its army's store runs
 //           low, its green and yellow) as bright as before (old: 2.5 times their texture, as every particle that adds its
 //           light), or that share of it (0.4 unless given: as the original draws them; Particles::statusLights)
+// --volume-glow <unit>  [volnight] how bright a volume explosion's glow of 1 is (VolumeBlasts::glowUnit; sunlit white is
+//           about 1.4). [volsoft] 5 unless given; 14: the way before (a big death's first half second a white ball)
+// --volume-night old|<power>  [volnight] the volume explosions' own glow at night: old: the plain night dimming of glowing
+//           effects (a big death's ball white for seconds at night); else the power that dimming is raised to (1 / 0.65
+//           unless given: the ball as by day; VolumeBlasts::nightPower)
+// --dust-night old|<share>  [dustnight] the ground's dust (kicked up by treads and feet, thrown up by shells) lit by the
+//           night's air light in full, as before (old), or by that share of it (0.3 unless given; Particles::dustNight)
+// --hover-exhaust old|<share>  [hoverglow] the Cybran gunships' hover exhaust as bright as before (old: 2.5 times its
+//           texture), or that share of it (0.3 unless given; Particles::hoverExhaust)
 // --lamp-budget even  [lampbudget] every unit in reach lights the same share of its lamps, as before (World::lampsNearFirst:
 //           those near what the camera looks at all of them)
 // --merge-bright  [mergeflux] lights merged in crowded squares as bright as all of them at their middle, as before
@@ -286,13 +365,34 @@
 //           redrawn ground read back at once, waiting for the card, as before WorldPicture's read-back later; `step=<s>`: how far
 //           the clouds move each time (0.25 unless given: past a tenth it is a weather cut, World::weatherCuts, which restarts the
 //           air's and the clouds' histories at once; a game's weather moves by less, 0.08 is one)
+// --side-check off|minimap  (gate G7) with --picture: thirty frames of the game's one moment (--tick's beat) through the pixel
+//           interface, in steady rain, the last written to the --picture file; `minimap`: the minimap's ground drawn before the last
+//           four of them (a side picture: WorldPicture::DrawMinimap, its first drawing). A side picture leaves the game's
+//           next frames alone, so the two runs' files must be the same picture: the renderer's gate_side.sh compares them
 // --range-fill  [range fill] with --ranges: the red group filled inside its lines (the original's range_Fill)
+// --wrecks-once-seen  [wrecksseen] a wreck made in the game is drawn only once the army the picture is for (--focus) has
+//           had its place in sight (World::wrecksOnceSeen; off: the original's way, drawn under the fog at once)
+// --wrecks-at-rest  [wreckpose] every wreck in its mesh's rest pose, as before (World::wreckPoses off; by default a
+//           unit's wreck keeps the pose its unit died in, as in the original: its turret's turn, its legs, its arms)
+// --focus-from <frame>,<army>  (checks) from that frame of a game the picture is for that army (0: for no one army), as
+//           an observer's change of army in a replay (the viewer's own world, not --picture)
+// --wrecks-once-seen-from <frame>, --wrecks-once-seen-until <frame>  (checks) the same, put on from that frame and / or
+//           off again from that one, in the running game (the viewer's own world, not --picture)
 // --no-hidden-outlines  no outlines of units hidden behind trees, cliffs and buildings (World::hiddenOutlines,
 //           hidden_outlines.h: on unless this is given, in the modern look); --hidden-outlines: on (as at first)
 // --battle-scars  the scorches and craters scripts lay stay, weathering, up to a most (World::battleScars);
-//           --scar-test n[,radius]: n of the game's scorches laid at random round where the camera starts (within
-//           radius, 40), as scripts lay them (a minute's time each), as if over the last twenty minutes: to see
-//           and time the build-up
+//           --scar-test n[,radius[,youngest]]: n of the game's scorches laid at random round where the camera starts
+//           (within radius, 40), as scripts lay them (a minute's time each), as if over the last twenty minutes (the
+//           twenty minutes up to `youngest` seconds ago): to see and time the build-up
+//           --scars-unsettled  [settled] the scars as before (World::settledScars off): each one lit by itself for as
+//           long as it is kept, and past the most the oldest fades out. By default a scar weathered to its floor is
+//           settled: kept for the whole game, the settled ones in view laid into one picture and lit once.
+//           --scar-weathering <s>, --most-scars <n>, --most-settled <n>  [settled] for tests: the seconds a scar weathers
+//           (600), the most scars not yet settled (2000), the most settled ones kept (60000)
+//           --scars-settle-in-view  [settled] for tests: a scar settles at once, also while a view shows it (by default
+//           only while none does, so that the change is not seen: Decals::settleInView)
+//           --scars-lit-once 0|1  [settled] for tests: the settled scars in view never / always laid into their own
+//           picture and lit once (by default where it pays: Decals::litOnce)
 // --mark-relief  [scars] the marks' relief lit as the ground (World::markRelief, Decals::modernRelief; modern look): normal
 //           decals (craters, trenches) lit by the modern light, kept right by night, softened under lying snow, plain
 //           normal maps (the remastered map's own) applied as such
@@ -340,7 +440,11 @@
 //           the map opens), as remap.json's "ground" would say it; the map's mud material (remap.json) is drawn in the
 //           ruts of ground that is mud by its kind, --no-mud-ruts without it [mud ruts]; [dents] shell holes where shots
 //           strike the ground (a bowl, a raised lip, the earth thrown round it; deep in snow and mud, shallow in dirt, sand
-//           and grass, none in rock; filled by falling snow, softened by rain), the picture only
+//           and grass, none in rock; filled by falling snow, softened by rain), the picture only;
+//           --holes-added  [churn] every hole added to what is there, as before (World::churnedHoles off: where many shots
+//           strike one spot each new hole is otherwise dug into what is there, whole within its lip, none deeper than two
+//           world units, so that the spot is one churned field of bowls and not a flat dark sheet with holes at its edge;
+//           and the game's flat marks, a shot's scorch, otherwise give way where the ground shows a hole)
 // --ground-parallax  [parallax] the ground's relief close by (World::groundParallax, Terrain::parallax; modern look, a
 //           remastered map): its stones stand up and its hollows sink as the eye passes, a low sun shades the hollows;
 //           --ground-parallax-tune depth[,reach[,shadows]]: the relief that many times the scans' real one (1), full
@@ -445,6 +549,8 @@
 // --water-detail  wet shorelines and stronger caustics (World::waterDetail; modern look); [shore] the sun's glint on the
 //           water softened by how much water a pixel covers (a calm sheen from far up), and with --surf the wet beach
 //           following the surf (wider and darker on exposed beaches, narrow in calm bays, a film after each wave);
+//           [seamirror] --sea-mirror-plain: without ray tracing the water's mirror of land and rocks as it was before
+//           (Water::strongMirror off; by default the stronger mirror: Chris, 2026-11-17; see water.h);
 //           [bigtest] the bed under the shallows soaked as that wet beach (Water::shoreSoak; --no-shore-soak: as before);
 //           [soakfix] the band and the soak by the map's own heights, not by the ground as drawn at its level of detail
 //           (Water::soakFixed; --soak-old: by the drawn ground, as before)
@@ -457,6 +563,17 @@
 //           camera looks (radius 0.5, strength 1), to see and time them; --ripple-speed s: how fast the rings run
 //           (world units a second, 1.6); --ripple-half-life s: after how long they are half as high (0.8);
 //           --ripple-view n: the field's heights in place of the water (red up, blue down, full at 1 / n units)
+// --no-fx-mirror  [fxmirror] the water mirrors none of what is drawn after it (fire, flashes, smoke, beams, tracers, blasts,
+//           shields), as before 2026-11-10 (World::waterFxMirror off; fx_mirror.h: on by default they are drawn mirrored
+//           about the water's level into a picture the water lays into its mirror). --fx-mirror-reach n: how far off (world
+//           units, 4) what it shows is taken to be, for how far the waves' tilt moves and smears it; --fx-mirror-strength
+//           n: looked down on, the image of what glows as if the water never mirrored less than n fiftieths (1: as light
+//           mirrors, next to nothing from the game's height; Water::fxMirrorStrength); --fx-mirror-view: the mirrored picture itself in place of the water (to check it);
+//           --fx-mirror-blink: every moment drawn three times: once to settle (a flash's light comes a frame after
+//           its sparks), then with it, then without (with --frames, --fixed-step and --shots 1: pictures 3k + 2 with it,
+//           3k + 3 the same moment without; the moments a 30th of a second apart: before and after from one run, for
+//           stills and a film at 30 a second); --fx-mirror-blink-strength n: a fourth picture of each moment with it at
+//           that strength (4k + 2 with it, 4k + 3 without, 4k + 4 at that strength)
 // --wakes-remade  [wakes] the ships' wakes remade (wakes.h, World::wakesRemade; modern look): arms that are lines of foam,
 //           streaks that keep their place on the water at the screen's resolution, a wake that runs out softly, for a ship
 //           of any size and speed (without it the wake as before)
@@ -465,6 +582,11 @@
 //           seen, a thin line at rest, wider at the bow under way, torn by noise streaming aft, swelling as waves run up it
 // --storm-foam n  [stormfoam] how much more a storm's sea foams (Ocean::stormFoam, 1; 0: as before; up to 3): more crests,
 //           wider and longer-lived patches, longer streaks downwind; none on a sea calmer than 0.6 (rain's and calmer)
+// --rain-foam n  [rainfoam] what a sea that is no storm keeps of its whitecaps (Ocean::rainFoam, 0.8; 1: all, as before)
+// --foam-gusts n  [rainfoam] the wind in gusts: the crests break sooner in patches going with the wind, later between
+//           them, by n of the fold's deviations (Ocean::foamGusts; 0, off, by default; 0.6 the strength tried)
+// --foam-grid-old  [foamgrid] the sea's foam in a far view read from the squares as they repeat, as before (Ocean::foamGrid
+//           off; by default, seen from far off, each region of the sea reads them shifted, so that no lattice shows)
 // --surf  surf and sea spray (surf.h, World::surf; modern look): waves run in to the map's shores, break into white water
 //           that runs up the beaches and drains back, burst on the rocks and throw spray up them; ships at speed throw
 //           spray off their bows; by the weather's wind (calm on a still day, most in a storm: --weather storm).
@@ -487,7 +609,8 @@
 //           the steep wave faces looked down on catching the sky; 0, off, by default: Chris 2026-11-06; 0.3 the option's
 //           on); --ocean-view n: in place of the
 //           water 1 the slopes, 2 the foam's field, 3 the slopes' spread, 4 the height, 5 the Jacobian (red: it foams),
-//           6 [whitecaps] the whitecaps' parts (red the crest breaking now, green the fresh foam, blue the residue);
+//           6 [whitecaps] the whitecaps' parts (red the crest breaking now, green the fresh foam, blue the residue), 7
+//           [foamgrid] the regions a far view's foam reads the largest square shifted by (each its own colour);
 //           --ocean-glitter 0: [bigtest] the sun's glitter as before (Ocean::glitter; 1, the default: from the waves' true
 //           slopes, softened by what a pixel takes in: a soft path of light round the sun's mirror image, not a field of
 //           single bright pixels); --ocean-relief n: [relief] how much the waves' faces toward the sun (by night the moon)
@@ -547,22 +670,69 @@
 // --air     light in the air (air.h, World::volumetricFog; modern look): the air's own light in a volume over
 //           the view, the sun's shafts and the lamps' beams in it. Tuning: --air-dust <thickness per world unit>,
 //           --air-sun <strength>, --air-lamps <strength>, --air-cells <across>,<deep>; [glitches] --air-keep <share>: Air::keep
-//           (0.9); --air-let-go <n>: Air::letGo (25; 0: as much kept in motion as standing, as before)
+//           (0.9); --air-let-go <n>: Air::letGo (25; 0: as much kept in motion as standing, as before); [airsteady]
+//           --air-places <n>: the places each cell takes a frame, each cell from its own start (Air::places, 4; 0: one
+//           place, one start for all cells and the sky's light by the place, as before: Air::steady off)
 // --slab-fade <s>  [glitches] the UEF's build glow slab over a finished structure gone within s seconds (World::finishedSlabFade,
 //           0.4); 0: it lasts its six-second lifetime, as the original's
 // --sharpen <0..1>  [glitches] the last pass sharpens the picture (Post::sharpen; 0 none, as before; 0.5 suggested)
 // --gate-look <0|1>  [glitches] the quantum gate's field remastered (1, World::remasteredGate) or the original's texture (0)
 // --no-lamp-shadows  lamps' beams cast no shadows (they do unless this is given: the eight nearest)
 // --no-steady-lamps  [nightlight] lamps switched on and off at once, as before (World::steadyLamps: they fade; to compare)
+// --no-hull-shade  [hullshade] units and buildings do not shadow the larger small lights in the air (nor, without ray
+//           tracing, on the ground), as before (World::hullShade: their boxes do)
+// --no-light-shade  [lightshade] the larger small lights (flashes, big glows) shine through the map's hills, as before
+//           (World::lightShade: the ground shadows them); --light-at x,z,height,reach[,r,g,b[,vx,vz]]: a steady light to
+//           all sides there, `height` over the ground, moving vx, vz world units a second (to see and to measure the
+//           ground's shadow; may be given several times); with --debug the run's last line says how many lights had a
+//           ground table (MOHO64_DEBUG_LIGHTSHADE: a line for every table made)
 // --lamp-scale <n>  [unit lamps] every remastered unit's lamps n times the strength their list gives (ModelCache::lampScale, 1):
 //           to try a factor before a unit's lights list is changed (docs/render-unit-lights.md)
 // --no-tracers  plain white shell trails are drawn as the game's files give them, not as hot tracers
+// --tracers-energy  [tracerkinds] the Aeon's and the Seraphim's energy shots and torpedoes' trails as hot tracers too, as before
+// --contrails-hot  [contrailvapour] the game's contrails as before: hot tracers, as bright at night as by day (Ribbons::contrailVapour off)
 // --plain-ground  a remastered map's ground without its layers' third maps (roughness, creases, height)
 // --map-ends  the map ends at its edge (with --border: in its frame), as the original; unless given, land
 //           and sea go on beyond the edge in the modern look
 // --no-frame  the map's frame (--border) is not drawn
 // --vulkan  the Vulkan backend (gfx_vulkan.cpp) in place of Direct3D 12 (also for --picture, --window-cycle)
-// --fxc  Direct3D 12's shaders compiled by Direct3D's own compiler, not DXC (DeviceDesc::oldShaderCompiler)
+// --fxc  Direct3D 12's shaders compiled by Direct3D's own compiler, not DXC (DeviceDesc::oldShaderCompiler). [nodxc] For
+//           checks of single shaders only: it does not finish the horizon's pixel shader, so a map in the modern look
+//           hangs with it. Without --fxc the viewer does not start when dxcompiler.dll is not beside it: it says which
+//           file is missing and where it must be (a dialog too, in a run a person watches) and ends with exit code 4.
+// --shipped-shaders <folder>  [firststart] a folder of compiled shaders shipped with the build: read where the shader
+//           cache (--shader-cache) has none, never written. To fill one: a run with --shader-cache <that folder>.
+// --no-ray-tracing  [gtx1080] the device made as on a card without ray tracing (DeviceDesc::noRayTracing; a GTX 1080's,
+//           the first outside machine's): RayTracing false on both backends, every look that traces rays falls back as
+//           there, and the card's report says "switched off by --no-ray-tracing" (also for --picture)
+// --card-memory <MB>  [gtx1080] the card taken to have that much memory of its own (DeviceDesc::cardMemoryMB): its report
+//           says so, and the budget the renderer decides by (World's making ahead, a photo's plan) is scaled to it; what
+//           the run really uses is printed at its end ("card memory: the most ...") to hold against it (also for --picture)
+// --card-estimate [small|medium|large]  [vram] WorldPicture::EstimateCardMemory for this run's own settings (its size, --fsr,
+//           --fsr3, --frame-generation, --msaa, --texture-detail, --shadow-size or --noshadows, rays unless --no-ray-tracing
+//           where a look traces them, the looks of the atmosphere, soft shadows, ground detail and weather effects, the
+//           surround, --no-read-ahead; the game's size, large unless given): each part on a line of its own and the sum,
+//           then the viewer ends (no window, no device, no map)
+// --lose-device-at <frame>  [devicelost] the graphics device lost on purpose after that frame (gfx.h, Device::LoseForTest:
+//           Direct3D 12 by ID3D12Device5::RemoveDevice, for real; with --vulkan made up, the next submit's result taken
+//           for a loss), to try what notices it and what is done then; no driver is reset and no other program touched.
+//           Here, in the viewer's own loop (a world of its own, dressed from the command line), the loss is noticed and
+//           said once and the viewer ends with exit code 3: this path is not made again. The game's path is:
+// --recover-test  [devicelost] with --map, or --session (with --init, --maps, --seed, --tick as there): the picture as
+//           the interface's game has it (WorldPicture on a window, recover_test.h), its device lost at
+//           --lose-device-at <frame>[,<frame>...] (counted from --tick, each frame a third of a beat on) and made again
+//           (WorldPicture::RecoverDevice), the times and what was carried over printed; --frames <n> counted frames,
+//           the last written to --screenshot, and --recover-shots a,b,... those frames as <name>_f<frame>.png (to
+//           compare with the same run without --lose-device-at); --lose-device-ignore <n>: n frames more asked of the
+//           lost picture first (what a host that does not look gets: nothing drawn, no error line a frame). --size,
+//           --vulkan, --debug, --time-of-day, --day-length, --weather auto, --settings, --cam and --focus as for --picture.
+//           --shader-cache <folder>: the picture's device keeps its shaders and pipelines there (a test's own folder:
+//           what a recovery does with the kept pipelines is then not done to the player's).
+//           [notice] --recover-notice <W>x<H>: the size of the test notice the recovery presents while the map opens
+//           (WorldPicture::SetRecoveryNotice: a dark box with a frame and bars; 640x120 unless given; 0x0: none, the
+//           recovery as before); each recovery's notice frame is written as <name>_notice<n>.png. --lose-in-recovery:
+//           the first recovery's new device is lost again right after its notice frame (a second loss in the middle),
+//           RecoverDevice must fail with the picture still lost and bring the game back when called again.
 // --gfx-check  the graphics layer's compute shaders, storage targets and volumes tried, their results read
 //           back and checked (gfx_check.cpp); with --vulkan, the Vulkan backend's
 // --fsr3-check  AMD's FSR 3 upscaler (fsr3.h) tried on a made-up scene and checked against the scene drawn at
@@ -596,6 +766,9 @@
 // --jobs-awake <us>  [mcrec] how long the jobs pool's workers wait awake for the next job before they sleep (Jobs::
 //           awakeMicroseconds; 0, the default: they sleep at once, as before), to measure it
 // --no-ground-changes  the ground stays as the map file has it where the game lays it flat under structures (to compare)
+// --stored-normals  [terraform] where the game changes the ground's heights its shading stays the map file's normal map's, as
+//           before (Terrain::normalsFollow off; by default the stored normals follow the heights there: a hillside laid flat
+//           is lit as level ground)
 // --no-bloom  no glow (World::bloom off: the modern look's glow and the original look's bloom, the game's Bloom Render)
 // --fsr3    AMD's FSR 3 (fsr3.h, World::temporalUpscale) in place of FSR 1: the scene drawn a little shifted every
 //           frame and brought up to the window's size from the frames before, at --fsr's share (without --fsr:
@@ -603,10 +776,28 @@
 //           detail beyond the share's (World::temporalMipBias; 0 at first; AMD advises -1)
 // --fsr off|ultra|quality|balanced|performance  the scene drawn at 1/1.3, 1/1.5, 1/1.7 or 1/2 of the window's
 //           width and height and brought up to it by AMD's FSR 1 (upscale.h); or the share itself (0.25..1)
+// --lod-by-scene  [uplod] with an upscaler the models' levels of detail chosen by their size in the smaller picture, as
+//           before (World::upscaleLod off; by default by their size in the window's pixels: the levels the window's size has)
+// --fsr1-no-bias  [upmip] with FSR 1 the textures read for the smaller picture, as before (World::upscaleMipBias off; by
+//           default log2(share) finer, for the window's size, as with FSR 3)
+// --fall-size scene  [fallsize] with an upscaler rain's and snow's widths in the smaller picture's pixels, as before
+//           (World::fallWindowSize off; by default in the window's: a flake as large on the screen as without the upscaler)
+// --no-fall-fade  [fallhigh] the falling rain and snow do not thin out as the camera rises (World::fallFadeHigh off: from
+//           the farthest zoom the fall fills a square in the middle of the picture, as before; by default it thins out
+//           from 560 to 1000 world units of camera distance, the snow lying and the clouds staying)
+// --fall-pace world  [fallpace] rain and snow at one speed in the world at every zoom and the flakes' sway by the zoom,
+//           as before (World::fallSteadyPace off; by default as fast on the screen at every zoom, each box of the ladder
+//           at its own speed, the sway by the flake's own box)
+// --fsr3-plain  [fsrthin] FSR 3 as AMD's upscaler came (World::fsr3Steady off; by default still edges and slivers of
+//           units and structures keep their gathered picture: no flicker of a thin lit strip under the jitter)
+// --fall-trails  [falltrail] with FSR 3 what falls marked in the reactive mask alone, as before (World::fallNoLocks off; by
+//           default in the transparency and composition mask too: no lock on a flake, no trail of light behind it)
 // --effects-quality <share>  the share of their particles effects throw out (1: all; 0.5 for a slower card)
 // --shadow-size <texels>  the sun's shadow maps' width and height (2048; 4096 sharper, 1024 and 512 cheaper)
 // --texture-detail 0|1|2  textures larger than 256 without their largest size (1) or two (2): for cards
 //           with less memory (0: all, as at first)
+// --unit-texture-cap <size>  [texcap] a unit's texture larger than this starts at the size that is not (0, the default: no
+//           cap, the "Ultra" tier: a unit's 8192 set read whole). No unit's set is larger than 4096 unless it was made so
 // --fx <template or emitters>  the effects test stand (fx_stand.h): an effect template of the game's
 //           /lua/EffectTemplates.lua (TGaussCannonFlash) or emitters with commas between, played at --fx-at
 //           x,z[,height] (else where the camera looks) every --fx-repeat seconds (2)
@@ -673,6 +864,39 @@
 //           up from what the map's edges hold (World::beyondLand, beyond_land.h; modern look); --beyond-land-look
 //           name=value,... tunes it (BeyondLand's numbers: band, edgeShadow, edgeWidth, edgeGrey, haze, hazeHeight, begin,
 //           end, hills, mountains, islands, farLand, snowline, softness, reach)
+// --no-surround  (surround) with the world beyond the map's edge, a map that brings a sculpted surround (x_surround.json
+//           beside its x.scmap) has that land drawn past its edges (World::mapSurround, surround.h; modern look; Chris,
+//           2026-11-10: on by default; --surround is still taken and changes nothing). --no-surround: the map laid out
+//           again mirrored there, as on every map without a surround. Where the surround brings its ground's masks, its forest and
+//           its scenery (the detail look), its ground is drawn in the map's own ground layers and its scenery stands on it;
+//           --surround-edge-mirror: [edgehand] the map's own ground read on past the edge mirrored over 40 units, as at
+//           first (World::surroundEdgeMirror); --surround-hand-over <n>: over how many world units the map's masks go
+//           over into the surround's (World::surroundHandOver, 6);
+//           --no-surround-ahead: [surahead] its files read on the first frame that draws it, as at first, not beside the
+//           map's load on a thread of their own (World::surroundAhead);
+//           --surround-grain <0..1>: [surgrain] how much of the map's own small character its ground is given near the eye
+//           (ragged borders between its layers, soil round the rock, a small relief, the tone varying; World::surroundGrain,
+//           1; 0: as before);
+//           --surround-shore-lap <n>: [surshore] how much of the water's own band of foam stays along its shores
+//           (World::surroundShoreLap, 0.15; 0: all of it, the hard white ribbon as before);
+//           --surround-blockout: its ground as the first look had it, in the map's colours by height and slope
+//           (World::surroundBlockOut); --no-surround-scenery: without its scenery, its forest as one canopy up to the
+//           map's edge (World::surroundScenery); --no-surround-tree-shadows: [surshadow] that scenery in no shadow map and
+//           its ground not reading the sun's, as before (World::surroundTreeShadows);
+//           --surround-scenery-pixels <n>: how many times the smallest size on
+//           screen of the map's own props a piece of that scenery must have to be drawn (World::surroundSceneryPixels);
+//           --surround-scenery-lod <n>: its levels of detail chosen as if it stood n times as far (World::surroundSceneryLod);
+//           --surround-scenery-reach <from>,<to>: from how far from the eye it is thinned to how far none of it is drawn
+//           (World::surroundSceneryFrom; 0,0: all of it at any distance);
+//           --surround-forest-floor <layer>: the layer of the map's ground laid under its forest, for a surround whose
+//           json names none (World::surroundForestFloor); --surround-edge-band <n>: [edgeband] over how many world units
+//           past the edge a sculpted surround dims (World::surroundEdgeBand, 12; 0: the soft edge's own 60, as before);
+//           --surround-edge-band-water <n>: [edgesea] over how many the water's surface dims there (World::
+//           surroundEdgeBandWater, 192: no line across open sea; 0: over the land's band, as before);
+//           --surround-far-form <0..1>: [farform] how much of its light and shade the sculpted land far out keeps in
+//           the far distance's tone (World::surroundFarForm, 0.7; 0: none, a flat outline, as before);
+//           --surround-ice-from <share>: [snowsur] beside a sculpted surround the far sea's winter floes (--horizon) begin
+//           that share of the surround's reach out (World::surroundIceFrom, 0.55; 0: a few units past the edge, as before)
 // --sun, --sky, --exposure, --reflection  the modern look's strengths (for tuning it by eye)
 // --time-of-day <hours>  the computed sky of that hour (0..24) lights the modern look instead of the map's
 //           own light; --day-length <seconds> lets the day pass, a whole one in that long. Key T: an hour on
@@ -710,7 +934,23 @@
 //           HideBone does; a name or a number, as for --turn); with --animate also a comma list of names, or of their
 //           beginnings ending in * (shell*), hidden in the animation's pose (a satellite's shells after its first opening)
 // --soften <n>  over how many world units particles fade where they meet something solid (0.6; next to 0: a hard cut)
-// --shielded  placed units are drawn with a personal shield up
+// --shielded  placed units are drawn with a personal shield up (in the modern look it shows at rest only with
+//           --shields-at-rest)
+// --shields-at-rest  [shieldhit] personal shields light their unit's outline and lattice for as long as they are up, as
+//           before (World::personalShieldsAtRest; without it, in the modern look, a personal shield shows only its hits:
+//           the whole shield lit for the second after one, fading, a ring running out from where it struck). By default
+//           the game's own units keep their rest light and mods' units show only hits; --shields-hit-only: no unit
+//           shows a personal shield at rest
+// --no-unit-emitters  [unitfx] emitters made on or at a unit are the shared ones for every unit, as before (World::
+//           unitEmitters off; by default a unit's own effects/emitters/by_unit/<unit>/<name> is played where there is one)
+// --effects-drop-stale  [stalelast] emitters left at a place more than ten seconds before the picture's clock are all
+//           dropped, as before (World::effectsKeepLasting off; by default the endless ones and those with time left start)
+// --no-warpin-colours  [warpin] the commanders' warp-in as before (World::warpInColours off): drawn as a personal shield
+//           at rest, the script's light flashes in the game's blue for every faction. Without it, in the modern look
+//           with the remastered effects, a commander warping in is energy of its faction's colour by the visuals
+//           track's warp-in sheet, and the flashes take the faction's ramp
+// --warp-in <0..1>  [warpin] placed units are drawn as warping in, that far through the six seconds (0 just come
+//           through, 0.75 the fade into its paint begins, 1 gone); with --frames it runs on from there in real time
 // --built <0..1>  placed units are that far under construction (to look at the factions' build looks)
 // --snow-lying <0..1>  how much snow lies at the start (to look at how it builds up and melts)
 // --weather auto  the weather changes by itself, by --seed and the game's clock (or the viewer's, without a
@@ -727,6 +967,7 @@
 //           along the ground and that high over them, looking at them; pace 0 calm .. 1 active
 //           Key G switches the cinematic camera off (the game's camera goes on from where it was, eased) and on.
 // --cine-haze <n>  with a time of day, the least haze a cinematic camera sees (World::cinematicHaze, 0.0004; 0 none)
+// --haze-mist <0..2>  [hazeamt] how much of the clear weather's haze and mist shows (World::hazeMist; 1 as made, 0 clear air)
 // --dof f[,focus]  the lens's depth of field (World::lens) at aperture f/f, focused at `focus` world units from the
 //           eye, or (0 or not given) auto-focused on what is at the picture's middle, eased; --dof-scale <metres a
 //           world unit stands for> (0.125: smaller blurs more), --dof-seconds <the auto-focus's easing> (0.4), --dof-largest <the widest
@@ -767,6 +1008,7 @@
 #include <vector>
 
 #include "ambient_occlusion.h"
+#include "marks.h"
 #include "bp_reader.h"
 #include "cpu_times.h"
 #include "hitch_log.h"  // [hitches]
@@ -774,6 +1016,8 @@
 #include "fx_stand.h"
 #include "camera.h"
 #include "cinecam.h"
+#include "core/build_stamp.h"
+#include "core/crash.h"
 #include "core/hostfs.h"
 #include "remasters.h"
 #include "core/log.h"
@@ -813,7 +1057,9 @@
 #include "world.h"
 #include "world_picture.h"
 #include "load_test.h"  // [bgload]
+#include "recover_test.h"  // [devicelost]
 #include "core/trace.h"  // [tracy]
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 using namespace render;
 
@@ -830,13 +1076,20 @@ struct Options {
   bool vsync = true, debug = false, paused = false, shadows = true, icons = true;
   bool lampShadows = true;              // --no-lamp-shadows
   bool steadyLamps = true;              // --no-steady-lamps ([nightlight])
+  bool lightShade = true;               // --no-light-shade ([lightshade])
+  bool hullShade = true;                // --no-hull-shade ([hullshade])
+  std::vector<std::array<float, 9>> lightsAt;  // --light-at x,z,height,reach[,r,g,b[,vx,vz]] ([lightshade])
   float lampScale = 1;                  // --lamp-scale [unit lamps]
   bool tracers = true;                  // --no-tracers
+  bool contrailVapour = true;           // --contrails-hot: off
+  bool tracersEnergy = false;           // --tracers-energy [tracerkinds]
   bool richGround = true;               // --plain-ground
   bool worldBeyond = true;              // --map-ends
   bool timings = false;                 // --timings
+  bool marks = false;                   // --marks: how full each fixed room got, printed at the end (marks.h)
   int timingsFrom = 2;                  // --timings-from
   std::string timingsCsv;               // [rbench] --timings-csv
+  std::string logSinkTest;              // [logsink] --log-sink-test
   int fightScan = 0;                    // [rbench] --fight-scan
   FxStandSetup fx;                      // --fx, --fx-shot and their places
   bool fxAt = false, fxFrom = false, fxTo = false, fxRepeat = false;
@@ -852,9 +1105,14 @@ struct Options {
   int jobsAwake = -1;                   // --jobs-awake [mcrec] (-1: Jobs' own)
   int cardScenery = -1;                 // --card-scenery 2, --no-card-scenery 0 [gpuscenery] [step2b] (-1: World's own)
   bool groundChanges = true;            // --no-ground-changes
+  bool storedNormals = false;           // --stored-normals [terraform]
   bool bloom = true;                    // --no-bloom
   bool vulkan = false;                  // --vulkan
   bool fxc = false;                     // --fxc
+  bool noRayTracing = false;            // [gtx1080] --no-ray-tracing
+  int cardMemoryMB = 0;                 // [gtx1080] --card-memory
+  bool cardEstimate = false;            // [vram] --card-estimate
+  std::string cardEstimateSize;         // [vram] (its game size: small, medium, large; empty: large)
   bool shaderCache = true;              // --no-shader-cache
   std::string shaderCacheDir;           // --shader-cache
   bool vulkanClear = false;             // --vulkan-clear
@@ -887,10 +1145,23 @@ struct Options {
   bool waterDetail = false;             // --water-detail
   bool winterWater = false;             // --winter-water
   bool waterRipples = false;            // --water-ripples
+  bool fxMirror = true;                 // [fxmirror] --no-fx-mirror
+  bool fallFadeHigh = true;             // [fallhigh] --no-fall-fade
+  bool fxMirrorView = false;            // --fx-mirror-view
+  bool fxMirrorBlink = false;           // --fx-mirror-blink
+  float fxMirrorBlinkStrength = 0;      // --fx-mirror-blink-strength
+  float fxMirrorReach = 0, fxMirrorStrength = -1;  // --fx-mirror-reach, --fx-mirror-strength (0, -1: the water's own)
   bool wakesRemade = false;             // --wakes-remade [wakes]
   bool fixedStep = false;               // --fixed-step [wakes]
+  bool shellBlend = true;               // --shells-as-before (shell curve)
+  bool shellStart = true;               // --shell-start-old [shellstart]
+  std::string shellLog;                 // --shell-log (shell curve)
+  float farStep = -1;                   // --far-step (far step; -1: the frames' own)
+  std::string unitLog;                  // --unit-log (far step)
   bool hullWashOld = false;             // [livewash] --hull-wash old
   float stormFoam = 1;                  // [stormfoam] --storm-foam
+  float rainFoam = -1, foamGusts = -1;  // [rainfoam] --rain-foam, --foam-gusts
+  bool foamGridOld = false;             // [foamgrid] --foam-grid-old
   float rippleTest = 0, rippleTestRadius = 0.5f, rippleTestStrength = 1;  // --ripple-test
   float rippleSpeed = -1, rippleHalfLife = -1, rippleView = 0;  // --ripple-speed, --ripple-half-life, --ripple-view
   bool surf = false;                    // --surf
@@ -908,7 +1179,11 @@ struct Options {
   int snowShade = 1;                                           // [snowshade] --snow-shade
   float snowShadeTune[7] = {-1, -1, -1, -1, -1, -1, -1};       // [snowshade] --snow-shade-tune (below 0: World's own)
   bool shoreSoak = true;                                       // [bigtest] --no-shore-soak
+  bool seaMirrorStrong = true;                                 // [seamirror] --sea-mirror-plain: false
   bool soakOld = false;                                        // [soakfix] --soak-old
+  bool mirrorFine = true;                                      // [mirrorfine] --no-mirror-fine
+  int mirrorGrain = -1;                                        // [mirrorgrain] --mirror-grain <bits> (-1: the water's own, 9); --rain-tilt-fade 1, --mirror-fresnel-calm 2, --mirror-true-slopes 4, --mirror-fresnel-footprint 8 add to none
+  float mirrorFoot[6] = {-1, 0, 0, 0, 0, 0};                   // [mirrorgrain] --mirror-fresnel-footprint a,b,length,view,low,lower (-1: the water's own)
   std::string surfTest;                 // --surf-test
   float surfTestRadius = 60;            // --surf-test-radius
   int surfView = 0;                     // --surf-view
@@ -953,6 +1228,7 @@ struct Options {
   float exhaustTune[3] = {1, 1, 1};     // --exhaust-tune (unitsfx)
   std::vector<std::string> groundKind;  // --ground-kind
   bool noMudRuts = false;               // --no-mud-ruts [mud ruts]
+  bool holesAdded = false;              // --holes-added [churn]
   bool groundParallax = false;          // [parallax] --ground-parallax
   bool mudMask = false;                 // [ground mud] --mud-mask
   bool rainGround = false;              // [rain ground] --rain-ground
@@ -974,9 +1250,14 @@ struct Options {
   int energyTest = 0;                   // --energy-test
   int energyShell = 1;                  // --energy-shell plain|lit ([litshell])
   bool lampsTeamColour = true;          // --lamp-colour team|faction ([lampcolour])
+  int headLampColour = 0;               // --head-lamp-colour file|faction|team ([headcolour])
   float hullGlow = 0.75f;               // --hull-glow ([hullglow]; < 0: old)
   float buildingGlow = -1;              // --building-glow ([buildingglow]; -1: its own, -2: old)
   float statusLights = -1;              // --status-lights ([statuslights]; -1: its own; old: 1)
+  float hoverExhaust = -1;              // --hover-exhaust ([hoverglow]; -1: its own; old: 1)
+  float dustNight = -1;                 // --dust-night ([dustnight]; -1: its own; old: 1)
+  float volumeNight = -1;               // --volume-night ([volnight]; -1: its own; old: 1)
+  float volumeGlow = -1;                // --volume-glow ([volnight]; -1: its own)
   bool lampsNearFirst = true;           // --lamp-budget ([lampbudget])
   bool mergeFlux = true;                // --merge-bright ([mergeflux])
   float energyHex = -1;                 // --energy-hex s ([litshell]; -1: its own)
@@ -1006,6 +1287,10 @@ struct Options {
   std::vector<std::string> wearArt;            // [grime] --wear-art
   float treadDepth = 0.007f;                   // [treads] --tread-depth
   bool hiddenOutlines = true;           // --no-hidden-outlines, --hidden-outlines
+  bool wrecksOnceSeen = false;          // --wrecks-once-seen [wrecksseen]
+  bool wrecksAtRest = false;            // --wrecks-at-rest [wreckpose]
+  int wrecksFrom = -1, wrecksUntil = -1;  // --wrecks-once-seen-from, --wrecks-once-seen-until (frames; -1: not given)
+  int focusFromFrame = -1, focusFromArmy = 0;  // --focus-from <frame>,<army> (checks: the focus army changed in the game)
   bool hotMetal = false;                // --hot-metal
   bool hotScorchOriginal = false;       // [softscorch] --hot-scorch bright
   int wreckTest = 0;                    // --wreck-test
@@ -1013,8 +1298,13 @@ struct Options {
   float hotSmoke = -1;                  // --hot-metal-smoke
   std::string wreckUnit = "uel0201";
   int scarTest = 0;                     // --scar-test
+  bool scarsUnsettled = false;          // [settled] --scars-unsettled
+  float scarWeathering = -1;            // [settled] --scar-weathering
+  int mostScars = -1, mostSettled = -1; // [settled] --most-scars, --most-settled
   bool orderTest = false;               // --order-test
-  float scarRadius = 40;
+  float scarRadius = 40, scarYoungest = 0;  // ([settled] the test's youngest scar's age, seconds)
+  bool scarsSettleInView = false;       // [settled] --scars-settle-in-view
+  int scarsLitOnce = -1;                // [settled] --scars-lit-once
   bool frameGeneration = false;         // --frame-generation
   bool captureBetween = false;          // --capture-between
   bool lowLatency = false;              // --low-latency
@@ -1039,6 +1329,10 @@ struct Options {
   bool clouds3d = false;                // --clouds-3d
   float cloudsMix = -1;                 // [cloudmix] --clouds-mix
   bool stormCells = true;               // [stormcells] --no-storm-cells
+  bool fogFrameOld = false;             // [fogframe] --fog-frame-old
+  bool pauseMarkHigh = false, pauseMarksOwn = false;  // [pausemark2] --pause-mark-high, --pause-marks-own
+  uint64_t allies = 0;                  // --allies
+  bool rainUnderClouds = true;          // [rainover] --rain-under-shadow
   bool starryNight = true;              // [starry] --plain-night
   bool cloudsFull = false;              // --clouds-full (the same, marched at the picture's own size)
   bool cloudZoom = false;               // --cloud-zoom (cloudzoom)
@@ -1047,21 +1341,36 @@ struct Options {
   int motionView = 0;                   // --motion-view
   bool plantMotion = true;              // [leftover] --no-plant-motion
   bool groundMatt = false;              // [leftover] --ground-matt
+  bool groundMattEye = true;            // [matteye] --ground-matt-light-only
+  bool surroundMatt = true;             // [surmatt] --surround-shine
+  bool puddleSunSoft = true;            // [puddlesun] --puddle-sun-mirror
+  bool layerNormalsOwn = true;          // [layernormals] --layer-normals-raw
   float pan[2] = {0, 0};                // --pan
   float airDust = -1, airSun = -1, airLamps = -1;  // --air-dust, --air-sun, --air-lamps (negative: the default)
   int airAcross = 0, airDeep = 0;       // --air-cells
   float airKeep = -1;                   // [glitches] --air-keep
   float airLetGo = -1;                  // [glitches] --air-let-go
+  int airPlaces = -1;                   // [airsteady] --air-places
   float slabFade = -1;                  // [glitches] --slab-fade
   float sharpen = -1;                   // [glitches] --sharpen
   int gateLook = -1;                    // [glitches] --gate-look
   bool pictureWindow = false;           // --picture-window
   bool pictureRestart = false;          // [restart] --picture-restart
+  bool pictureRestartHeld = false;      // [heldworld] --picture-restart-held
+  std::string viewsFx;                  // [views] --views-fx
+  std::string pictureHold;              // [heldworld] --picture-hold
   bool photoTest = false;               // (photomode) --photo-test
   std::string photoCases;               // (photofix) --photo-cases
   std::vector<std::pair<int, int>> photoTestSizes = {{2560, 1440}, {3840, 2160}};  // --photo-test-sizes
   bool windowCycle = false;             // --window-cycle
   std::string loadTest;                 // [bgload] --load-test
+  bool recoverTest = false;             // [devicelost] --recover-test
+  int loseDeviceAt = -1;                // [devicelost] --lose-device-at (the first frame given)
+  std::vector<int> loseDeviceAts;       // (all of them: --recover-test's)
+  int loseDeviceIgnore = 0;             // [devicelost] --lose-device-ignore
+  std::vector<int> recoverShots;        // [devicelost] --recover-shots
+  int recoverNotice[2] = {640, 120};    // [notice] --recover-notice
+  bool loseInRecovery = false;          // [notice] --lose-in-recovery
   bool loadTestOpen = false;            // [bgload] --load-test-open
   int loadBackdrop = -1;                // [backdrop] --load-backdrop
   std::string loadGameLooks;            // [ui 39] --load-game-looks
@@ -1077,10 +1386,35 @@ struct Options {
   float wet = 0;                        // --wet
   bool fsr3 = false;                    // --fsr3
   float fsr3Bias = 0;                   // --fsr3-bias
+  bool lodByScene = false;              // --lod-by-scene [uplod]
+  bool fsr1NoBias = false;              // --fsr1-no-bias [upmip]
+  bool fallSceneSize = false;           // --fall-size scene [fallsize]
+  bool fallWorldPace = false;           // --fall-pace world [fallpace]
+  bool fallTrails = false;              // --fall-trails [falltrail]
+  bool fsr3Plain = false;               // --fsr3-plain [fsrthin]
   int shadowSize = 2048;                // --shadow-size
   int textureDetail = 0;                // --texture-detail
+  int unitTextureCap = 0;               // --unit-texture-cap [texcap]
   bool frame = true;                    // --no-frame
   bool beyondHaze = true;               // --no-beyond-haze
+  bool surround = true;   // --no-surround (Chris, 2026-11-10: on by default; --surround is taken and changes nothing)
+  bool surroundBlockOut = false;        // --surround-blockout (the detail look)
+  bool surroundEdgeMirror = false;      // --surround-edge-mirror [edgehand]
+  bool surroundAhead = true;            // --no-surround-ahead [surahead]
+  float surroundHandOver = -1;          // --surround-hand-over [edgehand] (-1: the world's own)
+  float surroundGrain = -1;             // --surround-grain [surgrain] (-1: the world's own)
+  float surroundShoreLap = -1;          // --surround-shore-lap [surshore] (-1: the world's own)
+  bool surroundScenery = true;          // --no-surround-scenery
+  bool surroundTreeShadows = true;      // --no-surround-tree-shadows ([surshadow])
+  bool emitBehind = false;              // --emit-behind ([emitahead])
+  float surroundSceneryPixels = -1;     // --surround-scenery-pixels (-1: World's own)
+  float surroundSceneryLod = -1;        // --surround-scenery-lod (-1: World's own)
+  float surroundSceneryReach[2] = {-1, -1};  // --surround-scenery-reach (-1: World's own)
+  int surroundForestFloor = -1;         // --surround-forest-floor
+  float surroundEdgeBand = -1;          // --surround-edge-band [edgeband] (-1: the world's own)
+  float surroundEdgeBandWater = -1;     // --surround-edge-band-water [edgesea] (-1: the world's own)
+  float surroundFarForm = -1;           // --surround-far-form [farform] (-1: the world's own)
+  float surroundIceFrom = -1;           // --surround-ice-from [snowsur] (-1: the world's own)
   bool beyondLand = false;              // --beyond-land (beyondland)
   std::string beyondLandLook;           // --beyond-land-look (beyondland)
   std::string inspect;                  // --inspect
@@ -1103,6 +1437,11 @@ struct Options {
   bool unexplored = false;              // --unexplored
   bool ranges = false;                  // --ranges
   bool shielded = false;                // --shielded
+  int shieldsAtRest = 1;                // --shields-at-rest (2) / --shields-hit-only (0) [shieldhit]
+  bool warpInColours = true;            // --no-warpin-colours [warpin]
+  bool effectsKeepLasting = true;       // --effects-drop-stale [stalelast]
+  bool unitEmitters = true;             // --no-unit-emitters [unitfx]
+  float warpIn = -1;                    // --warp-in [warpin]
   bool hideTurned = false;              // --hide-bone
   float snowLying = -1;                 // --snow-lying
   float built = 1;                      // --built
@@ -1116,6 +1455,7 @@ struct Options {
   bool bars = false;                    // --bars
   float shotLight = 1;                  // --shot-light
   int shots = 0;                        // --shots
+  float levelBand = -1;                 // --level-band (-1: the renderer's)
   std::string animate;                  // --animate: an .sca file of the game's
   float animateAt = -1;                 // ... and where in it (0..1); below 0: it plays
   int selfDestructAt = 0, selfDestructArmy = 1;  // --self-destruct
@@ -1131,6 +1471,7 @@ struct Options {
   bool minimapTestOld = false;
   bool minimapTestSpaced = false, minimapTestWait = false;  // [weather] (,spaced  ,wait)
   float minimapTestStep = 0.25f;  // [weather] (,step=<s>: how far the clouds move each time)
+  std::string sideCheck;          // (gate G7) --side-check
   bool rangeFill = false;                       // [range fill] --range-fill
   std::string enhancement;
   float soften = -1;                    // --soften
@@ -1142,9 +1483,14 @@ struct Options {
   double tick = -1;
   std::string screenshot, fa, map, recording, createLog, display;
   std::string init, sim, session, modUids, simLog;  // the simulation run in the viewer (--init, --sim or --session, ...)
+  std::string stream;                  // [streamplay] --stream: a played session's orders (the interface host's --replay-out)
+  std::vector<std::string> ourMods;    // [streamplay] --our-mods: the engine's own mods' folders (';' between)
+  std::vector<std::string> simMounts;  // [menumount] --mount <folder>=<place>: more folders in the simulation's files
+  std::string simMapDir;               // [menumount] --map-dir </maps/x>: the map folder whose blueprints the rules load
   unsigned seed = 0;
   std::vector<std::string> data, mods, maps, previews, remasters, place, crowd;
   bool placeAlone = false;  // --place-alone
+  int placeArmy = 0;        // --place-army ([placearmy])
   std::string turn;    // --turn: the bone placed units turn
   std::vector<std::string> emit;  // --emit: emitters played over and over
   float emitScale = 1;
@@ -1175,6 +1521,7 @@ struct Options {
   std::string cinePath;
   float cineFollow[3] = {0, 0, -1};  // --cine-follow distance,height[,pace]
   float cineHaze = -1;               // --cine-haze
+  float hazeMist = -1;               // --haze-mist [hazeamt]
   float dof = 0, dofFocus = 0, dofScale = -1, dofSeconds = -1, dofLargest = -1;
   std::string photo;
   float photoScale = 2;
@@ -1198,13 +1545,32 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--place-alone") o->placeAlone = true;  // (close-ups of a remastered unit alone)
     else if (a == "--no-lamp-shadows") o->lampShadows = false;
     else if (a == "--no-steady-lamps") o->steadyLamps = false;  // [nightlight]
+    else if (a == "--no-light-shade") o->lightShade = false;    // [lightshade]
+    else if (a == "--no-hull-shade") o->hullShade = false;      // [hullshade]
     else if (a == "--merge-bright") o->mergeFlux = false;        // [mergeflux]
     else if (a == "--no-tracers") o->tracers = false;
+    else if (a == "--contrails-hot") o->contrailVapour = false;  // [contrailvapour]
+    else if (a == "--tracers-energy") o->tracersEnergy = true;  // [tracerkinds]
     else if (a == "--no-shore-soak") o->shoreSoak = false;  // [bigtest]
+    else if (a == "--sea-mirror-strong") o->seaMirrorStrong = true;  // [seamirror] (the default now; kept for older scripts)
+    else if (a == "--sea-mirror-plain") o->seaMirrorStrong = false;  // [seamirror]
+    else if (a == "--no-mirror-fine") o->mirrorFine = false;  // [mirrorfine]
+    else if (a == "--rain-tilt-fade") o->mirrorGrain = std::max(o->mirrorGrain, 0) | 1;  // [mirrorgrain]
+    else if (a == "--mirror-fresnel-calm") o->mirrorGrain = std::max(o->mirrorGrain, 0) | 2;
+    else if (a == "--mirror-true-slopes") o->mirrorGrain = std::max(o->mirrorGrain, 0) | 4;
+    else if (a == "--mirror-fresnel-footprint") {  // [mirrorgrain] (its numbers are optional)
+      o->mirrorGrain = std::max(o->mirrorGrain, 0) | 8;
+      if (i + 1 < argc && argv[i + 1][0] != '-') {
+        float f[6] = {0.0125f, 0.05f, 2.0f, 0.0f, 0.15f, 0.3f};
+        if (sscanf(argv[++i], "%f,%f,%f,%f,%f,%f", &f[0], &f[1], &f[2], &f[3], &f[4], &f[5]) < 3) return false;
+        std::copy(f, f + 6, o->mirrorFoot);
+      }
+    }
     else if (a == "--soak-old") o->soakOld = true;  // [soakfix]
     else if (a == "--plain-ground") o->richGround = false;
     else if (a == "--map-ends") o->worldBeyond = false;
     else if (a == "--timings") o->timings = true;
+    else if (a == "--marks") o->marks = true;
     else if (a == "--hitch-log") {  // [hitches] [ms]
       o->hitchLog = 25;
       if (i + 1 < argc && (std::isdigit(static_cast<unsigned char>(argv[i + 1][0])) || argv[i + 1][0] == '.')) o->hitchLog = atof(argv[++i]);
@@ -1212,7 +1578,14 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--fx-compare") o->fx.compare = true;
     else if (a == "--fx-death-unseen") o->fx.deathUnseen = true;  // [debrispile]
     else if (a == "--vulkan") o->vulkan = true;
+    else if (a == "--recover-test") o->recoverTest = true;  // [devicelost]
+    else if (a == "--lose-in-recovery") o->loseInRecovery = true;  // [notice]
     else if (a == "--fxc") o->fxc = true;
+    else if (a == "--no-ray-tracing") o->noRayTracing = true;  // [gtx1080]
+    else if (a == "--card-estimate") {  // [vram]
+      o->cardEstimate = true;
+      if (i + 1 < argc && argv[i + 1][0] != '-') o->cardEstimateSize = argv[++i];
+    }
     else if (a == "--no-shader-cache") o->shaderCache = false;
     else if (a == "--vulkan-clear") o->vulkan = o->vulkanClear = true;
     else if (a == "--gfx-check") o->gfxCheck = true;
@@ -1238,6 +1611,10 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       }
     }
     else if (a == "--lit-rain") o->litRain = true;
+    else if (a == "--lod-by-scene") o->lodByScene = true;  // [uplod]
+    else if (a == "--fsr1-no-bias") o->fsr1NoBias = true;  // [upmip]
+    else if (a == "--fall-trails") o->fallTrails = true;   // [falltrail]
+    else if (a == "--fsr3-plain") o->fsr3Plain = true;     // [fsrthin]
     else if (a == "--rain-splashes") o->rainSplashes = true;
     else if (a == "--lit-smoke") o->litSmoke = true;
     else if (a == "--smoke-shadows") o->smokeShadows = true;
@@ -1247,8 +1624,15 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--water-detail") o->waterDetail = true;
     else if (a == "--winter-water") o->winterWater = true;
     else if (a == "--water-ripples") o->waterRipples = true;
+    else if (a == "--no-fx-mirror") o->fxMirror = false;  // [fxmirror]
+    else if (a == "--no-fall-fade") o->fallFadeHigh = false;  // [fallhigh]
+    else if (a == "--fx-mirror-view") o->fxMirrorView = true;
+    else if (a == "--fx-mirror-blink") o->fxMirrorBlink = true;
     else if (a == "--wakes-remade") o->wakesRemade = true;  // [wakes]
+    else if (a == "--foam-grid-old") o->foamGridOld = true;  // [foamgrid]
     else if (a == "--fixed-step") o->fixedStep = true;  // [wakes]
+    else if (a == "--shells-as-before") o->shellBlend = false;  // (shell curve)
+    else if (a == "--shell-start-old") o->shellStart = false;  // [shellstart]
     else if (a == "--surf") o->surf = true;
     else if (a == "--ocean") o->oceanWaves = true;  // [ocean]
     else if (a == "--ocean-lift") o->oceanWaves = o->oceanLift = true;  // [lift]
@@ -1260,6 +1644,11 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--keep-decor-under-structures") o->keepDecorUnderStructures = true;  // [underfoot]
     else if (a == "--no-plant-motion") o->plantMotion = false;  // [leftover]
     else if (a == "--ground-matt") o->groundMatt = true;        // [leftover]
+    else if (a == "--ground-matt-light-only") o->groundMattEye = false;  // [matteye]
+    else if (a == "--surround-shine") o->surroundMatt = false;           // [surmatt]
+    else if (a == "--puddle-sun-mirror") o->puddleSunSoft = false;       // [puddlesun]
+    else if (a == "--layer-normals-own") o->layerNormalsOwn = true;      // [layernormals] (the default)
+    else if (a == "--layer-normals-raw") o->layerNormalsOwn = false;
     else if (a == "--wildlife") o->wildlife = true;
     else if (a == "--horizon") o->horizon = true;  // [horizon]
     else if (a == "--shafts") o->shafts = true;  // [sunlight]
@@ -1267,6 +1656,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--sunlight") o->shafts = o->cloudDrift = true;  // [sunlight]
     else if (a == "--wildlife-verbose") o->wildlife = o->wildlifeVerbose = true;
     else if (a == "--battle-scars") o->battleScars = true;
+    else if (a == "--scars-unsettled") o->scarsUnsettled = true;  // [settled]
+    else if (a == "--scars-settle-in-view") o->scarsSettleInView = true;
     else if (a == "--mark-relief") o->markRelief = true;  // [scars]
     else if (a == "--leaf-light") o->leafLight = true;
     else if (a == "--blasts") o->blastWaves = o->blastDust = o->debris = true;
@@ -1278,6 +1669,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--rock-hits") o->rockHits = true;  // [rockhits]
     else if (a == "--deep-tracks") o->deepTracks = true;
     else if (a == "--no-mud-ruts") o->noMudRuts = true;  // [mud ruts]
+    else if (a == "--holes-added") o->holesAdded = true;  // [churn]
     else if (a == "--ground-parallax") o->groundParallax = true;  // [parallax]
     else if (a == "--remastered-tarmacs") o->remasteredTarmacs = true;  // [tarmac]
     else if (a == "--no-read-ahead") o->readAhead = false;  // [hitches]
@@ -1296,6 +1688,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--fx-follow") o->fxFollow = true;  // [unit dirt]
     else if (a == "--hidden-outlines") o->hiddenOutlines = true;
     else if (a == "--no-hidden-outlines") o->hiddenOutlines = false;
+    else if (a == "--wrecks-once-seen") o->wrecksOnceSeen = true;
+    else if (a == "--wrecks-at-rest") o->wrecksAtRest = true;  // [wreckpose]
     else if (a == "--hot-metal") o->hotMetal = true;
     else if (a == "--remastered-build") o->remasteredBuild = true;
     else if (a == "--exhausts") o->realExhausts = true;
@@ -1323,10 +1717,15 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--clouds-3d") o->clouds3d = true;
     else if (a == "--clouds-full") o->clouds3d = o->cloudsFull = true;
     else if (a == "--no-storm-cells") o->stormCells = false;  // [stormcells]
+    else if (a == "--fog-frame-old") o->fogFrameOld = true;  // [fogframe]
+    else if (a == "--pause-mark-high") o->pauseMarkHigh = true;  // [pausemark2]
+    else if (a == "--pause-marks-own") o->pauseMarksOwn = true;  // [pausemark2]
+    else if (a == "--rain-under-shadow") o->rainUnderClouds = false;  // [rainover]
     else if (a == "--plain-night") o->starryNight = false;  // [starry]
     else if (a == "--cloud-zoom") o->cloudZoom = true;  // (cloudzoom)
     else if (a == "--picture-window") o->pictureWindow = true;
     else if (a == "--picture-restart") o->pictureRestart = true;  // [restart]
+    else if (a == "--picture-restart-held") o->pictureRestart = o->pictureRestartHeld = true;  // [heldworld]
     else if (a == "--photo-test") o->photoTest = true;  // (photomode)
     else if (a == "--window-cycle") o->windowCycle = true;
     else if (a == "--load-test-open") o->loadTestOpen = true;  // [bgload]
@@ -1345,12 +1744,21 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--card-scenery") o->cardScenery = 2;  // [gpuscenery]
     else if (a == "--no-card-scenery") o->cardScenery = 0;  // [step2b]
     else if (a == "--no-ground-changes") o->groundChanges = false;
+    else if (a == "--stored-normals") o->storedNormals = true;  // [terraform]
     else if (a == "--no-bloom") o->bloom = false;
     else if (a == "--no-frame") o->frame = false;
     else if (a == "--no-beyond-haze") o->beyondHaze = false;
     else if (a == "--fog-old") o->fogOld = true;  // [weather]
     else if (a == "--fog-even") o->fogEven = true;  // [mistpatch]
-    else if (a == "--beyond-land") o->beyondLand = true;  // (beyondland)
+    else if (a == "--beyond-land") o->beyondLand = true;
+    else if (a == "--surround") o->surround = true;  // (beyondland; the default now)
+    else if (a == "--no-surround") o->surround = false;
+    else if (a == "--surround-blockout") o->surroundBlockOut = true;  // (surround: the detail look's switches)
+    else if (a == "--surround-edge-mirror") o->surroundEdgeMirror = true;  // [edgehand]
+    else if (a == "--no-surround-ahead") o->surroundAhead = false;         // [surahead]
+    else if (a == "--no-surround-scenery") o->surroundScenery = false;
+    else if (a == "--no-surround-tree-shadows") o->surroundTreeShadows = false;  // [surshadow]
+    else if (a == "--emit-behind") o->emitBehind = true;  // [emitahead]
     else if (a == "--noicons") o->icons = false;
     else if (a == "--unexplored") o->unexplored = true;
     else if (a == "--ranges") o->ranges = true;
@@ -1359,6 +1767,11 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--no-minimap-resources") o->minimapResources = false;  // [minimap deposits]
     else if (a == "--range-fill") o->rangeFill = true;  // [range fill]
     else if (a == "--shielded") o->shielded = true;
+    else if (a == "--shields-at-rest") o->shieldsAtRest = 2;  // [shieldhit]
+    else if (a == "--shields-hit-only") o->shieldsAtRest = 0;
+    else if (a == "--no-warpin-colours") o->warpInColours = false;  // [warpin]
+    else if (a == "--effects-drop-stale") o->effectsKeepLasting = false;  // [stalelast]
+    else if (a == "--no-unit-emitters") o->unitEmitters = false;  // [unitfx]
     else if (a == "--bones") o->listBones = true;
     else if (!(v = value())) return false;
     else if (a == "--hot-scorch") o->hotScorchOriginal = std::string(v) == "bright";  // [softscorch] soft | bright
@@ -1375,12 +1788,29 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--session") o->session = v;
     else if (a == "--seed") o->seed = static_cast<unsigned>(strtoul(v, nullptr, 0));
     else if (a == "--mod-uids") o->modUids = v;
+    else if (a == "--stream") o->stream = v;  // [streamplay]
+    else if (a == "--mount") o->simMounts.push_back(v);  // [menumount]
+    else if (a == "--map-dir") o->simMapDir = v;
+    else if (a == "--our-mods") {             // [streamplay]
+      const std::string list = v;
+      for (size_t at = 0; at <= list.size();) {
+        size_t semi = list.find(';', at);
+        if (semi == std::string::npos) semi = list.size();
+        if (semi > at) o->ourMods.push_back(list.substr(at, semi - at));
+        at = semi + 1;
+      }
+    }
     else if (a == "--simlog") o->simLog = v;
+    else if (a == "--shell-log") o->shellLog = v;  // (shell curve)
+    else if (a == "--far-step") o->farStep = static_cast<float>(atof(v));  // (far step)
+    else if (a == "--unit-log") o->unitLog = v;  // (far step)
     else if (a == "--tick") o->tick = atof(v);
     else if (a == "--lamp-scale") o->lampScale = static_cast<float>(std::max(atof(v), 0.0));  // [unit lamps]
     else if (a == "--size") {
       if (sscanf(v, "%dx%d", &o->width, &o->height) != 2) return false;
     } else if (a == "--frames") o->frames = atoi(v);
+    else if (a == "--card-memory") o->cardMemoryMB = std::max(0, atoi(v));  // [gtx1080]
+    else if (a == "--shipped-shaders") WorldPicture::SetShippedShaderCache(v);  // [firststart]
     else if (a == "--low-latency-switch") o->lowLatencySwitch = atoi(v);
     else if (a == "--vsync-switch") o->vsyncSwitch = atoi(v);
     else if (a == "--ab-cycle") o->abCycle = std::max(0, atoi(v));
@@ -1400,6 +1830,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--preview") o->previews.push_back(v);
     else if (a == "--remasters") o->remasters.push_back(v);
     else if (a == "--place") o->place.push_back(v);
+    else if (a == "--place-army") o->placeArmy = atoi(v);  // [placearmy]
     else if (a == "--crowd") o->crowd.push_back(v);
     else if (a == "--ground-kind") o->groundKind.push_back(v);
     else if (a == "--tracks-test") o->tracksTest.push_back(v);
@@ -1438,6 +1869,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--movement-dust-test") o->movementDustTest = v;
     else if (a == "--timings-from") o->timingsFrom = std::max(0, atoi(v));
     else if (a == "--timings-csv") o->timingsCsv = v, o->timings = true;  // [rbench]
+    else if (a == "--log-sink-test") o->logSinkTest = v;  // [logsink]
     else if (a == "--clouds-mix") o->cloudsMix = static_cast<float>(atof(v));  // [cloudmix]
     else if (a == "--fight-scan") o->fightScan = std::max(0, atoi(v));    // [rbench]
     else if (a == "--movement-dust-radius") o->movementDustRadius = std::max(1.0f, static_cast<float>(atof(v)));
@@ -1469,6 +1901,12 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       o->waterRipples = true;
     }
     else if (a == "--ripple-speed") o->rippleSpeed = static_cast<float>(atof(v));
+    else if (a == "--fx-mirror-reach") o->fxMirrorReach = std::clamp(static_cast<float>(atof(v)), 0.1f, 100.0f);  // [fxmirror]
+    else if (a == "--fx-mirror-strength") o->fxMirrorStrength = std::clamp(static_cast<float>(atof(v)), 1.0f, 50.0f);
+    else if (a == "--fx-mirror-blink-strength") {
+      o->fxMirrorBlinkStrength = std::clamp(static_cast<float>(atof(v)), 1.0f, 50.0f);
+      o->fxMirrorBlink = true;
+    }
     else if (a == "--ripple-half-life") o->rippleHalfLife = static_cast<float>(atof(v));
     else if (a == "--ripple-view") o->rippleView = static_cast<float>(atof(v));
     else if (a == "--surf-rough") o->surfRough = std::clamp(static_cast<float>(atof(v)), 0.0f, 1.0f);
@@ -1497,6 +1935,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--surf-view") o->surfView = atoi(v);
     else if (a == "--hull-wash") o->hullWashOld = std::string(v) == "old";  // [livewash]
     else if (a == "--storm-foam") o->stormFoam = std::clamp(static_cast<float>(atof(v)), 0.0f, 3.0f);  // [stormfoam]
+    else if (a == "--rain-foam") o->rainFoam = static_cast<float>(atof(v));  // [rainfoam]
+    else if (a == "--foam-gusts") o->foamGusts = static_cast<float>(atof(v));  // [rainfoam]
     else if (a == "--energy-shield-health") o->energyShieldHealth = std::clamp(static_cast<float>(atof(v)), 0.0f, 1.0f);
     else if (a == "--energy-test") o->energyTest = std::max(0, atoi(v));
     else if (a == "--energy-shell") o->energyShell = std::string(v) == "plain" ? 0 : 1;
@@ -1512,7 +1952,12 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--energy-glint") o->energyGlint = std::string(v) == "old" ? -2.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [shellglint]
     else if (a == "--building-glow") o->buildingGlow = std::string(v) == "old" ? -2.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [buildingglow]
     else if (a == "--status-lights") o->statusLights = std::string(v) == "old" ? 1.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [statuslights]
+    else if (a == "--volume-glow") o->volumeGlow = std::max(0.0f, static_cast<float>(atof(v)));  // [volnight]
+    else if (a == "--volume-night") o->volumeNight = std::string(v) == "old" ? 1.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [volnight]
+    else if (a == "--dust-night") o->dustNight = std::string(v) == "old" ? 1.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [dustnight]
+    else if (a == "--hover-exhaust") o->hoverExhaust = std::string(v) == "old" ? 1.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [hoverglow]
     else if (a == "--lamp-colour") o->lampsTeamColour = std::string(v) != "faction";  // [lampcolour]
+    else if (a == "--head-lamp-colour") o->headLampColour = std::string(v) == "faction" ? 1 : std::string(v) == "team" ? 2 : 0;  // [headcolour]
     else if (a == "--hull-glow") o->hullGlow = std::string(v) == "old" ? -1.0f : std::max(0.0f, static_cast<float>(atof(v)));  // [hullglow]
     else if (a == "--lamp-budget") o->lampsNearFirst = std::string(v) != "even";  // [lampbudget]
     else if (a == "--hot-metal-lights") o->hotLights = std::max(0, atoi(v));
@@ -1523,8 +1968,12 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       if (unit[0]) o->wreckUnit = unit;
     }
     else if (a == "--scar-test") {
-      if (sscanf(v, "%d,%f", &o->scarTest, &o->scarRadius) < 1) return false;
+      if (sscanf(v, "%d,%f,%f", &o->scarTest, &o->scarRadius, &o->scarYoungest) < 1) return false;
     }
+    else if (a == "--scar-weathering") o->scarWeathering = static_cast<float>(atof(v));
+    else if (a == "--most-scars") o->mostScars = atoi(v);
+    else if (a == "--most-settled") o->mostSettled = atoi(v);
+    else if (a == "--scars-lit-once") o->scarsLitOnce = atoi(v);
     else if (a == "--burn-test") {  // [plants]
       if (sscanf(v, "%d,%f,%f", &o->burnTest, &o->burnRadius, &o->burnAge) < 1) return false;
     }
@@ -1570,6 +2019,25 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--fx-decal-size") o->fx.decalSize = std::max(0.1f, static_cast<float>(atof(v)));
     else if (a == "--picture") o->picture = v;
     else if (a == "--load-test") o->loadTest = v;  // [bgload]
+    else if (a == "--lose-device-at") {  // [devicelost] <frame>[,<frame>...]
+      for (const char* p = v; *p;) {
+        o->loseDeviceAts.push_back(atoi(p));
+        while (*p && *p != ',') ++p;
+        if (*p) ++p;
+      }
+      if (!o->loseDeviceAts.empty()) o->loseDeviceAt = o->loseDeviceAts[0];
+    }
+    else if (a == "--lose-device-ignore") o->loseDeviceIgnore = std::max(0, atoi(v));  // [devicelost]
+    else if (a == "--recover-notice") {  // [notice] <W>x<H>
+      if (sscanf(v, "%dx%d", &o->recoverNotice[0], &o->recoverNotice[1]) != 2) return false;
+    }
+    else if (a == "--recover-shots") {  // [devicelost]
+      for (const char* p = v; *p;) {
+        o->recoverShots.push_back(atoi(p));
+        while (*p && *p != ',') ++p;
+        if (*p) ++p;
+      }
+    }
     else if (a == "--load-backdrop") o->loadBackdrop = atoi(v);  // [backdrop]
     else if (a == "--load-game-looks") o->loadGameLooks = v;  // [ui 39]
     else if (a == "--load-session") o->loadSession = v;  // [session]
@@ -1577,6 +2045,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--load-budget") o->loadBudget = static_cast<float>(atof(v));  // [bgload]
     else if (a == "--load-cycles") o->loadCycles = std::max(1, atoi(v));  // [bgload]
     else if (a == "--views") o->views = v;  // [views]
+    else if (a == "--views-fx") o->viewsFx = v;  // [views]
+    else if (a == "--picture-hold") o->pictureHold = v;  // [heldworld]
     else if (a == "--photo-cases") o->photoCases = v, o->photoTest = true;  // (photofix)
     else if (a == "--photo-test-sizes") {  // (photomode)
       o->photoTestSizes.clear();
@@ -1600,17 +2070,24 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       if (sscanf(v, "%d,%d", &o->airAcross, &o->airDeep) != 2) return false;
     }
     else if (a == "--air-let-go") o->airLetGo = static_cast<float>(atof(v));  // [glitches]
+    else if (a == "--air-places") o->airPlaces = atoi(v);  // [airsteady]
     else if (a == "--air-keep") o->airKeep = static_cast<float>(atof(v));  // [glitches]
     else if (a == "--slab-fade") o->slabFade = static_cast<float>(atof(v));  // [glitches]
     else if (a == "--sharpen") o->sharpen = static_cast<float>(atof(v));  // [glitches]
     else if (a == "--gate-look") o->gateLook = atoi(v);  // [glitches]
     else if (a == "--lights") o->testLights = atoi(v);
+    else if (a == "--light-at") {  // [lightshade]
+      std::array<float, 9> l{0, 0, 1, 30, 3, 3, 3, 0, 0};
+      if (sscanf(v, "%f,%f,%f,%f,%f,%f,%f,%f,%f", &l[0], &l[1], &l[2], &l[3], &l[4], &l[5], &l[6], &l[7], &l[8]) < 4) return false;
+      o->lightsAt.push_back(l);
+    }
     else if (a == "--map-decals") o->mapDecals = v;
     else if (a == "--decal-filter") o->decalFilter = v;
     else if (a == "--decal-turn") o->decalTurn = static_cast<float>(atof(v));
     else if (a == "--decal-range") o->decalRange = static_cast<float>(atof(v));
     else if (a == "--decal-fade") o->decalFade = static_cast<float>(atof(v));  // [decalfade]
     else if (a == "--lod-scale") o->lodScale = static_cast<float>(atof(v));    // [lodscale]
+    else if (a == "--level-band") o->levelBand = static_cast<float>(atof(v));  // (level band)
     else if (a == "--trail") o->trail.push_back(v);
     else if (a == "--emit-scale") o->emitScale = static_cast<float>(atof(v));
     else if (a == "--detail") o->detail = static_cast<float>(atof(v));
@@ -1635,7 +2112,10 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--record-threads") o->recordThreads = std::max(atoi(v), 0);  // [mcrec]
     else if (a == "--jobs-awake") o->jobsAwake = std::max(atoi(v), 0);  // [mcrec]
     else if (a == "--texture-detail") o->textureDetail = std::clamp(atoi(v), 0, 2);
+    else if (a == "--unit-texture-cap") o->unitTextureCap = std::max(0, atoi(v));  // [texcap]
     else if (a == "--fsr3-bias") o->fsr3Bias = static_cast<float>(atof(v));
+    else if (a == "--fall-size") o->fallSceneSize = std::string(v) == "scene";  // [fallsize]
+    else if (a == "--fall-pace") o->fallWorldPace = std::string(v) == "world";  // [fallpace]
     else if (a == "--fsr") {  // FSR 1's modes, or the share itself
       const std::string m = v;
       o->upscale = m == "off" ? 1.0f : m == "ultra" ? 1 / 1.3f : m == "quality" ? 1 / 1.5f : m == "balanced" ? 1 / 1.7f
@@ -1714,6 +2194,20 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--inspect") o->inspect = v;
     else if (a == "--mist") o->mist = static_cast<float>(atof(v));
     else if (a == "--focus") o->focus = atoi(v);
+    else if (a == "--mirror-grain") o->mirrorGrain = atoi(v);  // [mirrorgrain]
+    else if (a == "--allies") {  // [pausemark2] (checks)
+      for (const char* s = v; *s;) {
+        const int army = atoi(s);
+        if (army >= 1 && army <= 64) o->allies |= 1ull << (army - 1);
+        while (*s && *s != ',') ++s;
+        if (*s == ',') ++s;
+      }
+    }
+    else if (a == "--wrecks-once-seen-from") o->wrecksFrom = atoi(v);
+    else if (a == "--focus-from") {
+      if (sscanf(v, "%d,%d", &o->focusFromFrame, &o->focusFromArmy) != 2) return false;
+    }
+    else if (a == "--wrecks-once-seen-until") o->wrecksUntil = atoi(v);
     else if (a == "--weather") o->weather = v;
     else if (a == "--wet") o->wet = static_cast<float>(atof(v));
     else if (a == "--shader-cache") o->shaderCacheDir = v;
@@ -1736,6 +2230,10 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       o->minimapTestWait = std::string(v).find(",wait") != std::string::npos;
       if (const char* s = std::strstr(v, ",step=")) o->minimapTestStep = std::clamp(static_cast<float>(atof(s + 6)), 0.0f, 1.0f);
       o->minimapTestSize = std::clamp(o->minimapTestSize, 16, 2048);
+    }
+    else if (a == "--side-check") {  // (gate G7) off|minimap
+      o->sideCheck = v;
+      if (o->sideCheck != "off" && o->sideCheck != "minimap") return false;
     }
     else if (a == "--upgrade-test") {  // [hitches] <beat>,<x>,<z>[,<after>[,<from>,<to>]]
       char from[32] = "", to[32] = "";
@@ -1769,8 +2267,22 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     }
     else if (a == "--soften") o->soften = static_cast<float>(atof(v));
     else if (a == "--snow-lying") o->snowLying = static_cast<float>(atof(v));
+    else if (a == "--surround-scenery-pixels") o->surroundSceneryPixels = static_cast<float>(atof(v));  // (surround)
+    else if (a == "--surround-forest-floor") o->surroundForestFloor = atoi(v);                           // (surround)
+    else if (a == "--surround-edge-band") o->surroundEdgeBand = static_cast<float>(atof(v));             // [edgeband]
+    else if (a == "--surround-edge-band-water") o->surroundEdgeBandWater = static_cast<float>(atof(v));  // [edgesea]
+    else if (a == "--surround-far-form") o->surroundFarForm = static_cast<float>(atof(v));  // [farform]
+    else if (a == "--surround-ice-from") o->surroundIceFrom = static_cast<float>(atof(v));               // [snowsur]
+    else if (a == "--surround-hand-over") o->surroundHandOver = static_cast<float>(atof(v));             // [edgehand]
+    else if (a == "--surround-grain") o->surroundGrain = static_cast<float>(atof(v));                    // [surgrain]
+    else if (a == "--surround-shore-lap") o->surroundShoreLap = static_cast<float>(atof(v));             // [surshore]
+    else if (a == "--surround-scenery-lod") o->surroundSceneryLod = static_cast<float>(atof(v));         // (surround)
+    else if (a == "--surround-scenery-reach") {  // (surround) <from>,<to>
+      if (sscanf(v, "%f,%f", &o->surroundSceneryReach[0], &o->surroundSceneryReach[1]) != 2) return false;
+    }
     else if (a == "--snow-depth") o->plantsSnowDepth = static_cast<float>(atof(v));  // [undersnow]
     else if (a == "--built") o->built = static_cast<float>(atof(v));
+    else if (a == "--warp-in") o->warpIn = static_cast<float>(atof(v));  // [warpin]
     else if (a == "--border") o->border.push_back(v);
     else if (a == "--climate") o->climate = v;
     else if (a == "--season") o->season = v;  // [seasons]
@@ -1817,6 +2329,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
       o->hasCine = true;
     } else if (a == "--cine-haze") {
       o->cineHaze = static_cast<float>(atof(v));
+    } else if (a == "--haze-mist") {  // [hazeamt]
+      o->hazeMist = static_cast<float>(atof(v));
     } else if (a == "--dof") {
       if (sscanf(v, "%f,%f", &o->dof, &o->dofFocus) < 1) return false;
     } else if (a == "--dof-scale") o->dofScale = static_cast<float>(atof(v));
@@ -1921,9 +2435,50 @@ int MostShotsNear(const Frame& frame, size_t* best) {
 
 }  // namespace
 
+// [logsink] --log-sink-test <file>: a sink of the viewer's own, as a host's would be (one lock around each line, the
+// file opened once), then the self-check of the lines' gathering per thread (the option's text at the top).
+static bool InstallLogSinkTest(const std::string& file) {
+  struct Sink {
+    std::mutex lock;
+    FILE* file = nullptr;
+  };
+  static Sink* sink = new Sink;  // (never freed: a thread may still print while the program ends)
+  sink->file = fopen(file.c_str(), "wb");
+  if (!sink->file) {
+    fprintf(stderr, "render: --log-sink-test: cannot write %s\n", file.c_str());
+    return false;
+  }
+  render::SetLogSink([](int level, const char* line) {
+    std::lock_guard<std::mutex> hold(sink->lock);
+    fputc('0' + level, sink->file);
+    fputc(' ', sink->file);
+    fputs(line, sink->file);
+    fputc('\n', sink->file);
+    fflush(sink->file);
+  });
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t)
+    threads.emplace_back([t] {
+      for (int i = 0; i < 200; ++i) {
+        printf("render: sinktest: thread %d line %d", t, i);
+        fprintf(stderr, "render: sinktest: thread %d warning %d\n", t, i);
+        printf(" in pieces");
+        printf(" end\n");
+      }
+      if (t == 0) printf("render: sinktest: thread 0 ends without a newline");
+    });
+  for (std::thread& t : threads) t.join();
+  printf("render: sinktest: 8 threads done\n");
+  return true;
+}
+
 int main(int argc, char** argv) {
   MOHO_THREAD_NAME("render");  // [tracy] (the viewer's main thread; docs/profiling.md 2.6)
   render::HangDumpStart();  // [hangdump] (MOHO64_HANG_DUMP=<seconds>)
+  if (argc == 2 && std::string(argv[1]) == "--version") {  // (which build this is: core/build_stamp.h)
+    printf("moho64view: build %s\n", moho::BuildStamp());
+    return 0;
+  }
   Options opt;
   if (!ParseOptions(argc, argv, &opt)) {
     fprintf(stderr, "usage: moho64view [--fa <game folder>] [--data <folder>]... [--map /maps/NAME/NAME.scmap]\n"
@@ -1932,7 +2487,72 @@ int main(int argc, char** argv) {
                     "                  [--cam x,z,distance,pitch,heading] [--frames N] [--screenshot file.png]\n");
     return 2;
   }
+  if (!opt.logSinkTest.empty() && !InstallLogSinkTest(opt.logSinkTest)) return 2;  // [logsink]
+  if (opt.cardEstimate) {  // [vram] --card-estimate: WorldPicture::EstimateCardMemory for this run's own settings, printed; no window
+    WorldPicture::CardMemoryChoice c;
+    c.width = opt.width;
+    c.height = opt.height;
+    c.upscale = opt.upscale;
+    c.temporalUpscale = opt.fsr3;
+    c.frameGeneration = opt.frameGeneration;
+    c.samples = opt.fsr3 ? 1 : opt.msaa == 2 || opt.msaa == 4 || opt.msaa == 8 ? opt.msaa : 1;  // (as gSceneSamples below)
+    c.textureDetail = opt.textureDetail;
+    c.rayTracing = !opt.noRayTracing && (opt.bounce || opt.rayReflections || opt.rayLightShadows > 0);  // (taken as a card with rays)
+    c.shadowSize = opt.shadows ? opt.shadowSize : 0;
+    c.softShadows = opt.softShadows || opt.contactShadows;
+    c.atmosphere = opt.air || opt.clouds3d || opt.skyTables || opt.cloudZoom || opt.beyondLand;
+    c.groundDetail = opt.groundCover || opt.battleScars || opt.leafLight || opt.deepTracks || opt.wildlife || opt.plantsReact ||
+                     opt.remasteredTarmacs || opt.plantsFar;
+    c.weatherEffects = opt.litRain || opt.rainSplashes || opt.waterDetail || opt.surf || opt.oceanWaves || opt.streamWater || opt.horizon;
+    c.surround = opt.surround && opt.worldBeyond;
+    c.readAhead = opt.readAhead;
+    c.gameSize = opt.cardEstimateSize == "small"    ? WorldPicture::CardMemoryChoice::GameSize::Small
+                 : opt.cardEstimateSize == "medium" ? WorldPicture::CardMemoryChoice::GameSize::Medium
+                                                    : WorldPicture::CardMemoryChoice::GameSize::Large;
+    const WorldPicture::CardMemoryEstimate e = WorldPicture::EstimateCardMemory(c);
+    printf("render: card estimate: %dx%d, share %.2f%s%s, %d samples, texture detail %d, shadow map %d, rays %s, soft shadows %s, atmosphere %s, "
+           "ground detail %s, weather effects %s, surround %s, read ahead %s, game %s\n",
+           c.width, c.height, c.upscale, c.temporalUpscale ? " FSR 3" : "", c.frameGeneration ? ", frame generation" : "", c.samples, c.textureDetail,
+           c.shadowSize, c.rayTracing ? "on" : "off", c.softShadows ? "on" : "off", c.atmosphere ? "on" : "off", c.groundDetail ? "on" : "off",
+           c.weatherEffects ? "on" : "off", c.surround ? "on" : "off", c.readAhead ? "on" : "off",
+           opt.cardEstimateSize.empty() ? "large" : opt.cardEstimateSize.c_str());
+    for (const WorldPicture::CardMemoryPart& p : e.parts)
+      printf("render: card estimate: %-17s %6.0f MB  %s%s\n", p.id, p.megabytes, p.name, p.measured ? "" : " (not counted yet)");
+    printf("render: card estimate: the sum %.0f MB, +- %.0f MB\n", e.totalMB, e.marginMB);
+    // (WorldPicture::AdapterMemoryMB: the card's own memory with no device made; 0: cannot be told this way)
+    printf("render: card estimate: this machine's card, asked without a device: %.0f MB\n", WorldPicture::AdapterMemoryMB());
+    return 0;
+  }
   setvbuf(stdout, nullptr, _IONBF, 0);  // messages appear in order with stderr's, and survive a crash
+  // (crash report) A fault writes its place, the build and the frames to stderr and to the log (core/crash.h). A run
+  // a person watches (no --frames) also keeps a dated log of its own beside the shader cache when --simlog names none
+  // (the newest ten stay), and a fault there leaves a small memory dump beside the log and shows one window naming
+  // both. An automatic run opens no log of its own and never waits for a click.
+  {
+    std::string log = opt.simLog;
+    if (!log.empty()) {
+      if (!moho::LogOpenFile(log)) {
+        fprintf(stderr, "render: the log %s could not be made\n", log.c_str());
+        log.clear();
+      }
+    } else if (opt.frames <= 0) {
+      if (const char* local = getenv("LOCALAPPDATA"); local && *local)
+        log = moho::LogOpenDefault(std::string(local) + "\\FA Remastered\\logs", "moho64view");
+    }
+    moho::InstallCrashHandler();
+    if (!log.empty()) {
+      const size_t dot = log.rfind('.');
+      const bool ext = dot != std::string::npos && log.find_first_of("/\\", dot) == std::string::npos;
+      moho::CrashSetReport(log.c_str(), ((ext ? log.substr(0, dot) : log) + ".dmp").c_str(), opt.frames <= 0);
+    }
+  }
+  // (--marks: printed when main ends, after the world and the device, which tell what they still held, are gone)
+  render::Marks().wanted = opt.marks;
+  struct MarksAtEnd {
+    ~MarksAtEnd() {
+      if (render::Marks().wanted) render::PrintMarks(stdout);
+    }
+  } marksAtEnd;
   gSceneSamples = opt.fsr3 ? 1 : opt.msaa == 2 || opt.msaa == 4 || opt.msaa == 8 ? opt.msaa : 1;  // (FSR 3: one sample a pixel)
   std::string error;
   // an automatic run (--frames) must give the same picture whatever the person at the machine is
@@ -1940,6 +2560,17 @@ int main(int argc, char** argv) {
   const bool automatic = opt.frames > 0;
   // (and a run that only writes a picture shows no window at all: it would lie over whatever the
   // person is doing, a game of their own included; --show brings it back)
+  // [nodxc] (Chris, 2026-11-09; the interface's request 51) The shader compiler first, before any window or device: without
+  // dxcompiler.dll beside the program nothing can be drawn, and going on with Direct3D's old compiler hung at the first map
+  // frame with no word why. Said on stderr and in the log; a run a person watches also gets the system's dialog (it has
+  // no window yet to say it in); then exit code 4. --fxc (the old compiler asked for by name) goes on without it.
+  if (std::string missing; !(opt.fxc && !opt.vulkan) && !gfx::ShaderCompilerReady(&missing)) {
+    fprintf(stderr, "render: %s\n", missing.c_str());
+    moho::Logf(moho::LogLevel::Error, "render: %s", missing.c_str());
+    moho::LogFlush();
+    if (!automatic) ShowMessage("FA Remastered cannot start", "FA Remastered cannot start: " + missing + ".");
+    return 4;
+  }
   auto window = Window::Create("FA Remastered", opt.width, opt.height, &error, automatic, automatic && !opt.screenshot.empty() && !opt.show);
   if (!window) {
     fprintf(stderr, "render: no window: %s\n", error.c_str());
@@ -1953,6 +2584,8 @@ int main(int argc, char** argv) {
   dd.debug = opt.debug;
   dd.backend = opt.vulkan ? gfx::DeviceDesc::Backend::Vulkan : gfx::DeviceDesc::Backend::Direct3D12;
   dd.oldShaderCompiler = opt.fxc;
+  dd.noRayTracing = opt.noRayTracing;  // [gtx1080]
+  dd.cardMemoryMB = opt.cardMemoryMB;
   if (!opt.shaderCache) dd.shaderCache = "-";
   else if (!opt.shaderCacheDir.empty()) dd.shaderCache = opt.shaderCacheDir;
   auto device = gfx::Device::Create(dd, &error);
@@ -1975,6 +2608,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   printf("render: %s on %s, %dx%d\n", device->BackendName(), device->AdapterName().c_str(), device->Width(), device->Height());
+  gfx::PrintReport(*device);  // [cardlog] (the card, its memory, driver, ray tracing, shaders and output: "render: card: ...")
   // (the checks with --low-latency: their frames through the latency limiter, which then waits in BeginFrame)
   if (opt.lowLatency && (opt.gfxCheck || opt.fsr3Check || opt.framegenCheck)) device->SetLatencyLimiter(true);
   if (opt.gfxCheck) return GfxCheck(device.get(), [&] { window->Pump(nullptr); }) ? 0 : 1;
@@ -1988,6 +2622,9 @@ int main(int argc, char** argv) {
   // --sim: the simulation itself plays the replay, on its own thread; it starts loading at once
   if (!opt.loadTest.empty()) {  // [bgload] --load-test
     LoadTestSetup t;
+    t.shaderCache = opt.shaderCacheDir;  // [firststart]
+    t.temporalUpscale = opt.fsr3;
+    t.upscale = opt.upscale;
     t.mapA = opt.map;
     t.mapB = opt.loadTest;
     t.width = opt.width;
@@ -2013,6 +2650,43 @@ int main(int argc, char** argv) {
     t.maps = opt.maps;
     t.seed = opt.seed;
     return LoadTest(vfs, t);
+  }
+  if (opt.recoverTest) {  // [devicelost] --recover-test
+    RecoverTestSetup t;
+    t.map = opt.map;
+    t.width = opt.width;
+    t.height = opt.height;
+    t.vulkan = opt.vulkan;
+    t.vsync = opt.vsync;
+    t.debug = opt.debug;
+    t.pictures = opt.screenshot;
+    t.timeOfDay = opt.timeOfDay;
+    t.dayLength = opt.dayLength;
+    t.weatherAuto = opt.weather == "auto";
+    t.settings = opt.settings;
+    t.session = opt.session;
+    t.initFile = opt.init;
+    t.modUids = opt.modUids;
+    t.maps = opt.maps;
+    t.seed = opt.seed;
+    t.focus = opt.focus;
+    t.tick = std::max(opt.tick, 0.0);
+    if (opt.frames > 0) t.frames = opt.frames;
+    t.loseAt = opt.loseDeviceAts;
+    t.ignore = opt.loseDeviceIgnore;
+    t.shots = opt.recoverShots;
+    t.noticeWidth = opt.recoverNotice[0];  // [notice]
+    t.noticeHeight = opt.recoverNotice[1];
+    t.loseInRecovery = opt.loseInRecovery;
+    t.hasCam = opt.hasCam;
+    std::copy(opt.cam, opt.cam + 5, t.cam);
+    t.shaderCache = !opt.shaderCache ? std::string("-") : opt.shaderCacheDir;
+    // (the viewer's own device, made above, let go of first: Direct3D 12 keeps ONE device a card for the whole program,
+    // so it and the picture's were the same device underneath - lost together, and the lost one still held here while
+    // the picture made its new one, which the interface's program, with its one device, never has. With it held the
+    // picture's new device hung within a few frames of a game: DXGI_ERROR_DEVICE_HUNG, three times of three.)
+    device.reset();
+    return RecoverTest(vfs, t);
   }
   if (opt.windowCycle) {  // --window-cycle
     std::string error;
@@ -2068,12 +2742,15 @@ int main(int argc, char** argv) {
       fprintf(stderr, "render: --sim and --session need --init <the game's init file>\n");
       return 1;
     }
-    if (!opt.simLog.empty()) moho::LogOpenFile(opt.simLog);
     LiveSim::Setup setup;
     setup.initFile = opt.init;
     setup.replay = opt.sim;
     setup.session = opt.session;
     setup.seed = opt.seed;
+    setup.stream = opt.stream;    // [streamplay]
+    setup.ourMods = opt.ourMods;
+    setup.mounts = opt.simMounts;  // [menumount]
+    setup.mapDir = opt.simMapDir;
     setup.maps = opt.maps;
     setup.selfDestructAt = static_cast<uint32_t>(std::max(opt.selfDestructAt, 0));
     setup.selfDestructArmy = opt.selfDestructArmy;
@@ -2085,13 +2762,21 @@ int main(int argc, char** argv) {
     setup.upgrades = opt.upgrades;  // [hitches] --upgrade-test
     setup.lua = opt.luaOrders;      // [r7] --orders
     live.SetFocusArmy(opt.focus);
+    live.SetShellBlend(opt.shellBlend);  // (shell curve)
+    live.SetShellStart(opt.shellStart);  // [shellstart]
+    if (opt.farStep >= 0) live.SetFarStep(opt.farStep);  // (far step)
     picture.SetVulkan(opt.vulkan);
+    picture.SetCardImitation(opt.noRayTracing, opt.cardMemoryMB);  // [gtx1080] (--no-ray-tracing, --card-memory)
+    // [firststart] (--shader-cache <folder> reaches the pixel interface's device too: before, a --picture run kept its
+    // shaders in the player's own folder whatever was asked, so no folder could be filled the game's way)
+    if (!opt.shaderCacheDir.empty()) picture.SetShaderCache(opt.shaderCacheDir);
     picture.SetDebug(opt.debug);  // (photomode: the validation layer for the pixel interface's device too)
     picture.SetFocusArmy(opt.focus);
     picture.SetUpscale(opt.upscale);        // (--fsr)
     picture.SetTemporalUpscale(opt.fsr3);   // (--fsr3)
     picture.SetRayReflections(opt.rayReflections);  // (--ray-reflections)
     picture.SetHiddenOutlines(opt.hiddenOutlines);  // (--no-hidden-outlines)
+    picture.SetWrecksOnceSeen(opt.wrecksOnceSeen);  // (--wrecks-once-seen)
     if (Season s; !opt.season.empty() && SeasonNamed(opt.season, &s)) picture.SetSeason(s);  // [seasons] (--season)
     if (opt.timeOfDay >= 0) picture.SetDayAndWeather(opt.timeOfDay, opt.dayLength, opt.weather == "auto");  // (--picture: the hour and the weather through the pixel interface)
     setup.modUids = opt.modUids;
@@ -2129,11 +2814,45 @@ int main(int argc, char** argv) {
         pw->lampShadows = true;
         pw->shadowSize = 4096;
       }
+      // [firststart] two more of the interface's states on the picture's world, for the tour that fills a folder of compiled
+      // shaders: original-look (its Remastered Preset at level 0: the player's Look "Original") and fidelity-low (its
+      // Video tab at Low: plain ground, no ambient shadowing, no shadows, no bloom), as its game sets them (WorldLooks)
+      if (World* pw = picture.world(); pw && opt.settings.find("original-look") != std::string::npos) pw->look = Look::Original;
+      if (World* pw = picture.world(); pw && opt.settings.find("fidelity-low") != std::string::npos) {
+        pw->terrain.richGround = false;
+        pw->ao.strength = 0;
+        pw->shadowsOn = pw->lampShadows = false;
+        pw->shadowSize = 1024;
+        pw->bloom = false;
+      }
       if (World* pw = picture.world(); pw && opt.settings.find("photo-look") != std::string::npos) {
         pw->photoLook.on = true;  // (photofix) the interface's Photographic Look "Natural" (the eye, today's colours)
         pw->photoLook.Named("plain");
       }
+      if (World* pw = picture.world(); pw && opt.weather != "auto") {
+        // [firststart] --weather rain|storm|snow|fog on the picture's own world too (the same numbers as the viewer's own
+        // world below; it stands while the weather is not the game's own, --weather auto), for the tour that fills a
+        // folder of compiled shaders: the weathers' shaders are made when it first rains or snows
+        const int which = opt.weather == "rain" ? 1 : opt.weather == "storm" ? 2 : opt.weather == "snow" ? 3 : opt.weather == "fog" ? 4 : 0;
+        if (which) {
+          pw->rain = which == 1 ? 0.5f : which == 2 ? 1.0f : 0.0f;
+          pw->snow = which == 3 ? 0.8f : 0.0f;
+          pw->fog = which == 4 ? 1.0f : which == 2 ? 0.25f : 0.0f;
+          pw->wet = pw->rain > 0 ? 1.0f : 0.0f;
+          pw->snowLying = pw->snow > 0 ? 1.0f : 0.0f;
+        }
+      }
+      if (World* pw = picture.world()) pw->effectsKeepLasting = opt.effectsKeepLasting;  // [stalelast] (the picture's own world)
       printf("render: --picture: ray tracing %s\n", picture.RayTracingSupported() ? "supported" : "not supported");
+      {  // [gtx1080] (what the interface would suggest for this card)
+        const WorldPicture::PresetSuggestion s = picture.SuggestedPreset();
+        printf("render: --picture: suggested for this card: preset %d, texture detail %d, shadow fidelity %d: %s\n", s.preset, s.textureLevel,
+               s.shadowQuality, s.reason.c_str());
+      }
+      {  // [vram] the card's memory now (WorldPicture::CardMemory: its own, the budget the system gives this program, the use)
+        const WorldPicture::CardMemoryNow n = picture.CardMemory();
+        printf("render: --picture: the card's memory: %.0f MB of its own, a budget of %.0f MB, %.0f MB used now\n", n.totalMB, n.budgetMB, n.usedMB);
+      }
       live.onStarted = [&](const moho::Sim& sim) { picture.GameStarted(sim); };
       live.onBeat = [&](const moho::Sim& sim) {
         std::lock_guard<std::mutex> lock(pictureBeats);  // [restart]
@@ -2176,7 +2895,15 @@ int main(int argc, char** argv) {
     wo.propsAsGame = opt.propsAsGame;  // [proplift]
     wo.verbose = opt.debug;
     world.textures.detail = opt.textureDetail;
+    world.textures.unitCap = opt.unitTextureCap;  // [texcap]
     world.bloom = opt.bloom;
+    world.mapSurround = opt.surround;  // [surahead] (before the map opens: its surround is read ahead beside the load)
+    world.surroundAhead = opt.surroundAhead;
+    // [mirrorfine] [edgesea] (built into the water's pipelines, made as the map opens: Water::KeepVariants)
+    world.water.mirrorFine = opt.mirrorFine;
+    if (opt.mirrorGrain >= 0) world.water.mirrorGrain = opt.mirrorGrain;  // [mirrorgrain]
+    if (opt.mirrorFoot[0] >= 0) std::copy(opt.mirrorFoot, opt.mirrorFoot + 6, world.water.mirrorFoot);
+    if (opt.surroundEdgeBandWater >= 0) world.water.ownEdgeBand = opt.surroundEdgeBandWater > 0;
     if (!world.Open(opt.map, wo, &error)) {
       fprintf(stderr, "render: %s (is --fa or --data given?)\n", error.c_str());
       return 1;
@@ -2186,6 +2913,8 @@ int main(int argc, char** argv) {
   world.shadowsOn = opt.shadows;
   world.lampShadows = opt.lampShadows;
   world.steadyLamps = opt.steadyLamps;  // [nightlight]
+  world.lightShade = opt.lightShade;    // [lightshade]
+  world.hullShade = opt.hullShade;      // [hullshade]
   world.volumetricFog = opt.air;
   world.softShadows = opt.softShadows;
   world.shadowMask = opt.shadowMask > 0;  // [shadowmask]
@@ -2217,6 +2946,10 @@ int main(int argc, char** argv) {
   world.waterDetail = opt.waterDetail;
   world.winterWater = opt.winterWater;
   world.waterRipples = opt.waterRipples;
+  world.waterFxMirror = opt.fxMirror;  // [fxmirror]
+  world.water.fxMirrorView = opt.fxMirrorView;
+  if (opt.fxMirrorReach > 0) world.water.fxMirrorReach = opt.fxMirrorReach;
+  if (opt.fxMirrorStrength >= 0) world.water.fxMirrorStrength = opt.fxMirrorStrength;
   world.wakesRemade = opt.wakesRemade;  // [wakes]
   if (opt.rippleSpeed > 0) world.water.ripples.speed = opt.rippleSpeed;
   if (opt.rippleHalfLife > 0) world.water.ripples.halfLife = opt.rippleHalfLife;
@@ -2240,14 +2973,22 @@ int main(int argc, char** argv) {
   for (int k = 0; k < 7; ++k)
     if (opt.snowShadeTune[k] >= 0) world.snowShadeTune[k] = opt.snowShadeTune[k];
   world.water.shoreSoak = opt.shoreSoak;          // [bigtest]
+  world.water.strongMirror = opt.seaMirrorStrong;  // [seamirror]
   world.water.soakFixed = !opt.soakOld;           // [soakfix]
+  world.water.mirrorFine = opt.mirrorFine;        // [mirrorfine]
+  if (opt.mirrorGrain >= 0) world.water.mirrorGrain = opt.mirrorGrain;      // [mirrorgrain]
+  if (opt.mirrorFoot[0] >= 0) std::copy(opt.mirrorFoot, opt.mirrorFoot + 6, world.water.mirrorFoot);
   world.water.ocean.tilt = opt.oceanTilt;
+  world.water.surf.waitField = automatic;  // [surfwait] (a counted run: the surf's field there from its first frame, surf.h)
   if (opt.surfStrength >= 0) world.water.surf.strength = opt.surfStrength;
   if (opt.surfSpray >= 0) world.water.surf.sprayStrength = opt.surfSpray;
   if (opt.surfBreak > 0) world.water.surf.breakDepth = opt.surfBreak;
   world.water.surf.view = opt.surfView;
   world.water.ocean.liveWash = !opt.hullWashOld;  // [livewash]
   world.water.ocean.stormFoam = opt.stormFoam;    // [stormfoam]
+  if (opt.rainFoam >= 0) world.water.ocean.rainFoam = opt.rainFoam;  // [rainfoam]
+  if (opt.foamGusts >= 0) world.water.ocean.foamGusts = opt.foamGusts;
+  world.water.ocean.foamGrid = !opt.foamGridOld;  // [foamgrid]
   world.groundCover = opt.groundCover;
   world.plantsFar = opt.plantsFar;  // [plantlod]
   world.plantsRound = opt.plantsRound;
@@ -2312,6 +3053,12 @@ int main(int argc, char** argv) {
   if (opt.plantDensity >= 0) world.grass.plantDensity = opt.plantDensity;
   if (opt.plantTallest > 0) world.grass.plantTallest = opt.plantTallest;
   world.battleScars = opt.battleScars;
+  world.settledScars = !opt.scarsUnsettled;  // [settled]
+  world.decals.settleInView = opt.scarsSettleInView;
+  world.decals.litOnce = opt.scarsLitOnce;
+  if (opt.scarWeathering >= 0) world.decals.scarWeathering = opt.scarWeathering;
+  if (opt.mostScars >= 0) world.decals.mostScars = opt.mostScars;
+  if (opt.mostSettled >= 0) world.decals.mostSettled = opt.mostSettled;
   world.markRelief = opt.markRelief;  // [scars]
   world.decalFadeFraction = opt.decalFade;  // [decalfade]
   world.leafLight = opt.leafLight;
@@ -2326,6 +3073,8 @@ int main(int argc, char** argv) {
   if (opt.debrisSag >= 0) world.debris.baked.meltSag = std::min(opt.debrisSag, 1.0f);  // [debrispile]
   world.deepTracks = opt.deepTracks;
   world.terrain.mudRuts = !opt.noMudRuts;  // [mud ruts]
+  world.terrain.normalsFollow = !opt.storedNormals;  // [terraform]
+  world.churnedHoles = !opt.holesAdded;    // [churn]
   world.groundParallax = opt.groundParallax;  // [parallax]
   world.mudMask = opt.mudMask;  // [ground mud]
   world.rainGround = opt.rainGround;  // [rain ground]
@@ -2352,7 +3101,12 @@ int main(int argc, char** argv) {
   world.shieldOpacity = opt.shieldOpacity;      // [shieldlook]
   world.ribbons.trailScale = opt.trailLength;   // [traillength]
   world.dust.contrailLength = opt.trailLength;  // [traillength]
+  world.personalShieldsAtRest = opt.shieldsAtRest;  // [shieldhit]
+  world.warpInColours = opt.warpInColours;          // [warpin]
+  world.effectsKeepLasting = opt.effectsKeepLasting;  // [stalelast]
+  world.unitEmitters = opt.unitEmitters;  // [unitfx]
   world.lampsTeamColour = opt.lampsTeamColour;  // [lampcolour]
+  world.headLampColour = opt.headLampColour;  // [headcolour]
   if (opt.hullGlow < 0) {  // [hullglow] (old: all as before)
     world.hullGlow = world.hullReach = world.hullAir = 1;
     world.hullEvenColours = world.hullShare = false;
@@ -2362,6 +3116,10 @@ int main(int argc, char** argv) {
   if (opt.buildingGlow == -2) world.hullBuildings = false;                  // [buildingglow] (old: as a unit's)
   else if (opt.buildingGlow >= 0) world.hullBuildingGlow = opt.buildingGlow;
   if (opt.statusLights >= 0) world.particles.statusLights = opt.statusLights;  // [statuslights]
+  if (opt.hoverExhaust >= 0) world.particles.hoverExhaust = opt.hoverExhaust;  // [hoverglow]
+  if (opt.dustNight >= 0) world.particles.dustNight = opt.dustNight;  // [dustnight]
+  if (opt.volumeNight >= 0) world.volumes.nightPower = opt.volumeNight;  // [volnight]
+  if (opt.volumeGlow >= 0) world.volumes.glowUnit = opt.volumeGlow;  // [volnight]
   world.lampsNearFirst = opt.lampsNearFirst;  // [lampbudget]
   world.lights.mergeFlux = opt.mergeFlux;     // [mergeflux]
   if (opt.energyShieldHealth >= 0) world.energy.healthUnknown = opt.energyShieldHealth;
@@ -2393,6 +3151,8 @@ int main(int argc, char** argv) {
     world.models.wearArtTrial.push_back(id);
   }
   world.hiddenOutlines = opt.hiddenOutlines;
+  world.wrecksOnceSeen = opt.wrecksOnceSeen;
+  world.wreckPoses = !opt.wrecksAtRest;  // [wreckpose]
   world.hotMetal = opt.hotMetal;
   world.heat.softScorch = !opt.hotScorchOriginal;  // [softscorch]
   if (opt.hotLights >= 0) world.heat.mostLights = opt.hotLights;
@@ -2412,9 +3172,15 @@ int main(int argc, char** argv) {
   bool lowLatency = opt.lowLatency && device->SetLatencyLimiter(true);
   if (opt.sunSize > 0) world.sunSize = opt.sunSize;
   world.volumetricClouds = opt.clouds3d;
+  world.steadyFrames = automatic;  // [cloudkeep]
   if (opt.cloudsFull) world.clouds.shrink = 1;
   if (opt.cloudsMix >= 0) world.clouds.mix = opt.cloudsMix;  // [cloudmix]
   world.stormCells = opt.stormCells;  // [stormcells]
+  world.sight.holdOutside = !opt.fogFrameOld;  // [fogframe]
+  world.pauseMarkAtIcon = !opt.pauseMarkHigh;  // [pausemark2]
+  world.pauseMarksOnAllies = !opt.pauseMarksOwn;
+  if (opt.allies) world.alliedArmies = opt.allies;  // (--allies)
+  world.rainUnderClouds = opt.rainUnderClouds;  // [rainover]
   world.starryNight = opt.starryNight;  // [starry]
   if (opt.photoLook) {  // (photolook)
     std::string why;
@@ -2448,11 +3214,16 @@ int main(int argc, char** argv) {
   world.motionView = opt.motionView;
   world.plantMotion = opt.plantMotion;  // [leftover]
   world.groundMatt = opt.groundMatt;    // [leftover]
+  world.groundMattEye = opt.groundMattEye;      // [matteye]
+  world.surroundMatt = opt.surroundMatt;        // [surmatt]
+  world.puddleSunSoft = opt.puddleSunSoft;      // [puddlesun]
+  world.layerNormalsOwn = opt.layerNormalsOwn;  // [layernormals]
   if (opt.airDust >= 0) world.air.dust = opt.airDust;
   if (opt.airSun >= 0) world.air.sunInAir = opt.airSun;
   if (opt.airLamps >= 0) world.air.lampsInAir = opt.airLamps;
   if (opt.airAcross > 0) world.air.across = opt.airAcross;
   if (opt.airLetGo >= 0) world.air.letGo = opt.airLetGo;  // [glitches]
+  if (opt.airPlaces >= 0) world.air.steady = opt.airPlaces > 0, world.air.places = std::max(opt.airPlaces, 1);  // [airsteady]
   if (opt.airKeep >= 0) world.air.keep = opt.airKeep;  // [glitches]
   if (opt.slabFade >= 0) world.finishedSlabFade = opt.slabFade;  // [glitches]
   if (opt.sharpen >= 0) world.post.sharpen = opt.sharpen;  // [glitches]
@@ -2463,6 +3234,8 @@ int main(int argc, char** argv) {
   if (opt.guidePull >= 0) world.guidePull = opt.guidePull;  // [glitches]
   if (opt.airDeep > 0) world.air.deep = opt.airDeep;
   world.ribbons.tracers = opt.tracers;
+  world.ribbons.contrailVapour = opt.contrailVapour;  // [contrailvapour]
+  world.ribbons.tracersEnergy = opt.tracersEnergy;  // [tracerkinds]
   world.terrain.richGround = opt.richGround;
   world.worldBeyond = opt.worldBeyond;
   world.effectsLook = opt.remasteredEffects ? World::EffectsLook::Remastered : World::EffectsLook::Original;
@@ -2470,6 +3243,13 @@ int main(int argc, char** argv) {
   world.upscale = opt.upscale;
   world.temporalUpscale = opt.fsr3;
   world.temporalMipBias = opt.fsr3Bias;
+  world.upscaleLod = !opt.lodByScene;          // [uplod]
+  world.upscaleMipBias = !opt.fsr1NoBias;      // [upmip]
+  world.fallWindowSize = !opt.fallSceneSize;   // [fallsize]
+  world.fallSteadyPace = !opt.fallWorldPace;   // [fallpace]
+  world.fallFadeHigh = opt.fallFadeHigh;       // [fallhigh]
+  world.fallNoLocks = !opt.fallTrails;         // [falltrail]
+  world.fsr3Steady = !opt.fsr3Plain;           // [fsrthin]
   world.shadowSize = opt.shadowSize;
   world.meshes.depthPrepass = opt.prepass;
   if (opt.shadowFitMargin >= 0) world.shadows.fitMargin = opt.shadowFitMargin;  // [shadowtri]
@@ -2483,7 +3263,27 @@ int main(int argc, char** argv) {
   if (opt.jobsAwake >= 0) Jobs::awakeMicroseconds = opt.jobsAwake;
   world.frame = opt.frame;
   world.beyondHaze = opt.beyondHaze;
-  world.beyondLand = opt.beyondLand;  // (beyondland)
+  world.beyondLand = opt.beyondLand;
+  world.mapSurround = opt.surround;  // (beyondland)
+  world.surroundBlockOut = opt.surroundBlockOut;  // (surround: the detail look's switches)
+  world.surroundEdgeMirror = opt.surroundEdgeMirror;  // [edgehand]
+  if (opt.surroundHandOver >= 0) world.surroundHandOver = opt.surroundHandOver;
+  if (opt.surroundGrain >= 0) world.surroundGrain = opt.surroundGrain;  // [surgrain]
+  if (opt.surroundShoreLap >= 0) world.surroundShoreLap = opt.surroundShoreLap;  // [surshore]
+  world.surroundScenery = opt.surroundScenery;
+  world.surroundTreeShadows = opt.surroundTreeShadows;  // [surshadow]
+  world.particles.emitAhead = !opt.emitBehind;  // [emitahead]
+  if (opt.surroundSceneryPixels >= 0) world.surroundSceneryPixels = opt.surroundSceneryPixels;
+  world.surroundForestFloor = opt.surroundForestFloor;
+  if (opt.surroundEdgeBand >= 0) world.surroundEdgeBand = opt.surroundEdgeBand;  // [edgeband]
+  if (opt.surroundEdgeBandWater >= 0) world.surroundEdgeBandWater = opt.surroundEdgeBandWater;  // [edgesea]
+  if (opt.surroundFarForm >= 0) world.surroundFarForm = opt.surroundFarForm;  // [farform]
+  if (opt.surroundIceFrom >= 0) world.surroundIceFrom = opt.surroundIceFrom;     // [snowsur]
+  if (opt.surroundSceneryLod > 0) world.surroundSceneryLod = opt.surroundSceneryLod;
+  if (opt.surroundSceneryReach[0] >= 0) {
+    world.surroundSceneryFrom = opt.surroundSceneryReach[0];
+    world.surroundSceneryTo = opt.surroundSceneryReach[1];
+  }
   if (!opt.beyondLandLook.empty()) {
     std::string why;
     if (!world.distantLand.Set(opt.beyondLandLook, &why)) {
@@ -2624,10 +3424,12 @@ int main(int argc, char** argv) {
   world.reflection = opt.reflection;
   world.hide = opt.hide;
   world.meshes.detail = opt.detail;
+  if (opt.levelBand >= 0) world.meshes.levelBand = std::min(opt.levelBand, 0.5f);  // (level band)
   world.icons.scale = opt.iconScale;
   if (opt.iconFade >= 0) world.icons.fadeShare = std::min(opt.iconFade, 0.9f);  // [iconzoom] --icon-fade
   world.ao.strength = opt.ao;
   if (opt.cineHaze >= 0) world.cinematicHaze = opt.cineHaze;  // --cine-haze
+  if (opt.hazeMist >= 0) world.hazeMist = opt.hazeMist;  // --haze-mist [hazeamt]
   if (opt.dof > 0) {  // --dof: the lens's depth of field
     world.lens.on = true;
     world.lens.fNumber = opt.dof;
@@ -2732,6 +3534,7 @@ int main(int argc, char** argv) {
     int turned = -1;               // --turn: the bone it turns
     std::vector<FrameBone> bones;  // this frame's pose
     bool building = false;         // a structure (its id's third letter b, as the game names them)
+    std::string id;                // its blueprint's id ([shieldhit]: whose unit it is, World::ShieldOnlyHits)
   };
   std::vector<PlacedUnit> placedUnits;
   // --animate: one of the game's animations (.sca: per frame every bone's place and turn against
@@ -2779,6 +3582,7 @@ int main(int argc, char** argv) {
       if (haveMap && map.water.present) p.y = std::max(p.y, map.water.elevation);
       PlacedUnit placed{model, p, icons.ForBlueprint(models.UnitBlueprintPath(id)), -1, {}};
       placed.building = id.size() > 2 && (id[2] == 'b' || id[2] == 'B');
+      placed.id = id;
       if (opt.listBones && (placedUnits.empty() || placedUnits.back().model != model)) {
         printf("render: %s: %zu bones:", id.c_str(), model->bones.size());
         for (size_t i = 0; i < model->bones.size(); ++i) printf(" %zu %s", i, model->bones[i].name.c_str());
@@ -2963,6 +3767,7 @@ int main(int argc, char** argv) {
   float driversAt = -1;  // (the time they were last moved)
   if (opt.scarTest > 0) {  // --scar-test: the game's scorches laid at random round where the camera starts
     world.decals.battleScars = world.battleScars;
+    world.decals.settleScars = world.settledScars;  // [settled] (past the most the oldest settle, as in a game)
     world.decals.remastered = world.effectsLook == World::EffectsLook::Remastered;
     uint32_t r = 12345;
     auto next = [&r]() {
@@ -2975,9 +3780,10 @@ int main(int argc, char** argv) {
       snprintf(name, sizeof name, "scorch_%03d_albedo", 1 + static_cast<int>(next() * 10) % 10);
       const float a = next() * 6.2831853f, d = opt.scarRadius * std::sqrt(next()), size = 2 + next() * 6;
       const Vec3 at{camera.target.x + std::cos(a) * d, 0, camera.target.z + std::sin(a) * d};
-      if (world.decals.Add(name, at, size, size, next() * 6.2831853f, 400, -1200.0 * next(), 60)) ++laid;  // (laid over the last 20 minutes)
+      // (laid over the last 20 minutes; [settled] or over the 20 minutes before the youngest's age)
+      if (world.decals.Add(name, at, size, size, next() * 6.2831853f, 400, -1200.0 * next() - static_cast<double>(opt.scarYoungest), 60)) ++laid;
     }
-    printf("render: --scar-test: %d scorches laid, %d of them kept as battle scars\n", laid, world.decals.Scars());
+    printf("render: --scar-test: %d scorches laid, %d of them kept as battle scars, %d settled\n", laid, world.decals.Scars(), world.decals.Settled());
   }
   if (opt.burnTest > 0) {  // [plants] --burn-test: burns with their scorches round where the camera starts, over the last ten minutes
     world.decals.remastered = world.effectsLook == World::EffectsLook::Remastered;
@@ -3408,6 +4214,8 @@ int main(int argc, char** argv) {
     }
   } timing;
   FrameStats frameStats;  // [rbench] --timings frame by frame
+  uint64_t mostCardBytes = 0;  // [gtx1080] the most of the card's memory the run held (MemoryInUse, every 15th frame and the last)
+  int mostCardFrame = 0;
   auto statsLast = std::chrono::steady_clock::now();  // [rbench] (the last frame's end)
 
   for (;;) {
@@ -3418,6 +4226,12 @@ int main(int argc, char** argv) {
     const double limiterMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - limiterFrom).count();
     double simulationWaitMs = 0;
     if (!window->Pump(&events)) break;
+    if (opt.focusFromFrame >= 0 && frameCount == opt.focusFromFrame) {  // (--focus-from)
+      live.SetFocusArmy(opt.focusFromArmy);
+      world.focusArmy = opt.focusFromArmy > 0 ? opt.focusFromArmy - 1 : -1;
+    }
+    if (opt.wrecksFrom >= 0 || opt.wrecksUntil >= 0)  // [wrecksseen] (--wrecks-once-seen-from / -until: switched in the game)
+      world.wrecksOnceSeen = frameCount >= std::max(opt.wrecksFrom, 0) && (opt.wrecksUntil < 0 || frameCount < opt.wrecksUntil);
     if (opt.hitchEvery > 0 && frameCount > 0 && frameCount % opt.hitchEvery == 0) {  // (--hitch: a long frame)
       // (in whole microseconds: a time point of float nanoseconds would round to some milliseconds)
       const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(static_cast<long long>(opt.hitchMs * 1000));
@@ -3429,6 +4243,11 @@ int main(int argc, char** argv) {
     last = now;
     if (photoLeft > 0) dt = 0;  // (a photo's frames: the moment held)
     if (opt.fixedStep && automatic) dt = 1.0f / 60.0f;  // [wakes] (--fixed-step: the game's clock by the frames, not the wall's)
+    // [fxmirror] (--fx-mirror-blink: a moment's second picture is the same moment; a 30th of a second from pair to pair)
+    const int blinkPictures = opt.fxMirrorBlinkStrength > 0 ? 4 : 3;  // (the first of each: the moment settling)
+    // (a moment's later pictures: nothing new taken from the game either, below)
+    const bool blinkHeld = opt.fxMirrorBlink && opt.fixedStep && automatic && frameCount % blinkPictures != 0;
+    if (opt.fxMirrorBlink && opt.fixedStep && automatic) dt = blinkHeld ? 0.0f : 1.0f / 30.0f;
 
     bool quit = false;
     if (automatic) events.clear();
@@ -3451,7 +4270,7 @@ int main(int argc, char** argv) {
           if (e.key == kKeyPlus) playSpeed = std::min(playSpeed * 2, 64.0);
           if (e.key == kKeyMinus) playSpeed = std::max(playSpeed / 2, 0.125);
           if (e.key == kKeyPageDown) playTick += 100;
-          if (e.key == kKeyPageUp) playTick -= 100;
+          if (e.key == kKeyPageUp) playTick = std::max(playTick - 100, 0.0);  // (never before the start: a live game is run to it as an unsigned beat)
           if (e.key == kKeyHome && haveRecording) playTick = recording.FirstTick();
           if (e.key == 'F' && havePlay) lookAtUnits();
           if (e.key == 'L') look = look == Look::Modern ? Look::Original : Look::Modern;
@@ -3554,7 +4373,9 @@ int main(int argc, char** argv) {
     if (photoLeft == 0 && (window->Width() != device->Width() || window->Height() != device->Height())) device->Resize(window->Width(), window->Height());
 
     // an automatic run counts time in frames, so that its pictures can be compared
-    const float time = photoLeft > 0 ? photoTime : automatic ? static_cast<float>(frameCount) / 60.0f : std::chrono::duration<float>(now - start).count();
+    const float time = photoLeft > 0 ? photoTime
+                       : automatic ? static_cast<float>(opt.fxMirrorBlink && opt.fixedStep ? frameCount / blinkPictures * 2 : frameCount) / 60.0f  // ([fxmirror] pairs)
+                                   : std::chrono::duration<float>(now - start).count();
 
     // the game: how far the simulation is, and the frame to show
     if (haveLive) {
@@ -3612,6 +4433,25 @@ int main(int argc, char** argv) {
       CpuTimes::Part("the game's beats blended");
       frameAt(playTick, &frame);
       CpuTimes::Part(nullptr);
+      if (!opt.shellLog.empty() && !liveBusy) {  // (shell curve) --shell-log: where each shell and beam is drawn, frame by frame
+        static FILE* log = fopen(opt.shellLog.c_str(), "w");
+        if (log) {
+          for (const FrameProjectile& p : frame.projectiles)
+            fprintf(log, "s %.4f %u %.4f %.4f %.4f\n", playTick, p.id, p.position[0], p.position[1], p.position[2]);
+          for (const FrameBeam& beam : frame.beams)
+            fprintf(log, "b %.4f %u %.4f %.4f %.4f %.4f %.4f %.4f\n", playTick, beam.id, beam.start[0], beam.start[1],
+                    beam.start[2], beam.end[0], beam.end[1], beam.end[2]);
+          fflush(log);
+        }
+      }
+      if (!opt.unitLog.empty() && !liveBusy) {  // (far step) --unit-log: where each unit is drawn, frame by frame
+        static FILE* log = fopen(opt.unitLog.c_str(), "w");
+        if (log) {
+          for (const FrameUnit& u : frame.units)
+            fprintf(log, "u %.4f %u %.4f %.4f %.4f\n", playTick, u.id, u.position[0], u.position[1], u.position[2]);
+          fflush(log);
+        }
+      }
       if (opt.fightScan > 0 && haveLive) {  // [rbench] --fight-scan: where the most shots fly, every so many beats
         static int scanned = -1;
         const int due = static_cast<int>(playTick) / opt.fightScan;
@@ -3654,6 +4494,103 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (!opt.picture.empty() && !opt.pictureHold.empty() && playing && !liveBusy && frameCount >= 3) {  // [heldworld] --picture-hold
+      const int w = device->Width(), h = device->Height();
+      const std::string base = opt.picture.substr(0, opt.picture.rfind('.'));
+      const int beats = std::max(atoi(opt.pictureHold.c_str()), 1);
+      const bool shownAll = opt.pictureHold.find("shown") != std::string::npos;
+      auto counts = [&](const char* when) {
+        const World* pw = picture.world();
+        printf("render: --picture-hold: %s: effects alive %d of %d started, marks on the ground %d, emitters %d\n", when, pw ? pw->effects.live : 0,
+               pw ? pw->effects.started : 0, pw ? pw->decals.Count() : 0, pw ? static_cast<int>(pw->particles.liveEmitters) : 0);
+      };
+      for (int i = 0; i < 6; ++i) picture.Draw(camera, w, h, playTick + 1);
+      counts("before");
+      double moment = playTick + 1;
+      for (int i = 1; i <= beats * 3; ++i) {
+        moment = playTick + 1 + static_cast<double>(i) / 3.0;
+        for (int waited = 0; waited < 60000 && live.GetState() == LiveSim::State::Running && live.LastTick() < static_cast<uint32_t>(moment) + 1; ++waited) {
+          live.RunTo(static_cast<uint32_t>(moment) + 2);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        picture.SetWorldShown(shownAll);
+        picture.Draw(camera, w, h, moment);
+      }
+      picture.SetWorldShown(true);
+      for (int i = 0; i < 3; ++i) picture.Draw(camera, w, h, moment);
+      const std::vector<uint32_t>& pixels = picture.Draw(camera, w, h, moment);
+      counts(shownAll ? "after those beats, shown all the while" : "after those beats not shown");
+      std::vector<uint8_t> b(pixels.size() * 4, 255);
+      for (size_t k = 0; k < pixels.size(); ++k) {
+        b[k * 4] = static_cast<uint8_t>(pixels[k] >> 16);
+        b[k * 4 + 1] = static_cast<uint8_t>(pixels[k] >> 8);
+        b[k * 4 + 2] = static_cast<uint8_t>(pixels[k]);
+      }
+      if (pixels.size() >= static_cast<size_t>(w) * static_cast<size_t>(h)) WritePng(base + "_hold.png", b.data(), w, h);
+      printf("render: --picture-hold: %d beats to moment %.2f, %s\n", beats, moment, (base + "_hold.png").c_str());
+      break;
+    }
+    if (!opt.picture.empty() && !opt.viewsFx.empty() && playing && !liveBusy && frameCount >= 3) {  // [views] --views-fx
+      const int w = device->Width(), h = device->Height();
+      const std::string base = opt.picture.substr(0, opt.picture.rfind('.'));
+      float fx[4] = {0, 0, 90, 6};
+      const bool alone = opt.viewsFx.compare(0, 5, "alone") == 0;
+      {
+        std::string rest = alone ? (opt.viewsFx.size() > 6 ? opt.viewsFx.substr(6) : std::string()) : opt.viewsFx;
+        int k = alone ? 2 : 0;
+        for (size_t at = 0; k < 4 && at < rest.size(); ++k) {
+          fx[k] = static_cast<float>(atof(rest.c_str() + at));
+          at = rest.find(',', at);
+          if (at == std::string::npos) break;
+          ++at;
+        }
+      }
+      if (!alone) {
+        WorldPicture::PictureView left, right;
+        left.rect = {0, 0, w / 2, h};
+        left.camera = camera;
+        right.rect = {w / 2, 0, w - w / 2, h};
+        right.camera = camera;
+        right.camera.target = {fx[0], picture.GroundHeight(fx[0], fx[1]), fx[1]};
+        right.kind = WorldPicture::ViewKind::Split;
+        picture.SetViews({left, right});
+      }
+      const int frames = std::max(static_cast<int>(fx[2]), 1), every = std::max(static_cast<int>(fx[3]), 1);
+      for (int i = 0; i < frames; ++i) {
+        const double moment = playTick + 1 + static_cast<double>(i) / 3.0;
+        for (int waited = 0; waited < 60000 && live.GetState() == LiveSim::State::Running && live.LastTick() < static_cast<uint32_t>(moment) + 1; ++waited) {
+          live.RunTo(static_cast<uint32_t>(moment) + 2);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // [wakeside] (MOHO64_VIEWSFX_MINIMAP=n: before every n-th frame the minimap's ground redrawn, as the game redraws it
+        // now and then while it plays: its weather's number moved first, so that the redraw is a real one. What a side
+        // picture between two frames of the game does to what the world keeps from frame to frame.)
+        if (const char* mini = getenv("MOHO64_VIEWSFX_MINIMAP"); mini && atoi(mini) > 0 && i % atoi(mini) == 0) {
+          World* mw = picture.world();
+          const float clouds = mw ? mw->cloudCover : 0;
+          if (mw) mw->cloudCover = clouds + ((i / atoi(mini)) % 2 ? 0.05f : -0.05f);
+          picture.DrawMinimap(300, 300, false);
+          if (mw) mw->cloudCover = clouds;
+        }
+        const std::vector<uint32_t>& pixels = picture.Draw(camera, w, h, moment);
+        const World* pw = picture.world();
+        printf("render: --views-fx: frame %d, moment %.2f: %d particles alive, %d emitters, %d effects alive of %d started\n", i, moment,
+               pw ? pw->particles.liveParticles : 0, pw ? pw->particles.liveEmitters : 0, pw ? pw->effects.live : 0, pw ? pw->effects.started : 0);
+        if (i % every == 0 || i == frames - 1) {
+          std::vector<uint8_t> b(pixels.size() * 4, 255);
+          for (size_t k = 0; k < pixels.size(); ++k) {
+            b[k * 4] = static_cast<uint8_t>(pixels[k] >> 16);
+            b[k * 4 + 1] = static_cast<uint8_t>(pixels[k] >> 8);
+            b[k * 4 + 2] = static_cast<uint8_t>(pixels[k]);
+          }
+          char name[32];
+          snprintf(name, sizeof name, "_vfx_%04d.png", i);
+          if (pixels.size() >= static_cast<size_t>(w) * static_cast<size_t>(h)) WritePng(base + name, b.data(), w, h);
+        }
+      }
+      picture.SetViews({});
+      break;
+    }
     if (!opt.picture.empty() && !opt.views.empty() && playing && !liveBusy && frameCount >= 3) {  // [views] --views
       ViewsTestSetup vs;
       vs.base = opt.picture.substr(0, opt.picture.rfind('.'));
@@ -3757,6 +4694,39 @@ int main(int argc, char** argv) {
         const std::string path = opt.picture.substr(0, opt.picture.rfind('.')) + "_minimaptest.png";
         printf("render: --minimap-test: the minimap %s\n", WritePng(path, bytes.data(), size, size) ? path.c_str() : "could not be written");
       }
+      break;
+    }
+    if (!opt.picture.empty() && !opt.sideCheck.empty() && playing && !liveBusy && frameCount >= 3) {
+      // (gate G7) --side-check: the same frames with and without a side picture among them
+      const int w = device->Width(), h = device->Height(), frames = 30, after = 4;
+      const double moment = std::floor(playTick) + 1;  // (a whole beat: how far into it the viewer is differs from run to run)
+      if (World* pw = picture.world()) {
+        pw->steadyFrames = true;  // (each frame a frame's share of the histories, whatever the clock says)
+        pw->cloudCover = 1;       // (steady rain: a weather clock moved by the side picture wets the ground in one step)
+        pw->rain = 1;
+      }
+      std::vector<uint8_t> bytes;
+      for (int i = 0; i < frames; ++i) {
+        if (opt.sideCheck == "minimap" && i == frames - after) picture.DrawMinimap(300, 300, opt.minimapResources);
+        const std::vector<uint32_t>& pixels = picture.Draw(camera, w, h, moment);
+        if (i + 1 < frames) continue;
+        if (World* pw = picture.world()) {  // (for a hunt after a failure: the last frame's view as one number, and how wet)
+          uint32_t sum = 2166136261u;
+          const uint8_t* numbers = reinterpret_cast<const uint8_t*>(&pw->view.constants);
+          for (size_t k = 0; k < sizeof pw->view.constants; ++k) sum = (sum ^ numbers[k]) * 16777619u;
+          printf("render: --side-check %s: the last frame's time %.6f, its view's numbers %08x, wet %.5f\n", opt.sideCheck.c_str(),
+                 static_cast<double>(pw->view.constants.time), sum, static_cast<double>(pw->wet));
+        }
+        bytes.resize(pixels.size() * 4);
+        for (size_t k = 0; k < pixels.size(); ++k) {
+          bytes[k * 4] = static_cast<uint8_t>(pixels[k] >> 16);
+          bytes[k * 4 + 1] = static_cast<uint8_t>(pixels[k] >> 8);
+          bytes[k * 4 + 2] = static_cast<uint8_t>(pixels[k]);
+          bytes[k * 4 + 3] = 255;
+        }
+      }
+      printf("render: --side-check %s: %dx%d %s\n", opt.sideCheck.c_str(), w, h,
+             !bytes.empty() && WritePng(opt.picture, bytes.data(), w, h) ? opt.picture.c_str() : "could not be written");
       break;
     }
     if (!opt.picture.empty() && playing && !liveBusy && frameCount >= 3) {
@@ -4047,7 +5017,9 @@ int main(int argc, char** argv) {
         }
         World* pw = picture.world();
         const int madeBefore = pw ? pw->MadeProps() : 0, decalsBefore = pw ? pw->decals.Count() : 0;
+        const int madePropsBefore = madeBefore, mapGoneBefore = pw ? pw->MapPropsGone() : 0;
         const int particlesBefore = pw ? pw->particles.liveEmitters : 0;
+        const int effectsBefore = pw ? pw->effects.live : 0;  // [heldworld]
         const auto t0 = std::chrono::steady_clock::now();
         const bool restarted = picture.RestartMap();
         const double restartMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4073,8 +5045,13 @@ int main(int argc, char** argv) {
                 break;
               }
             }
+            if (opt.pictureRestartHeld) {  // [heldworld] (the interface's jump back: frames asked for, the world not shown)
+              picture.SetWorldShown(false);
+              picture.Draw(camera, w, h, 0);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
           }
+          if (opt.pictureRestartHeld) picture.SetWorldShown(true);
           if (!there) why = again->GetState() == LiveSim::State::Failed ? again->Problem() : "the beat was not reached";
         }
         const double playedS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -4097,6 +5074,13 @@ int main(int argc, char** argv) {
                  playedS, moment, differ, before.empty() ? 0.0 : 100.0 * static_cast<double>(differ) / static_cast<double>(before.size()), largest,
                  before.empty() ? 0.0 : sum / static_cast<double>(before.size()));
           printf("render: --picture-restart: %s, %s\n", write(base + "_restart_before.png", before).c_str(), write(base + "_restart_after.png", after).c_str());
+          // [heldworld] (what lasts, at the same moment of both games)
+          printf("render: --picture-restart%s: at the moment drawn, the first game / the game again: effects alive %d / %d, marks on the ground %d / %d, emitters %d / %d\n",
+                 opt.pictureRestartHeld ? "-held" : "", effectsBefore, pw ? pw->effects.live : 0, decalsBefore, pw ? pw->decals.Count() : 0, particlesBefore,
+                 pw ? static_cast<int>(pw->particles.liveEmitters) : 0);
+          if (pw)  // (the scenery too: the props made in the game that stand, and the map's own that are gone)
+            printf("render: --picture-restart%s: after the game again: %d props made in the game stand (%d before), %d of the map's own gone (%d before)\n",
+                   opt.pictureRestartHeld ? "-held" : "", pw->MadeProps(), madePropsBefore, pw->MapPropsGone(), mapGoneBefore);
         }
       }
       break;
@@ -4253,6 +5237,10 @@ int main(int argc, char** argv) {
         }
       }
     }
+    for (const std::array<float, 9>& l : opt.lightsAt) {  // --light-at ([lightshade]): steady lights to all sides
+      const float x = l[0] + l[7] * time, z = l[1] + l[8] * time;
+      lights.Add({x, groundHeight(x, z) + l[2], z}, l[3], Vec3{l[4], l[5], l[6]});
+    }
     for (int i = 0; i < opt.testLights; ++i) {  // --lights: in rings around the spot, each its own colour
       const float ring = 3 + 2.5f * static_cast<float>(i / 12), angle = time * (0.5f + 0.07f * static_cast<float>(i % 5)) + static_cast<float>(i) * 0.83f;
       const Vec3 at{emitAt.x + std::cos(angle) * ring, 0, emitAt.z + std::sin(angle) * ring};
@@ -4279,6 +5267,7 @@ int main(int argc, char** argv) {
         if (bubble && bubble->ok) meshes.Add(bubble, Mat4::FromTRS(where, Quat{}, bubble->scale * 12), {1, 1, 1});
       }
     }
+    const Vec3 placeColor = kArmyColors[std::clamp(opt.placeArmy, 0, 7)];  // [placearmy]
     for (PlacedUnit& u : placedUnits) {
       Pose pose;
       if (u.turned < 0 && animation.frames > 0) {
@@ -4366,13 +5355,19 @@ int main(int argc, char** argv) {
         belt = world.machinery.PoseUnit(fu, *u.model, u.position, Quat{}, std::string(), &pose);
       }
       const bool posed = pose.nowCount > 0 || pose.nextCount > 0;
-      meshes.Add(u.model, Mat4::FromTRS(u.position, Quat{}, u.model->scale), kArmyColors[0], opt.shielded ? 3.0f : opt.built, posed ? &pose : nullptr);
+      // ((level band) with --level-band keyed, as the game's units are: the band holds them and their changes are counted)
+      meshes.Add(u.model, Mat4::FromTRS(u.position, Quat{}, u.model->scale), placeColor,
+                 opt.warpIn >= 0 && world.warpInColours && world.look == Look::Modern && world.effectsLook == World::EffectsLook::Remastered
+                     ? 7.0f + 0.9f * std::clamp(opt.warpIn + time / static_cast<float>(World::kWarpInSeconds), 0.0f, 1.0f)  // [warpin]
+                     : (opt.shielded || opt.warpIn >= 0) && !world.ShieldOnlyHits(u.id) ? 3.0f : opt.built,  // ([shieldhit] nothing at rest)
+                 posed ? &pose : nullptr,
+                 nullptr, nullptr, opt.levelBand >= 0 ? placedId : 0);
       meshes.Belt(belt);
       if (const WearLook* w = world.WearOf(0x40000000u | static_cast<uint32_t>(&u - placedUnits.data()))) meshes.Wear(*w);  // (--wear-test)
-      world.AddLamps(u.model, u.position, Quat{}, posed ? &pose : nullptr, &kArmyColors[0], placedId, u.building);
+      world.AddLamps(u.model, u.position, Quat{}, posed ? &pose : nullptr, &placeColor, placedId, u.building);
       world.water.AddAfloat(u.position, Quat{}, u.model->boundsMin * u.model->scale, u.model->boundsMax * u.model->scale);  // [floatfoam]
-      world.MarkOutline(u.model, u.position, kArmyColors[0], u.building, static_cast<uint32_t>(&u - placedUnits.data()), u.icon);  // (as the player's own)
-      icons.Add(u.icon, u.position, kArmyColors[0]);
+      world.MarkOutline(u.model, u.position, placeColor, u.building, static_cast<uint32_t>(&u - placedUnits.data()), u.icon);  // (as the player's own)
+      icons.Add(u.icon, u.position, placeColor);
     }
     if (!drivers.empty()) {  // --tracks-test: round their loops, their treads laid as they go
       const float dt = driversAt < 0 ? 0 : std::clamp(time - driversAt, 0.0f, 0.1f);
@@ -4406,18 +5401,20 @@ int main(int argc, char** argv) {
       world.AddFrame(drive, armyColors);
     }
     if (haveLive && playing) {  // what the scripts did with effects in the beats since the last frame
-      live.TakeEffectEvents(&effectEvents);
-      {  // how the scenery changed
+      // ([fxmirror] --fx-mirror-blink: not for a moment's second picture, which would have a flash more than its first)
+      if (blinkHeld) effectEvents.clear();
+      else live.TakeEffectEvents(&effectEvents);
+      if (!blinkHeld) {  // how the scenery changed
         std::vector<FramePropEvent> changed;
         live.TakePropEvents(&changed);
         if (!changed.empty()) world.AddPropEvents(changed);
       }
-      {  // how the simulation changed the ground (laid flat under a structure)
+      if (!blinkHeld) {  // how the simulation changed the ground (laid flat under a structure)
         std::vector<FrameGroundChange> ground;
         live.TakeGroundChanges(&ground);
         if (!ground.empty() && opt.groundChanges) world.ChangeGround(ground);
       }
-      {  // hits, impacts and health changes, for the looks that answer them
+      if (!blinkHeld) {  // hits, impacts and health changes, for the looks that answer them
         FrameCombat combat;
         live.TakeCombat(&combat);
         world.AddCombat(std::move(combat));
@@ -4431,6 +5428,11 @@ int main(int argc, char** argv) {
       CpuTimes::Part(nullptr);
     }
     effects.shotLight = opt.shotLight >= 0 ? opt.shotLight : ((frameCount / 30) % 2 ? 0.0f : -opt.shotLight);
+    if (opt.fxMirrorBlink) {  // [fxmirror] --fx-mirror-blink
+      world.waterFxMirror = opt.fxMirror && frameCount % blinkPictures != 2;
+      static const float usual = world.water.fxMirrorStrength;
+      world.water.fxMirrorStrength = frameCount % blinkPictures == 3 ? opt.fxMirrorBlinkStrength : usual;
+    }
     if (playing) world.AddFrame(frame, armyColors);
     if (dustTest)  // --movement-dust-test: its units on their loops
       world.AddFrame(dustTest->Update(havePlay ? playTick * 0.1 : static_cast<double>(time), [&](float x, float z) { return haveMap ? map.Height(x, z) : 0.0f; },
@@ -4686,8 +5688,23 @@ int main(int argc, char** argv) {
       continue;
     }
     device->EndFrame(shoot ? &capture : nullptr);
+    // [devicelost] (--lose-device-at in the viewer's own loop: the device lost on purpose after that frame; and any loss,
+    // made or real, noticed here after the frame's end: said once more with the frame, and the viewer ends with exit code
+    // 3. This world is dressed by some hundreds of the command line's switches and is not made again; the game's is,
+    // WorldPicture::RecoverDevice, which --recover-test tries.)
+    if (opt.loseDeviceAt >= 0 && frameCount == opt.loseDeviceAt && !device->Lost())
+      printf("render: --lose-device-at: the device lost on purpose after frame %d: %s\n", frameCount, device->LoseForTest() ? "done" : "this device cannot");
+    if (device->Lost()) {
+      printf("render: frame %d: %s. The viewer's own world is not made again on a new device (the game's is: --recover-test); ending\n", frameCount,
+             device->LostReason().c_str());
+      return 3;
+    }
     render::HangDumpBeat();  // [hangdump]
     MOHO_FRAME_MARK;  // [tracy] (the viewer's displayed frame)
+    if (frameCount % 15 == 0 || lastFrame) {  // [gtx1080] (the most the card held: the run's last line says it)
+      const uint64_t held = device->MemoryInUse();
+      if (held > mostCardBytes) mostCardBytes = held, mostCardFrame = frameCount;
+    }
     if (opt.timings) {  // (every frame, the first ones too: the slowest, part by part)
       const double whole = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frameStart).count();
       if (whole > timing.slowest) {
@@ -4804,7 +5821,12 @@ int main(int argc, char** argv) {
       const int timed = haveLive ? std::max(1, frameCount - 1) : frameCount;
       printf("render: %d frames in %.2f s (%.2f ms each)", frameCount, seconds, 1000.0 * seconds / timed);
       if (haveMap) printf("; ground: %d patches, %d triangles, %d changes by the game", terrain->drawnPatches, terrain->drawnTriangles, world.groundChanges);
+      if (haveMap && terrain->normalBlocksChanged) printf(" (%d blocks of its normal map follow them)", terrain->normalBlocksChanged);  // [terraform]
       printf("; models: %d drawn, %d triangles, %d more in shadow maps", meshes.drawnInstances, meshes.drawnTriangles, meshes.shadowTriangles);
+      if (world.surround.On())  // (surround)
+        printf("; surround: %d triangles of ground (%s), %d pieces of its %zu of scenery in the squares in view", world.surround.Triangles(),
+               world.surround.Detailed() ? "in the map's layers" : "block-out", world.surroundPropsListed, world.SurroundProps());
+      if (opt.levelBand >= 0) printf("; %d changes of level", meshes.levelChanges);  // (level band)
       if (iconsOn) printf("; %d icons", icons.drawn);
       if (particles.liveParticles || particles.liveEmitters)
         printf("; %d particles of %d emitters (%d quiet), %.2f ms", particles.liveParticles, particles.liveEmitters, particles.quietEmitters, particles.cpuMs);
@@ -4812,8 +5834,20 @@ int main(int argc, char** argv) {
       if (meshes.posedInstances) printf("; bones %.2f ms", meshes.prepareMs);
       if (lights.count) printf("; %d lights", lights.count);
       if (lights.mergedMost) printf(" (at most %d merged in a frame where squares were crowded)", lights.mergedMost);  // [unitfx]
+      if (opt.debug && lights.shade)  // [lightshade]
+        printf("; ground tables: %d lights now, at most %d in a frame, %d made in all in %.2f ms, at most %d left without", lights.shaded, lights.shadedMost,
+               lights.shadeMadeAll, lights.shadeMs, lights.shadeLeftOutMost);
+      if (opt.debug && lights.shade && lights.hulls)  // [hullshade]
+        printf("; second tables (what stands): %d lights now, at most %d in a frame, %d made in all", lights.hullTables, lights.hullTablesMost, lights.hullMadeAll);
       if (world.hotMetal) printf("; hot metal: %d glowing, %d lit, %d smoking", world.heat.glowing, world.heat.lit, world.heat.smoking);
       printf("; textures %.0f MB", static_cast<double>(world.textures.bytes) / (1 << 20));
+      {  // [gtx1080] the card's memory the run held (as the system counts it: Direct3D 12; Vulkan: its blocks of the card's own)
+        uint64_t budget = 0, used = 0;
+        const bool budgeted = device->MemoryBudget(&budget, &used);
+        printf("; card memory: the most %.0f MB (frame %d), at the end %.0f MB", static_cast<double>(mostCardBytes) / (1 << 20), mostCardFrame,
+               static_cast<double>(device->MemoryInUse()) / (1 << 20));
+        if (budgeted) printf(" of a budget of %.0f MB", static_cast<double>(budget) / (1 << 20));
+      }
       if (world.textures.madeAhead || world.models.madeAhead || world.models.madeAlike)  // [spikes]
         printf(" (made ahead: %d textures, %.0f MB of them; %d models, %d asked for and not made; %d models of the simulation's looks the same as their files')",
                world.textures.madeAhead, static_cast<double>(world.textures.madeAheadBytes) / (1 << 20), world.models.madeAhead,
@@ -4862,8 +5896,17 @@ int main(int argc, char** argv) {
       if (haveLive)
         printf("; effects: %d live of %d started, %d events of kinds not drawn yet, %d bands, %.2f ms; %d decals drawn of %d", effects.live,
                effects.started, effects.notShown, ribbons.drawnBands, effects.cpuMs, decals.drawn, decals.Count());
+      if (haveLive && decals.Settled())  // [settled]
+        printf(" (%d scars not settled, %d settled, %d of those laid into the scars' picture)", decals.Scars(), decals.Settled(), decals.settledLaid);
+      // [fogbeam] (effects on a thing in none of the frame's lists, not shown because the army does not see their place)
+      if (haveLive && effects.unlistedHidden) printf(" (%d effects on unlisted things hidden in the fog)", effects.unlistedHidden);
       if (world.remasteredTarmacs) printf(" (and %d remastered pads)", decals.tarmacsDrawn);  // [tarmac]
       if (haveLive) printf("; simulation at tick %u, %.2f ms a tick", live.LastTick(), live.MsPerTick());
+      if (haveLive) printf("; scenery: %d props made in the game stand, %d of the map's own gone", world.MadeProps(), world.MapPropsGone());
+      if (haveLive && world.wrecksOnceSeen) printf(", %d wrecks held back as not seen", world.WrecksHeld());
+      if (haveLive && world.WrecksPosed()) printf(", %d wrecks in their unit's pose", world.WrecksPosed());  // [wreckpose]
+      if (world.effects.staleKept > 0) printf("; %d lasting emitters started after a jump", world.effects.staleKept);  // [stalelast]
+      if (world.effects.unitEmittersPlayed > 0) printf("; %d emitters played a unit's own way", world.effects.unitEmittersPlayed);  // [unitfx]
       if (world.horizonWeather)  // [horizon]
         printf("; horizon: ice %.2f, fog %.2f, %d showers, %d icebergs", world.horizon.iceNow, world.horizon.fogNow, world.horizon.showersNow,
                world.horizon.bergsNow);
@@ -4881,6 +5924,7 @@ int main(int argc, char** argv) {
         printf("; rock hits: %d hits told, %d rocks touched, %zu scarred; %d chips thrown, %d flying, %d lying", world.rocks.hits, world.rocks.touched,
                world.rocks.HeldList().size(), world.debris.chipped, world.debris.ChipsFlying(), world.debris.ChipsLying());
       printf("\n");
+      printf("render: card: %s (at the run's end)\n", gfx::ShaderWorkLine().c_str());  // [cardlog]
       if (opt.wildlifeVerbose) tellFlocks("at the end");
       if (opt.timings && timing.frames > 0) {
         printf("render: --timings: %d frames at %dx%d on %s%s, average ms a frame:\n", timing.frames, device->Width(), device->Height(),

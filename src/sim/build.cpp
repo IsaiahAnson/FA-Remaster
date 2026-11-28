@@ -236,7 +236,7 @@ bool LocationIsFree(Sim& sim, const BlueprintInfo& bp, const UnitBpData& d, floa
   // clears Land+Seabed / Water where a structure holds the land / water grid over the footprint (0x720e58..
   // 0x720eba; GetRectOr 0x8d8460). No BuildOnLayerCaps, flatness, deposit or skirt test on this path. Our
   // occupancy grid does not tell land structures from water ones: a structure there clears both (as SquadFitsAt).
-  // Seen (Skirmish): M28AI asks brain:CanBuildStructureAt('mis0401', ...) (a Mitsurugi naval experimental it takes
+  // Seen (Skirmish): M28AI asks brain:CanBuildStructureAt with a mod's naval experimental (a unit, which it takes
   // as its size-11 "building") on land; the original answers false, ours took the structure path and said true,
   // so M28's buildable-location lists differed from 2.2 s on.
   // (sim/placement_test.h, read from the running simulation)
@@ -425,12 +425,25 @@ bool Cat(Sim& sim, const Unit* u, const char* c);
 // the target's OnFailedToBeBuilt first); the builder loses its focus.
 void StopBuild(Sim& sim, lua_State* L, Unit* builder, BuildTask& t, bool success) {
   Unit* target = FindUnitAny(sim, t.targetId);  // (the helper's weak pointer: non-null until freed)
-  if (t.started && Alive(builder)) {
+  // CBuildTaskHelper::OnStopBuild 0x5f5a20 asks the builder's IsDead only (vt+0x28 at 0x5f5a36): a builder whose
+  // Destroy is queued but not yet drained still gets its callbacks. Seen: FAF 3840 pro replay 4v4_1 7878, a factory
+  // of a defeated army handed to an ally at 7877 (the old unit's Destroy queued) while its half-built engineer
+  // 0x60003c was killed with the army's other units: at 7878 the old factory's build ends, FAF's OnStopBuild
+  // (factoryunit.lua:142) destroys the dead, unfinished engineer, and its DeathThread goes with it; ours raised no
+  // OnStopBuild for a destroy-queued builder, and the engineer's DeathThread ran on to 7881 (its Random draws at
+  // 7880 the first draw difference).
+  if (t.started && builder && !builder->dead) {
     if (!success) {
       sim.CallMethod(L, builder, "OnFailedToBuild", 0);
       if (target && target->HasLuaObject()) sim.CallMethod(L, target, "OnFailedToBeBuilt", 0);
     }
-    PushObject(L, target && !target->destroyQueued ? target : nullptr);
+    // CBuildTaskHelper::OnStopBuild 0x5f5a20 -> CScriptObject::OnStopBuild 0x5fc730 (0x5f5a79..0x5f5a86) hands the
+    // script the helper's weak pointer to the target (helper+8) as it is: a target only queued for destruction is
+    // still passed (its Lua object lives until the purge). Seen (oracle scene upg, FAF 3840, cells clear): the upgrade
+    // task's dtor destroys the unfinished upgrade (0x5f85eb) before OnStopBuild (0x5f85fe), and the original's
+    // F.OnStopBuild got the upgrade; ours passed nil for a destroy-queued target. (Gate 173 failed with this alone:
+    // the roll-off order then reached a factory shell; l_IssueMoveOffFactory's filter is the other half.)
+    PushObject(L, target);
     lua_pushstring(L, t.order.c_str());
     sim.CallMethod(L, builder, "OnStopBuild", 2);
   }
@@ -441,7 +454,14 @@ void StopBuild(Sim& sim, lua_State* L, Unit* builder, BuildTask& t, bool success
 void SetFocus(Sim& sim, lua_State* L, Unit* builder, Unit* target, BuildTask& t) {
   if (!target) return;
   if (t.started && t.targetId == EntityRef(target)) return;
-  if (t.started) StopBuild(sim, L, builder, t, true);  // switching work: the old target is not failed
+  // switching work: CBuildTaskHelper::SetFocus 0x5f5b00 stops the old work (OnStopBuild 0x5f5a20, 0x5f5b32..0x5f5b36)
+  // only when its weak link to the old target (helper+8) still holds an entity (0x5f5b10..0x5f5b2c); a target
+  // freed since is not stopped at all, and the new one is started at once (started +0x10 = 1, OnStartBuild
+  // 0x5fc8e0). Seen: pro replay 4v4_setons_1 5418, army 4's engineers 0x400034, 0x400030 and 0x40003b, guards
+  // whose repair children worked on the factory 0x400033 that its upgrade replaced (destroyed at 5417): the
+  // original starts them on the new factory with no OnStopBuild between, so their consumption stays on and their
+  // grants are not handed back (the army's income 74.42 E 7.21 M at 5419; ours 78.89 / 8.11, three grants more).
+  if (t.started && FindUnitAny(sim, t.targetId)) StopBuild(sim, L, builder, t, true);
   t.targetId = EntityRef(target);
   builder->focusId = EntityRef(target);  // Unit::SetFocusEntity, then OnAssignedFocusEntity (no args)
   sim.CallMethod(L, builder, "OnAssignedFocusEntity", 0);
@@ -606,6 +626,17 @@ bool InBuildRange(const Unit* builder, const BlueprintInfo& targetBp, const Vec3
 }
 
 bool CanMove(const Unit* u) { return u->motion.bp && u->motion.bp->mobile() && !u->immobile; }
+// Mobile by its blueprint, whatever the script's SetImmobile says: what the original's engineer tasks ask before
+// they start their walk, where they ask at all. Read 2026-11-20: CUnitMobileBuildTask's state 0 asks IUnit::IsMobile
+// (vt+0x30 = 0x6a4a10: the unit has a motion) at 0x5f74ec..0x5f74f8 and nothing of the Immobile state; CUnitRepairTask's
+// state 0 asks only its own no-move byte (+0x98, 0x5f95f3) before the range, PrepareMove 0x62b780 (0x5f97aa) and
+// NewMoveTask 0x6190a0 (0x5f9829); CUnitCaptureTask's state 0 asks the gap against 5 (0x604606) and the AIR byte
+// (0x604650), then 0x6046fe / 0x60477d; CUnitSacrificeTask goes from the target's place (0x5fb739) to 0x5fb790 /
+// 0x5fb809 with no question of the unit; CUnitReclaimTask the same (batch 182). So a unit that is Immobile for now (an
+// engineer falling from its transport) is given the walk and starts it when it may move; ours skipped the walk
+// (CanMove) and the task then failed on the range. (A unit not mobile by its blueprint gets no walk: ours has no
+// navigator for one.)
+bool MobileByBp(const Unit* u) { return u->motion.bp && u->motion.bp->mobile(); }
 
 void MoveToward(Sim& sim, Unit* u, const Vec3& goal) {
   std::vector<Vec3> path;
@@ -742,9 +773,53 @@ bool UnderUnitCap(const Army* a, const UnitBpData& d) {
   return !a || a->ignoreUnitCap || a->unitCost + d.capCost <= a->unitCap;
 }
 
+// Unit::CanStartBuilding 0x62d780 (read; its one caller is CFactoryBuildTask::Execute state 0, 0x5fa821, with the
+// blueprint's +0x4e8 / +0x4ec, BuildCostEnergy / BuildCostMass): the army's economy (army vt+0x24 = army+0x1f4, the
+// object ArmyProcessEconomy 0x771b50 fills: +0x18 / +0x1c the stored energy / mass, +0x20 / +0x24 the last beat's
+// income, copied from +0x8 / +0xc at 0x772012..0x772026). With both stores above 0.001 (0xdff0ac) the factory may
+// start; otherwise not when the unit costs energy and the energy income is below 0.001, nor when it costs mass and
+// the mass income is.
+bool CanStartBuilding(const Unit* u, const UnitBpData& d) {
+  if (!u || !u->army) return false;
+  const ArmyEconomy& e = u->army->econ;
+  const float c = 0.001f;
+  if (e.stored[kEnergy] > c && e.stored[kMass] > c) return true;
+  if (d.buildCostEnergy > 0.0f && c > e.incomeStat[kEnergy]) return false;
+  if (d.buildCostMass > 0.0f && c > e.incomeStat[kMass]) return false;
+  return true;
+}
+
 }  // namespace
 
 void TaskMoveTaskWalk(Sim& sim, Unit* u, const Vec3& goal) { MoveTaskWalk(sim, u, goal); }
+
+// The same override (CUnitMoveTask ctor 0x6180e0: the test 0x618a00, then 0x618344..0x61862c) for a task that hands
+// its NewMoveTask a goal of its own, as MoveTaskWalk's: false when the ctor keeps the goal it was given; else the
+// footprint cell's centre at the head command's rounded target after PrepareMove, and that cell's rect (which the
+// ctor reserves, 0x61862c, after its SetGoal 0x6185f3). The ctor's goal keeps the given goal's last word (+0x20,
+// 0x6185dc..0x6185e7: the landing layer), so a landing walk overridden still lands.
+bool MoveTaskOverrideGoal(Sim& sim, Unit* u, Vec3* out, int rect[4]) {
+  if (u->unitStates.Has(US("TransportLoading")) || u->unitStates.Has(US("Teleporting")) ||
+      u->unitStates.Has(US("Guarding")) || u->commands.size() != 1 || !u->commands.front() ||
+      !u->commands.front()->factoryIssued || !u->motion.bp)
+    return false;
+  const UnitCommand& c = *u->commands.front();
+  const Entity* te = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
+  const Vec3 tp = te ? te->position : c.pos;
+  Vec3 p{static_cast<float>(RoundEven(tp.x)), tp.y, static_cast<float>(RoundEven(tp.z))};
+  if (vm::BitsZero(p)) return false;  // (0x6184ce: a zero position keeps the goal it was given)
+  const float none[4] = {0, 0, 0, 0};
+  if (u->motion.bp->motionType == kMotionAir) AirPrepareMove(sim, u, &p);
+  else GroundPrepareMove(sim, u, &p, none, 0);
+  const NamedFootprint& fp = Footprint(*u->blueprint);
+  const int x0 = RoundEven(p.x - fp.sizeX * 0.5f), z0 = RoundEven(p.z - fp.sizeZ * 0.5f);
+  *out = Vec3{x0 + fp.sizeX * 0.5f, p.y, z0 + fp.sizeZ * 0.5f};
+  rect[0] = x0;
+  rect[1] = z0;
+  rect[2] = x0 + fp.sizeX;
+  rect[3] = z0 + fp.sizeZ;
+  return true;
+}
 
 // ---- tasks ---------------------------------------------------------------------------------------
 
@@ -919,6 +994,23 @@ static bool ReclaimCosts(Sim& sim, lua_State* L, Unit* u, Entity* e, float* time
 //     Anything else: state 3 next beat;
 //   3 wait for the arm, the costs, what is left := min(left, health / max health);
 //   4 a step a beat, paid out as it goes; the end is the next beat's first test.
+// The entity a reclaim task holds (+0x44). A player's order holds the army's recon BLIP of the unit until the task is
+// in range (state 1's swap, 0x61f574..0x61f5be); ours keeps the unit (goalId) with targetViaBlip as its stand-in, and
+// the two only part when the unit is gone or its Destroy is queued: then the task holds the blip, which lives on. So
+// TaskTick's entry tests (0x61f0fa..0x61f160: the held entity gone or destroy-flagged (+0x1b9), a unit's attributes)
+// ask the blip, which none of them stops, and the task goes on (state 0 walks to it; state 1's swap finds the blip's
+// creator link empty once the unit is freed and ends the task). Seen (oracle probe PK1, FAF 3840 pro replay 6v6_4):
+// at 15253 sixteen of army 7's engineers start a Reclaim (stream, 15252) of the blip 0x30b0000c of army 12's ual0105
+// 0xb0000c; 0x7000b7 reclaims it in its first tick (OnReclaimed, Destroy), and the reclaimers after it in the run
+// list (0x7000e8, 0x700077, 0x70004e) run state 0 on the blip and walk (Reclaim x1, Moving); ours ended them on the
+// destroy-queued unit.
+static Entity* HeldReclaimTarget(Sim& sim, const BuildTask& t) {
+  Entity* e = t.goalId ? sim.FindEntity(t.goalId) : nullptr;
+  if (t.targetViaBlip && t.targetBlipRef && !t.targetFakeId && (!e || e->destroyQueued))
+    if (Entity* b = sim.FindEntity(t.targetBlipRef); b && b->kind == Entity::Kind::Blip) return b;
+  return e;
+}
+
 int TickPropReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& c) {
   // the move (state 0's NewMoveTask) sits on top of this task on the unit's thread: Execute, and so the target
   // test below, runs again only when the move has ended (mobile_build.md 8.4). Seen in the bench at 492: an
@@ -943,6 +1035,15 @@ int TickPropReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& c) {
   // stands for the target with a 2x2 footprint (0x61f1cc, 0x61f218..0x61f2e5); state 0 (0x61f3af..0x61f4c8) walks
   // next to it as for a prop (gap > MaxBuildDistance or nearer than 1: PrepareMove beside the 2x2 rect, spacing 1,
   // NewMoveTask); state 1 then ends it (0x61f4e6..0x61f4ef: result 2).
+  // State 0 walks with no question of the unit's Immobile state (0x61f3dc..0x61f4c0: the gap against MaxBuildDistance
+  // bp+0x564 and 1 against the distance, then PrepareMove 0x62b780 and NewMoveTask 0x6190a0, nothing between): a unit
+  // just dropped by its transport, Immobile until it has landed, is given the walk and starts it when it lands. Ours
+  // ended the task for an Immobile unit (CanMove), and its patrol took the next prop. Seen: FAF 3840 pro replay 6v6_2,
+  // beat 9232: five engineers dropped on an AggressiveMove at 9225; their patrols pick the prop 0x2ff00019 at 9226 and
+  // the reclaim child's first Execute at 9232 starts the walk (Moving beside Immobile; they land at 9236 and move
+  // from 9237); ours ended the child at 9232 and walked to another prop from 9238. (A unit that is not mobile by its
+  // blueprint still ends here: ours has no navigator for it.)
+  const bool canWalk = u->motion.bp && u->motion.bp->mobile();
   if (c.reclaimAtPoint) {
     if (c.moving) {
       c.moving = false;
@@ -959,7 +1060,7 @@ int TickPropReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& c) {
     const NamedFootprint& ufp = Footprint(*u->blueprint);
     const float gap = dist - static_cast<float>(std::max(ufp.sizeX, ufp.sizeZ)) - 2.0f;
     c.state = 1;
-    if (!(gap > u->bpData->maxBuildDistance || dist < 1.0f) || !CanMove(u)) return kTaskFailed;
+    if (!(gap > u->bpData->maxBuildDistance || dist < 1.0f) || !canWalk) return kTaskFailed;
     const int px0 = RoundEven(c.site.x - 1.0f), pz0 = RoundEven(c.site.z - 1.0f);
     const float excl[4] = {static_cast<float>(px0), static_cast<float>(pz0), static_cast<float>(px0) + 2.0f,
                            static_cast<float>(pz0) + 2.0f};
@@ -971,7 +1072,7 @@ int TickPropReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& c) {
     c.moving = true;
     return kTaskRunning;
   }
-  Entity* e = c.goalId ? sim.FindEntity(c.goalId) : nullptr;
+  Entity* e = HeldReclaimTarget(sim, c);
   if (!e || e->destroyQueued) return kTaskFailed;
   Unit* tu = e->kind == Entity::Kind::Unit ? static_cast<Unit*>(e) : nullptr;
   // Every Execute, before the states (0x61f166..0x61f19d): a target that is not being built (Entity vt+0x2c,
@@ -1000,7 +1101,7 @@ int TickPropReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& c) {
     case 0:
       if (!(tu && tu->beingBuilt) && (!BpInCategory(sim, e->blueprint, "RECLAIMABLE") || e == u)) return kTaskFailed;
       if (gap > maxBD || dist < 1.0f) {  // PrepareMove next to the prop's footprint rect, reserve, move
-        if (!CanMove(u)) return kTaskFailed;
+        if (!canWalk) return kTaskFailed;
         int px0 = RoundEven(tp.x - pfx * 0.5f), pz0 = RoundEven(tp.z - pfz * 0.5f);
         float excl[4] = {static_cast<float>(px0), static_cast<float>(pz0), static_cast<float>(px0) + pfx,
                          static_cast<float>(pz0) + pfz};
@@ -1458,7 +1559,7 @@ int TickMobileBuild(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
         t.subFrom = sim.tick() + 1;
         return kTaskRunning;
       }
-      if (CanMove(u)) {  // 0x5f7440 state 0: move when it does not fit, is out of range or stands on the site
+      if (MobileByBp(u)) {  // 0x5f7440 state 0: move when it does not fit, is out of range or stands on the site
         // the site rect (task+0xd8) is the blueprint's SKIRT rect at the site (GetSkirtRect 0x51ec50: the
         // footprint only where SkirtSize is 0), and the builder's own rect is its skirt rect too (0x6a7600)
         const FRect sr = SkirtRect(*t.bp, GetUnitBpData(L, *t.bp), t.site.x, t.site.z);
@@ -1645,6 +1746,11 @@ int TickFactoryBuild(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
     case 0: {
       if (!t.bp || !UnitCanBuild(u, *t.bp)) return kTaskFailed;
       const UnitBpData& d = GetUnitBpData(L, *t.bp);
+      // 0x5fa805..0x5fa847: Unit::CanStartBuilding false -> return 1, asked again next beat (no unit, the factory stays
+      // Building). Ours had no such test. Seen: 1v1_5 (FAF 3840), army 0's commander dies at 15759 with the units its
+      // factories 0x65, 0x38 and 0xb are building; its energy is stored 0 with income 0 from 15762: the original's
+      // factories start nothing until the game ends (15869); ours made 0x6, 0xe and 0x10 at 15769.
+      if (!CanStartBuilding(u, d)) return wait(1);
       if (!UnderUnitCap(u->army, d)) {
         if (++t.tries > 10) return kTaskFailed;
         return wait(1);
@@ -1842,10 +1948,32 @@ int TickReclaim(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
   if (!oldForm && t.moving && t.state == 1 && u->motion.hasGoal && !u->motion.arrived && !u->motion.failed)
     return kTaskRunning;
   if (!oldForm && t.reclaimAtPoint) return TickPropReclaim(sim, L, u, t);
-  Entity* e = t.goalId ? sim.FindEntity(t.goalId) : nullptr;
-  if (!e || e->destroyQueued || e->dead || e == u) return t.state >= 2 ? kTaskDone : kTaskFailed;
-  Unit* tu = e->kind == Entity::Kind::Unit ? static_cast<Unit*>(e) : nullptr;
-  if (tu && tu->unitStates.Has(US("NoReclaim"))) return kTaskFailed;
+  Entity* e = HeldReclaimTarget(sim, t);
+  Unit* tu = e && e->kind == Entity::Kind::Unit ? static_cast<Unit*>(e) : nullptr;
+  // CUnitReclaimTask::TaskTick 0x61f0fa..0x61f160: the task ends (0x620098: OnStopReclaim if it was started) when the
+  // target is gone or its Destroy is queued (+0x1b9), and, for a unit, when its attributes say it may not be reclaimed
+  // (vt+0x40, +0x68 == 0: what Unit:SetReclaimable 0x6c9460 writes). Nothing there asks whether the unit is dead: a
+  // dead unit is left by its reclaimers only because FAF's Unit.DoTakeDamage (unit.lua 1422) calls
+  // SetReclaimable(false) before Kill, for every unit but a VOLATILE one. A dead VOLATILE unit is reclaimed on: state 2's
+  // health test (0x61f8db) finds its 0 health below the step, OnReclaimed and Destroy follow (0x61f98f, 0x61f9dc).
+  // Seen (oracle probe P10, FAF 3840 pro replay falcon): army 3's T3 generator 0x30005b (urb1301, VOLATILE), killed at
+  // 14793 by 0x3000e2's death blast while 0x300075 and 0x300096 reclaim it, is destroyed by 0x300075's reclaim at
+  // 14794; ours ended both reclaims on the death and the generator stood dead to 14806. The wall 0x45 killed at 8517
+  // while 0x100040 reclaims it (not VOLATILE) stays: its reclaim ends at 8518 in both. (A prop keeps the old test.)
+  // (helper pro6's fixV, merged by the lead onto batch 202's NoReclaim test below)
+  bool unreclaimable = false;
+  if (tu && tu->HasLuaObject()) {
+    PushObjectValue(L, tu, "Reclaimable");  // (Unit:SetReclaimable's value; true until a script says otherwise)
+    unreclaimable = !lua_isnil(L, -1) && lua_toboolean(L, -1) == 0;
+    lua_pop(L, 1);
+  }
+  if (!e || e->destroyQueued || (tu ? unreclaimable : e->dead) || e == u) return t.state >= 2 ? kTaskDone : kTaskFailed;
+  // 0x61f0a8..0x61f0ec: NoReclaim ends the task only for a target that is a unit BEING BUILT (Entity vt+0x2c, then
+  // IsUnitState(0x28)); a finished unit a repairer marked NoReclaim (CUnitRepairTask's state 3) is reclaimed on.
+  // Seen (oracle probe P5B3, FAF 3840 pro replay 6v6_1): at 9154 army 1's Hives 0x100071 / 0x100006 start reclaiming
+  // the finished 0x100073, which a repairer marks NoReclaim at 9155: the original's tasks go on (BeingReclaimed, its
+  // health falling, queues of 2); ours failed them at 9155 and went to the next order (0x100031, queues of 1).
+  if (tu && tu->beingBuilt && tu->unitStates.Has(US("NoReclaim"))) return kTaskFailed;
   if (!oldForm) return TickPropReclaim(sim, L, u, t);
   // range: like building, with the target's size
   auto inRange = [&]() {
@@ -2006,7 +2134,7 @@ BuildTask* StartScriptTask(Sim& sim, Unit* u, const UnitCommand& c) {
       return false;
     }
     lua_pushstring(L, cls.c_str());
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     lua_remove(L, -2);
     if (!lua_istable(L, -1)) {
       lua_settop(L, top);
@@ -2050,7 +2178,7 @@ int TickScriptTask(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
     PushObject(L, &t);
     int obj = lua_gettop(L);
     lua_pushstring(L, "TaskTick");
-    lua_gettable(L, obj);
+    GetTableProtected(L, obj);
     if (!lua_isfunction(L, -1)) {
       lua_settop(L, top);
       return kTaskDone;
@@ -2109,6 +2237,9 @@ struct GuardData {
   bool goalSet = false;
   std::weak_ptr<UnitCommand> cmd;     // +0x4c: the Guard command
   std::weak_ptr<UnitCommand> ownCmd;  // +0x44: an own-queue factory command being built
+  bool ownCmdTaken = false;           // the child build was made from it (its CFactoryBuildTask +0x88)
+  Vec3 lastRef;                       // the last valid reference place of a Guard order's point or entity
+  bool lastRefSet = false;            // (kept for docs/deviations.md 14 only; the original has no such field)
   BuildTask* child = nullptr;         // a pushed child task (its parent: the guard or the dispatcher)
   bool childToGuard = false;          // the child's result lands in the guard (+0x2c)
   uint32_t childFrom = 0;             // its first tick (the thread's wait counter)
@@ -2126,6 +2257,19 @@ bool IsZero(const Vec3& v) { return vm::BitsZero(v); }
 bool Cat(Sim& sim, const Unit* u, const char* c) { return u && BpInCategory(sim, u->blueprint, c); }
 bool Mobile(const Unit* u) { return u->motion.bp && u->motion.bp->mobile(); }
 bool Moved(const Unit* u) { return !vm::SameBits(u->position, u->lastPosition); }
+// The guard dtor's test reads both as COMMITTED transforms (Entity +0xac and +0xc8, written only by AdvanceCoords in
+// step 13): "moved between the last two AdvanceCoords", also when asked inside the entity pass after the unit has taken
+// its step (a Lua callback of a shell's impact). Then the committed position is what the step started from
+// (lastPosition) and the one before it is prevLastPosition; between beats (a stream order's clear) every move is
+// committed. Seen: 4v4_2 6415, FAF's shield.lua:606 (a shell hitting the mobile shield 0x30001a) clears its guard
+// 0x300034, which stood still in x and z but settled one ulp in y during 6414: the original's dtor 0x611850 compares
+// 6414's end with 6413's, finds a move and aborts the navigator (probe v3840i_42_nav: AbortMove from 0x611974 ->
+// NavigatorMakeIdle -> ResetPathState at 6415), so the path of the guard's goal of 6414 is dropped and the next Guard's
+// own path starts the unit at 6418; ours compared 6415's end with 6414's, kept the path and drove off at 6416.
+bool MovedCommitted(const Sim& sim, const Unit* u) {
+  if (sim.coordsPending && u->lastPosTick == sim.tick()) return !vm::SameBits(u->lastPosition, u->prevLastPosition);
+  return !vm::SameBits(u->position, u->lastPosition);
+}
 const NamedFootprint& Fp(const Unit* u) { return Footprint(*u->blueprint); }
 
 // RUnitBlueprint::GetSkirtRect 0x51ec50 at (x, z)
@@ -2259,11 +2403,34 @@ Vec3 ReferencePos(Sim& sim, Unit* U, GuardData& g) {
     // collision centre 672.4985, 182.528): the original's air target is (676, 183), from the cell (671, 182);
     // ours took the origin's cell (672, 182) and PrepareMove's ring gave (677, 183).
     Vec3 p = c->pos;
-    if (!FormationGoal(sim, *c, U, &p)) p = CommandPosGun(sim, *c);
     const NamedFootprint& fp = Fp(U);
+    if (!FormationGoal(sim, *c, U, &p) && !CommandPosGunValid(sim, *c, &p)) {
+      // An invalid target place (the order's entity gone, its blip too): GetTargetPosGun's NaN goes through
+      // GetPosition's fistp (0x6e8aa5 / 0x6e8acc: the integer indefinite 0x80000000) into the cell's 16-bit words
+      // (0x6e8ad0..0x6e8ad8): the cell (0, 0), and COORDS_ToWorldPos 0x50b0f0 (0x612441) makes its footprint centre
+      // at the height of the ground, or of the water unless the footprint may stand on the seabed. Seen (oracle probe
+      // PG1, FAF 3840 pro replay eonnacia): at 9980 army 6's aircraft 0x60006a guards a blip that is gone: the
+      // original's follow asks PrepareMove for (1, 44.17, 1) and flies to the corner (5, 45.53, 5); ours kept the
+      // order's old point (227, 34.25, 521).
+      // docs/deviations.md 14 (Sim::fixes: a new game, never a replay of the original): the guard keeps the last
+      // valid place it had for this order instead, or stays where it is when it never had one. (Chris, 2026-11-27.)
+      if (sim.fixes) {
+        if (g.lastRefSet) return g.lastRef;
+        const Vec3& up = U->position;
+        return Vec3{static_cast<float>(std::nearbyint(up.x - fp.sizeX * 0.5f)) + fp.sizeX * 0.5f, up.y,
+                    static_cast<float>(std::nearbyint(up.z - fp.sizeZ * 0.5f)) + fp.sizeZ * 0.5f};
+      }
+      const float x = fp.sizeX * 0.5f, z = fp.sizeZ * 0.5f;
+      const TerrainMap* map = sim.map();
+      float y = map ? map->TerrainHeight(x, z) : 0.0f;
+      if (map && map->hasWater && map->waterElevation > y && !(fp.caps & kLayerSeabed)) y = map->waterElevation;
+      return Vec3{x, y, z};
+    }
     int cx = static_cast<int>(std::nearbyint(p.x - fp.sizeX * 0.5f));
     int cz = static_cast<int>(std::nearbyint(p.z - fp.sizeZ * 0.5f));
-    return Vec3{cx + fp.sizeX * 0.5f, p.y, cz + fp.sizeZ * 0.5f};
+    g.lastRef = Vec3{cx + fp.sizeX * 0.5f, p.y, cz + fp.sizeZ * 0.5f};  // (deviations.md 14: read only with Sim::fixes)
+    g.lastRefSet = true;
+    return g.lastRef;
   }
   return g.pos;
 }
@@ -2364,6 +2531,7 @@ BuildTask* FactoryWork(Sim& sim, Unit* U, GuardData& g, Unit* G) {
     const BlueprintInfo* bp = sim.blueprints().Find(c->blueprintId);
     if (!bp) continue;
     g.ownCmd = c;
+    g.ownCmdTaken = c->type == CommandType::BuildFactory;
     BuildTask* t = NewChild(sim, c->type, c->type == CommandType::Upgrade ? "Upgrade" : "FactoryBuild");
     t->bp = bp;
     // The CUnitUpgradeTask ctor (0x5f847b..0x5f8499, read) sets Upgrading (+0x4a0 |= 0x40) and the workProgress
@@ -2620,7 +2788,8 @@ int TickRepair(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
           }
         }
         t.state = 1;
-        if (!t.noMove && CanMove(u) && (!UnitFitsAt(sim, u, u->position.x, u->position.z) || RepairGap(u, R) > mbd)) {
+        if (!t.noMove && MobileByBp(u) &&
+            (!UnitFitsAt(sim, u, u->position.x, u->position.z) || RepairGap(u, R) > mbd)) {
           float excl[4];
           SkirtRect(R, excl);
           excl[0] -= 1.0f;
@@ -2724,16 +2893,40 @@ int TickRepair(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
   return kTaskRunning;
 }
 
-// DispatchAssistOrCaptureTask 0x613a80 (capture: not carried out yet)
+// DispatchAssistOrCaptureTask 0x613a80
 BuildTask* AssistTask(Sim& sim, Unit* U, Unit* c) {
   bool shieldOn = ScriptBool(sim, c, "ShieldIsOn");
   bool ally = c->army == U->army || combat::IsAlly(U->army, c->army);
-  if (!ally) return nullptr;
+  if (!ally) {
+    // 0x613ad3..0x613af7 (read): a candidate whose army is not own / allied (IArmy::GetAllianceWith 0x579430 != 1)
+    // is CAPTURED: a CAiTarget of the candidate unit is made (0x5d55b0 at 0x613ae4) and handed to
+    // CUnitCaptureTask::Create 0x604360 with the guard task as the parent (esi). The ctor 0x603f90 holds the UNIT
+    // (not a blip: the capturable test, the skirt rect and the "being captured and more than 10 away" test all
+    // apply from its first tick), makes its own CAiTarget of it (0x604020), takes the focus (unit+0x4d0) and calls
+    // OnAssignedFocusEntity (0x604043..0x604056). Each of the two CAiTarget makers draws a target point for a unit
+    // with target bones (TargetPointDraw, as the Capture order's ctor does). The child then runs CaptureStep as an
+    // order's task does: with the guarded engineer capturing, the target's capturers count is 2, 3 ... and state 3
+    // adds it to every capturer's progress. (Order audit D9.2; seen in ours with the scene d9_2: before, the guards
+    // stood GuardBusy and the capture took the single engineer's 125 beats.)
+    BuildTask* t = NewChild(sim, CommandType::Capture, "Capture");
+    t->goalId = EntityRef(c);
+    TargetPointDraw(sim, c);  // 0x613ae4
+    TargetPointDraw(sim, c);  // 0x604020
+    U->focusId = EntityRef(c);
+    sim.CallMethod(sim.L(), U, "OnAssignedFocusEntity", 0);
+    return t;
+  }
   bool shieldDamaged = false;
   if (shieldOn && Cat(sim, c, "SHIELD"))
     if (Entity* s = sim.FindEntity(c->focusId)) shieldDamaged = s->maxHealth > s->health;
-  if (c->maxHealth > c->health || c->unitStates.Has(US("Enhancing")) || shieldDamaged ||
-      c->unitStates.Has(US("SiloBuildingAmmo"))) {
+  // 0x613b35..0x613bc1: a repair is wanted (health below the maximum, Enhancing (state 0x26), or a shield on and
+  // damaged); only when none is does a silo building its missile (+0x558 and state 0x2d, 0x613c03..0x613c19) make
+  // the child a silo helper (the task's flag, push 1 at 0x613c1b): a damaged silo is repaired (push 0, 0x613bff).
+  // Seen (oracle probe P5P1): FAF 3840 pro replay 6v6_1 9633, army 2's five T2 engineers guarding the paused TML
+  // 0x20006c (silo mid-build, health 964.9 of 1080) start a Repair whose work is the TML's health fraction, and its
+  // health rises 26.67 a beat from 9635; ours made them silo helpers (no health) and the TML only regenerated.
+  const bool wantsRepair = c->maxHealth > c->health || c->unitStates.Has(US("Enhancing")) || shieldDamaged;
+  if (wantsRepair || c->unitStates.Has(US("SiloBuildingAmmo"))) {
     // 0x613a80: new CUnitRepairTask for any guard in REPAIR (the selection's test, 0x613110), with or without a
     // CAiBuilder (unit+0x554, made only for a blueprint with Economy.BuildableCategory or a REBUILDER, Unit ctor
     // 0x6a600f..0x6a60c2); the repair task asks for the builder only to aim it (0x5f99d5, 0x5f9b37). Seen: MP2 1972,
@@ -2741,7 +2934,7 @@ BuildTask* AssistTask(Sim& sim, Unit* U, Unit* c) {
     // 1978); ours started nothing and stood.
     if (!U->bpData) return nullptr;
     BuildTask* t = NewChild(sim, CommandType::Repair, "Repair");
-    InitRepair(sim, U, *t, c, c->unitStates.Has(US("SiloBuildingAmmo")) != 0);
+    InitRepair(sim, U, *t, c, !wantsRepair);
     return t;
   }
   return nullptr;
@@ -2788,6 +2981,37 @@ void CaptureCallback(Sim& sim, lua_State* L, Unit* u, BuildTask& t, bool start) 
   PushObject(L, T);
   sim.CallMethod(L, u, "OnFailedCapture", 1);
 }
+
+}  // namespace
+
+// CUnitCaptureTask::Receive 0x604fc0..0x6050e2 (read whole): the listener the ctor links into the unit's first command
+// (0x6040aa..0x604106), told by CUnitCommand::SetTarget 0x6e8820. DoCallback(0) (0x604fd0: the start undone, with the
+// OnFailed... scripts); the held entity becomes the command target's UNIT (CAiTarget::GetEntity 0x5e2ce0, also for a
+// blip target: from here on the task holds a unit); the focus is that unit, with OnAssignedFocusEntity when there is
+// one (0x60500e..0x605023); work progress 0 (0x605068); the request deleted (0x605070..0x60508f); progress and total
+// 0, state 0 (0x60509b..0x6050a1). Capturing is not cleared and the reserved cells are not freed. The caller wakes
+// the thread (0x6050a4..0x6050d9: counter 0, a suspended thread re-linked).
+void CaptureTaskCommandEvent(Sim& sim, Unit* u, BuildTask& t, const UnitCommand& c) {
+  lua_State* L = sim.L();
+  CaptureCallback(sim, L, u, t, false);
+  Entity* e = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
+  t.goalId = e && e->kind == Entity::Kind::Unit ? EntityRef(e) : 0;
+  t.targetViaBlip = false;
+  t.targetBlipRef = 0;
+  t.targetFakeId = 0;
+  u->focusId = t.goalId;
+  if (t.goalId) sim.CallMethod(L, u, "OnAssignedFocusEntity", 0);
+  u->workProgress = 0;
+  if (t.capRequest) {
+    t.capRequest->live = false;
+    t.capRequest.reset();
+  }
+  t.capProgress = 0;
+  t.capTotal = 0;
+  t.state = 0;
+}
+
+namespace {
 
 // capturer:GetCaptureCosts(target) -> time (seconds), energy, mass; false unless it gives three values
 bool CaptureCosts(Sim& sim, lua_State* L, Unit* u, Unit* T, float out[3]) {
@@ -2838,7 +3062,9 @@ int CaptureStep(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
   Unit* T = e && e->kind == Entity::Kind::Unit ? static_cast<Unit*>(e) : nullptr;
   // 0x604422..0x60445b (read): the capturable byte (attributes +0x69, vt+0x40) is asked only when the held entity is a
   // unit (vt+0x10); a player's order holds the army's recon BLIP of the unit, and a blip is asked nothing.
-  const bool heldAsUnit = T && !(t.targetViaBlip && !t.targetFakeId);
+  // State 1 swaps the blip for its unit (0x6047be..0x6047fc), so from state 2 on the held entity is a unit for
+  // every order (READ, not run: order audit D9.3; before, a blip order never asked "capturable").
+  const bool heldAsUnit = T && (t.state >= 2 || !(t.targetViaBlip && !t.targetFakeId));
   if (!e || (heldAsUnit && !ScriptBool(sim, T, "IsCapturable"))) {  // gone, or no longer capturable: over, as a success
     PushObject(L, u);
     sim.CallMethod(L, u, "OnStopCapture", 1);
@@ -2854,11 +3080,13 @@ int CaptureStep(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
   }
   const float dx = e->position.x - u->position.x, dz = e->position.z - u->position.z;
   const float gap = std::sqrt(dx * dx + dz * dz) - static_cast<float>(std::max(uf.sizeX, uf.sizeZ)) - tfp;
-  if (T && T->unitStates.Has(US("BeingCaptured")) && gap > 10.0f) return kTaskFailed;
+  // 0x6045a0..0x6045e4: asked only of a held UNIT, so a player's order on a unit that another engineer is already
+  // capturing walks up and joins from any distance (READ, not run: order audit D9.1; before, it failed at once)
+  if (heldAsUnit && T->unitStates.Has(US("BeingCaptured")) && gap > 10.0f) return kTaskFailed;
   switch (t.state) {
     case 0:  // within 5: stay; otherwise a move to a free spot beside the target
       t.state = 1;
-      if (gap > 5.0f && CanMove(u)) {
+      if (gap > 5.0f && MobileByBp(u)) {
         // 0x604663..0x6046be: the rect kept free is the target's skirt (Unit::GetSkirtRect 0x6a7600) only when the
         // task's CAiTarget holds a unit (vt+0x10); a target held through the army's recon blip (a player's order:
         // the interface only knows blips) gives the empty rect, so the spot may lie beside the target's footprint.
@@ -2889,8 +3117,9 @@ int CaptureStep(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
       return kCaptureAgain;
     case 1: {
       if (gap > 10.0f) return kTaskFailed;
-      if (!T || T->dead) return kTaskDone;
-      GroundFreeRect(sim, u);
+      if (!T || T->dead || T->destroyQueued) return kTaskDone;  // 0x60483d..0x60485e: dead or destroy queued
+      // (no FreeOgridRect in TaskTick: the cells reserved in state 0 (0x60473e) stay until the dtor 0x60523c =
+      // EndCapture. READ, not run: order audit D9.6; before, ours freed them here.)
       float hy = T->bpData ? T->bpData->sizeY * 0.5f : 0.0f;  // the arm aims at the target's bone -1 (0x6aa637: straight up)
       SetArmAimTarget(sim, u, Vec3{T->position.x, T->position.y + hy, T->position.z});
       u->unitStates.Insert(US("Capturing"));
@@ -2984,6 +3213,12 @@ int CaptureStep(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
 // 2370, engineer 7 arrives, is Capturing and the target BeingCaptured in the same beat (the request counted at 2371);
 // ours one beat apart
 int TickCapture(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
+  // a walk under way when the command's event set state 0 (CaptureTaskCommandEvent): the woken move task ends
+  // (its TaskTick returns -1 and its dtor aborts the move, as for a repair's walk: TickRepair)
+  if (t.moving && t.state == 0) {
+    t.moving = false;
+    EndWalk(u);
+  }
   if (t.moving) {  // the move child: the task runs again when it ends
     if (u->motion.hasGoal) return kTaskRunning;
     t.moving = false;
@@ -3056,7 +3291,7 @@ int TickSacrifice(Sim& sim, lua_State* L, Unit* u, BuildTask& t) {
         }
       }
       t.state = 1;
-      if (CanMove(u)) {
+      if (MobileByBp(u)) {
         const NamedFootprint& uf = Fp(u);
         float excl[4] = {0, 0, 0, 0};
         SkirtRect(G, excl);
@@ -3218,8 +3453,13 @@ BuildTask* StartGuardTask(Sim& sim, Unit* u, const UnitCommand& c) {
   // in the command stage. The first Guard ends (dtor: both Guards queued, speed-through on); the original makes the
   // second one's task, whose dtor (the second Guard, then BuildMobile) turns it off again (0 at 5417); ours took the
   // second Guard for one without a target and left it on.
+  // A blip-held order (an enemy's recon blip, as the player's orders name them) is the blip for CAiTarget: HasTarget
+  // 0x5e2a10 asks the blip, which lives on a few beats past its unit's death and is then gone; with it the target. Seen:
+  // FAF 3839 pro replay Seton's 3, 9940: army 6's spy plane 0x60001e reaches a Guard queued at 9085 on the blip
+  // 0x304000ea of a UEF sonar destroyed long before: the original's Guard goes the way of Stop (the next Move is the head
+  // at 9940); ours kept the order's place and guarded it.
   if (c.targetId && !(FindUnitAny(sim, c.targetId) && !FindUnitAny(sim, c.targetId)->dead) &&
-      (!c.hasPos || !c.targetViaBlip))
+      !(c.targetViaBlip && c.targetBlipRef && sim.FindEntity(c.targetBlipRef)))
     return nullptr;
   auto t = std::make_unique<BuildTask>();
   t->type = CommandType::Guard;
@@ -3284,12 +3524,15 @@ void RefreshGuardTasks(Sim& sim, UnitCommand& c) {
 // prologue's null test 0x5f939d..0x5f93a5), noMove = 0, state 0. The caller wakes the thread.
 void RepairTaskCommandEvent(Sim& sim, Unit* h, BuildTask& ch, const UnitCommand& c) {
   lua_State* L = sim.L();
-  if (ch.workId) {
-    if (Unit* w = FindUnitAny(sim, ch.workId)) w->unitStates.Erase(US("NoReclaim"));
+  // 0x5f9d65..0x5f9d77: all of it only when the task's weak link to its work target (+0x5c) still holds an entity;
+  // a work target freed since (its link emptied) gets no OnStopBuild here, and the helper stays started (see
+  // SetFocus). Seen: pro replay 4v4_setons_1 5418 (SetFocus above).
+  if (Unit* w = ch.workId ? FindUnitAny(sim, ch.workId) : nullptr) {
+    w->unitStates.Erase(US("NoReclaim"));
     h->workProgress = 0;
     if (ch.started) StopBuild(sim, L, h, ch, true);
-    ch.workId = 0;
   }
+  ch.workId = 0;
   Entity* e = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
   ch.goalId = e && e->kind == Entity::Kind::Unit ? EntityRef(e) : 0;
   ch.noMove = false;
@@ -3328,6 +3571,20 @@ void GuardRepairChildrenCommandEvent(Sim& sim, UnitCommand& c, Unit* self) {
       // same engineer 0x200028, building): the original's guard 0x200024 is out of Moving at 2938; ours walked on.
       const bool asleep = TaskThreadAsleepOnMove(h, &ch);
       MobileBuildCommandEvent(sim, h, ch, c);
+      gt->gdata->childFrom = 0;
+      if (asleep && Alive(h)) {
+        TaskWalkCommandEvent(sim, c, h);
+        sim.ResumeCommandThread(h);
+      }
+      continue;
+    }
+    if (ch.type == CommandType::Capture) {
+      // A guard's capture child (AssistTask) listens to the unit's first command as well, the Guard order (ctor
+      // 0x6040aa: unit+0x4b4's first command). Receive 0x604fc0 restarts it on that command's target, the guarded
+      // unit: own or allied, so its next tick ends it (TaskTick 0x604461..0x6044e3, result 2). Its walk (NewMoveTask
+      // 0x60477d with 0, 0, 0) is re-goaled by its own listener and ended by the wake, as the mobile build child's.
+      const bool asleep = TaskThreadAsleepOnMove(h, &ch);
+      CaptureTaskCommandEvent(sim, h, ch, c);
       gt->gdata->childFrom = 0;
       if (asleep && Alive(h)) {
         TaskWalkCommandEvent(sim, c, h);
@@ -3378,7 +3635,20 @@ int TickGuard(Sim& sim, lua_State* L, Unit* U, BuildTask& t) {
   if (g.child) {  // the child runs; when it ends the guard runs again in the same tick
     if (sim.tick() < g.childFrom) return kTaskRunning;
     BuildTask* c = g.child;
-    int r = TickBuildTask(sim, U, *c);
+    // A factory build the guard made from U's OWN queue (TryDispatchFactoryOrUpgradeFromGuardQueues 0x6127f0 ->
+    // CFactoryBuildTask::Create 0x5fad00 with the command, 0x612924..0x612929) holds that command by a weak link
+    // (+0x88 set, +0x8c), and its Execute 0x5fa790 ends at once (-1, 0x5fa7bd..0x5fa7d8 -> 0x5facba) when the command
+    // is gone: deleted at the Sync of the beat its last holder let go of it (Sim::commandsEmptied). Seen: FAF 3839 pro
+    // replay Seton's 3, 10619: the stream's DecreaseCommandCount takes army 3's naval factory 0x300050's own sub order
+    // 0x03000005 to 0 while its guard (it assists a factory) builds that sub (0x3000a3): the original's 0x3000a3 is gone
+    // and the factory no longer Building at 10621; ours built on.
+    int r;
+    if (g.ownCmdTaken && g.ownCmd.expired() && c->type == CommandType::BuildFactory) {
+      EndBuildTask(sim, U, *c, false);
+      r = kTaskFailed;
+    } else {
+      r = TickBuildTask(sim, U, *c);
+    }
     if (r == kTaskRunning) return kTaskRunning;
     if (g.childToGuard) g.result = r == kTaskDone ? 1 : 2;
     g.child = nullptr;
@@ -3429,6 +3699,7 @@ int TickGuard(Sim& sim, lua_State* L, Unit* U, BuildTask& t) {
     }
     g.ownCmd.reset();
   }
+  g.ownCmdTaken = false;
   g.result = 0;
   // (b) a changed U+0x4e0 (upgrade hand-over), 0x6142d3..0x614369: the Guard command, found in U's queue by its id
   // (FindCommandIndex 0x6edd30), is retargeted with CUnitCommandQueue::SetCommandTarget 0x6ee470: for an entity not
@@ -3508,6 +3779,7 @@ int TickGuard(Sim& sim, lua_State* L, Unit* U, BuildTask& t) {
       break;
     case 3: {
       if (Unit* P = FindPlatform(sim, U)) {
+        TransportResetReservation(P);  // 0x6145ac..0x6145be, before 0x614170
         GuardAbort(U);
         child = MakeRefuelTask(sim, U, P);
         toGuard = false;
@@ -3525,13 +3797,15 @@ int TickGuard(Sim& sim, lua_State* L, Unit* U, BuildTask& t) {
         break;
       }
       if (!g.engAssistFactory && !g.engAssistEngineer && !U->weapons.empty()) {
-        if (Unit* e = GuardBestEnemy(sim, U)) {
+        bool eBlip = false, ePast = false;
+        uint32_t eFake = 0;
+        if (Unit* e = GuardBestEnemy(sim, U, &eBlip, &ePast, &eFake)) {
           if (!IsZero(g.anchor)) {
             g.anchor = {};
             GroundFreeRect(sim, U);
           }
           GuardAbort(U);
-          child = MakeAttackTaskOn(sim, U, e);
+          child = MakeAttackTaskOn(sim, U, e, eBlip, ePast, eFake);
           t.state = 2;
           break;
         }
@@ -3553,6 +3827,14 @@ int TickGuard(Sim& sim, lua_State* L, Unit* U, BuildTask& t) {
       if (g.hasUnit && G && U->bpData && U->bpData->hasBuilder && Cat(sim, U, "RECLAIM") &&
           G->unitStates.Has(US("Reclaiming")) && G->focusId && sim.FindEntity(G->focusId)) {
         GuardAbort(U);
+        // CUnitGuardTask::IssueReclaimTaskForEntity 0x613a10 (from 0x614729) builds the reclaim task's CAiTarget with
+        // CAiTarget::UpdateTarget 0x5d55b0 (0x613a2c): type 1, the entity, then PickTargetPoint 0x5e28f0 (0x5d5618):
+        // one Unit::PickTargetPoint draw (0x6aaf94) for a unit with AI.TargetBones, none for a prop; then
+        // IssueReclaimTask 0x61ef60 with it. Seen: FAF 3840 pro replay 4v4_2, army 2's guard of the commander 0x200000,
+        // which reclaims its own TMD 0x200027 (uab4201) from 9543: the guard's reclaim of it opens the original's draws
+        // of 9544 (0x6aaf94 before the beat's first Lua draw); ours drew nothing, and the build drones 0x106 / 0x10a,
+        // circling by the draws, parted at 9544.
+        TargetPointDraw(sim, sim.FindEntity(G->focusId));
         child = NewChild(sim, CommandType::Reclaim, "Reclaim");
         child->goalId = G->focusId;
         ReclaimTaskAbortMove(U);  // (the reclaim task's ctor: a second AbortMove, as in the original)
@@ -3608,7 +3890,7 @@ void EndGuard(Sim& sim, Unit* U, BuildTask& t) {
   // (+0xb4 != +0xd0, 0x4f0a50). No goal test: an aircraft re-targets the point one second ahead. Seen (MP3 487):
   // Cybran build drones (POD) circling a finished mex; their guard ends and the original's targets jump to the
   // 1-s-ahead point while ours, without a goal, flew on to the old one.
-  if (U->motion.bp && U->motion.bp->mobile() && Moved(U)) MotionStop(U);
+  if (U->motion.bp && U->motion.bp->mobile() && MovedCommitted(sim, U)) MotionStop(U);
   AirSpeedThroughEvent(sim, U);
 }
 
@@ -3659,8 +3941,12 @@ BuildTask* StartBuildTask(Sim& sim, Unit* u, const UnitCommand& c) {
     case CommandType::OverCharge:
       return StartOverchargeTask(sim, u, c);
     case CommandType::Reclaim:
-      // (with or without a builder, as Repair: a unit with RULEUCC_Reclaim and no Economy.BuildableCategory reclaims too; the
-      // mod Reclaim Turret Aggressive's turrets are such units, and this order was dropped at once for them)
+      // DispatchTask's Reclaim case (0x609894 -> IssueReclaimTask 0x61ef60) asks only for a live entity, not for a
+      // builder: the task (ctor 0x61eb60) works without one, skipping the builder's SetAimTarget when unit+0x554 is
+      // null (0x61f5d9..0x61f5e1). A unit in RECLAIM with no BuildableCategory reclaims as any other. Seen: FAF 3840
+      // pro replay 4v4_3, 11474: army 4's player gives a Reclaim of the rock 0x2ff00035 to three Harbingers (ual0303:
+      // RECLAIM, BuildRate 5, no BuildableCategory); the original's 0x400077 / 0x400095 are Reclaiming at 11475; ours
+      // made no task and walked to the rock as an approach (Moving).
       if (!u->bpData) return nullptr;
       // (an order without a live entity, a place included, makes no task: IssueReclaimTask 0x61ef60; the
       // dispatcher pops it before this, StartHead)
@@ -3668,6 +3954,8 @@ BuildTask* StartBuildTask(Sim& sim, Unit* u, const UnitCommand& c) {
       t->order = "Reclaim";
       t->goalId = c.targetId;
       t->targetViaBlip = c.targetViaBlip;  // (its target link holds the order's blip until it is in range: TickPropReclaim)
+      t->targetFakeId = c.targetFakeId;
+      t->targetBlipRef = c.targetBlipRef;  // (the blip itself, which outlives its unit: HeldReclaimTarget)
       ReclaimTaskAbortMove(u);  // (the reclaim task's ctor: DispatchTask 0x60989c -> IssueReclaimTask 0x61ef60)
       break;
     case CommandType::Capture:  // DispatchTask 0x6098a9 -> CUnitCaptureTask::Create; the ctor takes the focus
@@ -3768,6 +4056,15 @@ int TickBuildTask(Sim& sim, Unit* u, BuildTask& t) {
     EndBuildTask(sim, u, t, r == kTaskDone);
   }
   return r;
+}
+
+int TaskChildren(const BuildTask& t, BuildTask** out) {
+  int n = 0;
+  if (t.sub) out[n++] = t.sub;
+  if (t.gdata && t.gdata->child) out[n++] = t.gdata->child;
+  if (const BuildTask* c = PatrolChildTask(t)) out[n++] = const_cast<BuildTask*>(c);
+  n += TransportTaskChildren(t, out + n);
+  return n;
 }
 
 void EndBuildTask(Sim& sim, Unit* u, BuildTask& t, bool success) {
@@ -3930,7 +4227,13 @@ void EndBuildTask(Sim& sim, Unit* u, BuildTask& t, bool success) {
       }
       if (Unit* w = FindUnitAny(sim, t.workId)) w->unitStates.Erase(US("NoReclaim"));
     }
-    if (t.started && Alive(u)) StopBuild(sim, L, u, t, true);
+    // OnStopBuild (CBuildTaskHelper::OnStopBuild 0x5f5a20) asks the builder's IsDead only (0x5f5a36): a repairer whose
+    // Destroy is queued in this beat (reclaimed: Unit.OnReclaimed -> Destroy; IsDead is set only by the drain) still
+    // gets it, and FAF's OnStopRepair turns its consumption off, handing the unused grant back to the army. Seen: FAF
+    // 3840 pro replay 6v6_1, 9167: army 2's engineer 0x100067, repairing (guard) with seven others, is reclaimed by the
+    // Hive 0x10007e before the repairs end in the same beat: the original's army income of 9168 has eight refunds
+    // (8 x 3.10625 E, 0.1278 M), ours seven; the overflow of the full army 2 then reached its allies short.
+    if (t.started && u && !u->dead) StopBuild(sim, L, u, t, true);
   } else {
     // CFactoryBuildTask's dtor 0x5fa010: Busy and Building off, the work progress back to 0, THEN OnStopBuild.
     // (A factory stopped half way through a unit kept its last progress here: the work bar stayed under it.)
@@ -4168,6 +4471,17 @@ bool TaskThreadAsleepOnMove(const Unit* u, const BuildTask* from) {
     // again (clear, the transport last in the message): the original runs the cargo's new call tasks before the
     // transport's new load task at 4339 (they find it not yet loading and wait 10 beats: WaitingForTransport at
     // 4350); ours had not re-linked the transport, ran its new task first, and the cargo walked from 4341.
+    // A pod's assist work (CUnitPodAssist's repair / reclaim task, TryIssueFocusedAssistTask 0x61de50, PodStartWork)
+    // is pushed on the pod's own thread above the pod task, so its walking child suspends that thread as any task's
+    // does, and a clear of the pod's queue re-links it (OnEvent 0x599030: +0x18 set). Ours looked at the pod task's
+    // own moves only. Seen: 6v6_2 (FAF 3840) 11134, Lua clears army 11's UEF drones 0xb00043 (its reclaim walking
+    // since 11115) and then 0xb0004c (its reclaim ended that beat; the pod task waits two beats); their new
+    // AssistCommander tasks take the commander's pod bones at 11135 in thread order: the original gives 0xb0004c the
+    // first free bone and 0xb00043 the second (0xb00043 re-linked to the end); ours ran 0xb00043 first.
+    if (const BuildTask* w = PodWorkTask(t)) {
+      t = w;
+      continue;
+    }
     if (t->tdata) return TransportTaskAsleepOnMove(t);
     if (t->sub) {
       t = t->sub;
@@ -4203,6 +4517,21 @@ void ClearFactoryCommandQueue(Unit* f) {  // vf+0x38: RemoveUnit from the back u
     f->factoryCommands.pop_back();
     ReleaseCommand(f, *c);
   }
+}
+// CAiBuilderImpl::RemoveFactoryCommand 0x59f580 (vf+0x34: CUnitCommand::RemoveUnit 0x6e8c20), after ContainsCommand
+// 0x59f500 (vf+0x2c): what Sim::RemoveCommandFromQueue 0x749970 asks of the unit's builder when the unit's own queue
+// does not hold the command (a player takes one order out of a factory's rally queue). False if it is not there.
+// (An emptied queue gets the initial rally back at the end of the factory's MotionTick, ValidateFactoryCommandQueue.)
+bool RemoveFactoryCommand(Unit* f, UnitCommand& c) {
+  auto& q = f->factoryCommands;
+  for (size_t i = 0; i < q.size(); ++i) {
+    if (q[i].get() != &c) continue;
+    std::shared_ptr<UnitCommand> keep = q[i];
+    q.erase(q.begin() + static_cast<long>(i));
+    ReleaseCommand(f, c);
+    return true;
+  }
+  return false;
 }
 // UNIT_IssueFactoryCommand 0x6f14d0: one command (flag +0x142) appended to every factory's rally queue.
 std::shared_ptr<UnitCommand> IssueFactoryCommand(Sim& sim, const std::vector<Unit*>& units, CommandType type,
@@ -4408,6 +4737,14 @@ std::vector<Unit*> Overlapping(Sim& sim, Unit* u) {
 // The Unit ctor for a complete immobile unit (0x6a646d) and Unit::Materialize at completion (0x6aa272): for each unit
 // it touches, u:OnAdjacentTo(o, u), then o:OnAdjacentTo(u, u) (the third argument is the unit that caused it).
 void AdjacencyGained(Sim& sim, lua_State* L, Unit* u) {
+  // OverlapsWith 0x62d2b0 asks IsDead (vt+0x28) of BOTH units first (0x62d2c7..0x62d2e3: either dead, no overlap), so a
+  // unit that is finished while dead touches nothing (the other's test is Overlapping's). Unit::Kill's own collect
+  // (0x6a81fe) runs before its unit is marked dead; ours marks it first, so the test is here, not in OverlapsWith.
+  // Seen: 6v6_3 (FAF 3840) 6310, army 6's mass storage 0x50008d, killed at 6307 while being built and repaired on to
+  // 100 % on the dead shell: the original calls no OnAdjacentTo (watch v53: its AdjacentUnits stays nil, the
+  // extractor 0x50001b keeps one neighbour), ours paired it with the extractor, whose mass income rose 12.5 % (6311)
+  // and whose new beam made a Lua Random the original does not.
+  if (u->dead) return;
   for (Unit* o : Overlapping(sim, u)) {
     PushObject(L, o);
     PushObject(L, u);
@@ -4702,14 +5039,44 @@ void SetAttachedState(Unit* u) {
 void NotifyAttached(Sim& sim, Unit* u) {
   if (u->motion.air) AirNotifyAttached(sim, u);
 }
+// The entity an entity hangs on (a unit's parentId, any other entity's attachParent): the original's weak link +0x18c
+Entity* AttachParentOf(Sim& sim, const Entity* e) {
+  const uint32_t r = e->kind == Entity::Kind::Unit ? static_cast<const Unit*>(e)->parentId : e->attachParent;
+  return r ? sim.FindEntity(r) : nullptr;
+}
+// Entity::AttachTo 0x679550 refuses (returns false, nothing changed) when the child already hangs on something
+// (0x679554..0x67956d: its +0x18c link holds an entity), when the new parent or anything the parent hangs on is the
+// child itself (0x679585..0x679598), or when the child is already in the parent's attached list (0x67959c..0x6795b9,
+// vt+0x58). cfunc_EntityAttachBoneToL 0x68c090 (0x68c1fe: the child's vt+0x5c, Unit::AttachTo 0x6ab410 for a unit,
+// which calls 0x679550 first and stops at a false, 0x6ab418..0x6ab41f) and cfunc_EntityAttachToL 0x68be10 then raise
+// "Failed to attach entity %s to %s on bone %d" (0xe27f40; the child's and the parent's +0x6c names and the parent's
+// resolved bone, 0x68c23a..0x68c282 / 0x68bfdc). Seen (m_aeoland2, beat 4013): the antares mod's lta3002 has a second
+// tractor weapon grab the air target ura0107 that its first already hangs on its muzzle
+// (hawkeyeweapons.lua(140) TractorThread, target:AttachBoneTo(-1, self.unit, muzzle)); the original logs the error and
+// the thread ends there, ours moved the target to the second muzzle and went on (weapon 2's aim headings from 4015).
+bool AttachRefused(Sim& sim, Entity* child, Entity* parent) {
+  if (AttachParentOf(sim, child)) return true;
+  for (Entity* a = parent; a; a = AttachParentOf(sim, a))
+    if (a == child) return true;
+  return false;
+}
+int AttachFailed(lua_State* L, Entity* child, Entity* parent, int bone) {
+  auto name = [](const Entity* e) { return e->blueprint ? e->blueprint->id.c_str() : ""; };
+  // (LuaState::Error 0x90c1d0: lua_pushvfstring 0x90ce50 and lua_error 0x90d6c0, no luaL_where: the text carries no
+  // script line, as the original's log shows it)
+  lua_pushfstring(L, "Failed to attach entity %s to %s on bone %d", name(child), name(parent), bone);
+  return lua_error(L);
+}
 // entity:AttachBoneTo(selfBone, parent, parentBone)
 int l_AttachBoneTo(lua_State* L) {
   Unit* u = ToObject<Unit>(L, 1);
   Entity* parent = ToObject<Entity>(L, 3);
+  if (Entity* child = ToObject<Entity>(L, 1); child && parent && AttachRefused(*S(L), child, parent))
+    return AttachFailed(L, child, parent, BoneIndex(L, parent, 4));
   if (!u && parent && AttachPlainEntity(*S(L), ToObject<Entity>(L, 1), parent, BoneIndex(L, parent, 4))) return 0;
   if (!u || !parent) return 0;
   if (u->parentId != EntityRef(parent)) u->attachSeq = S(L)->NextAttachSeq();  // (the views' child order)
-  u->parentId = EntityRef(parent);
+  S(L)->SetParentId(u, EntityRef(parent));
   u->attachOffset = {};  // (a new attach info: no relative offset until SetParentOffset)
   u->ownBone = BoneIndex(L, u, 2);
   u->parentBone = BoneIndex(L, parent, 4);
@@ -4740,10 +5107,12 @@ int l_AttachBoneTo(lua_State* L) {
 int l_AttachTo(lua_State* L) {  // entity:AttachTo(parent, bone)
   Unit* u = ToObject<Unit>(L, 1);
   Entity* parent = ToObject<Entity>(L, 2);
+  if (Entity* child = ToObject<Entity>(L, 1); child && parent && AttachRefused(*S(L), child, parent))
+    return AttachFailed(L, child, parent, BoneIndex(L, parent, 3));  // (0x68bfdc: the same refusal, see above)
   if (!u && parent && AttachPlainEntity(*S(L), ToObject<Entity>(L, 1), parent, BoneIndex(L, parent, 3))) return 0;
   if (!u || !parent) return 0;
   if (u->parentId != EntityRef(parent)) u->attachSeq = S(L)->NextAttachSeq();  // (the views' child order)
-  u->parentId = EntityRef(parent);
+  S(L)->SetParentId(u, EntityRef(parent));
   u->attachOffset = {};  // (a new attach info: no relative offset until SetParentOffset)
   // Entity:AttachTo 0x68be10 is AttachBoneTo with the entity's own bone 0 (0x68bf14: push 0), not -1: the unit is
   // placed so that ITS bone 0 lies on the parent's bone. Seen: an aircraft a carrier builds while it sails
@@ -4776,7 +5145,7 @@ void Detach(Sim& sim, Unit* u) {
     if (u->motion.air) AirSetTargetNow(sim, u, t, 0);
     else u->motion.motionTarget = t;  // (the same SetTarget for a land, hover or naval unit's motion)
   }
-  u->parentId = 0;
+  sim.SetParentId(u, 0);
   u->unitStates.Erase(US("Attached"));
   // NotifyDetached's motion+0x90 asks for a snap only where the motion step reads it: CalcMoveLand (0x6c31b7) and
   // CalcMoveHover. CalcMoveWater 0x6c3480 (any other layer, no hover) sets the unit on the water only when it moved,
@@ -4896,6 +5265,14 @@ int l_IssueMoveOffFactory(lua_State* L) {
   auto units = UnitList(L, 1);
   CheckScriptTarget(L, 2);  // SCR_GetTarget 0x6eef60, after the unit list (0x6f2ae6)
   Vec3 p;
+  // 0x6f2b57: IsValid_Vector3f (no NaN) and an SSTI type != 0 (no nil target), else luaL_error (0xe2ed50) - reached
+  // only when FilterByCommandCap 0x6eecf0 (RULEUCC_Move, 0x6f2a73; immobile factories left out) kept a unit
+  // (0x6f2ac4); the same test as IssueMove's (commands.cpp InvalidTargetPointError)
+  if (!ToObject<Entity>(L, 2) &&
+      !(PosArg(L, 2, &p) && !std::isnan(p.x) && !std::isnan(p.y) && !std::isnan(p.z)) &&
+      std::any_of(units.begin(), units.end(),
+                  [&](const Unit* u) { return (LiveCommandCaps(L, u) & 0x1u) && !IsImmobileFactory(*S(L), u); }))
+    return luaL_error(L, "IssueMoveOffFactory: Passed in an invalid target point.");
   if (!PosArg(L, 2, &p)) return 0;
   Sim* sim = S(L);
   auto c = std::make_shared<UnitCommand>();
@@ -4904,6 +5281,12 @@ int l_IssueMoveOffFactory(lua_State* L) {
   c->hasPos = true;
   c->factoryIssued = true;  // IssueMoveOffFactory 0x6f29d0 = IssueMove (append) + cmd+0x142
   for (Unit* u : units) {
+    // The order goes to the units FilterByCommandCap 0x6eecf0 kept (0x6f2a80, RULEUCC_Move; IssueToUnits 0x6f12c0 is
+    // handed that set): a unit without the Move cap is left out (0x6eed20), and so is an immobile factory (a builder
+    // that is a factory and not mobile, 0x6eed3d..0x6eed68). Until 2026-11-17 the test stood only before the error
+    // above and every unit of the list took the Move. Seen: MP1 4601, a factory's upgrade cancelled (0x700076): with
+    // OnStopBuild handed the upgrade (StopBuild), FAF's roll-off gave that factory shell a Move the original's never has.
+    if (!(LiveCommandCaps(L, u) & 0x1u) || IsImmobileFactory(*sim, u)) continue;
     if (c->units.count(u)) continue;
     if (c->units.empty()) {  // (made for the first unit that takes it, as IssueToUnits 0x6f12c0)
       AssignEngineCommandId(*sim, c);
@@ -5036,6 +5419,8 @@ struct SiloState : public ScriptObject {
   std::shared_ptr<EconRequest> request;
 };
 
+bool HasSiloBuilder(Sim& sim, const Unit* u) { return Cat(sim, u, "SILO"); }
+
 namespace {
 
 float FieldNum(lua_State* L, int t, const char* k, float def) {
@@ -5058,7 +5443,9 @@ SiloState* GetSilo(Sim& sim, Unit* u) {
   lua_State* L = sim.L();
   auto s = std::make_unique<SiloState>();
   int top = lua_gettop(L);
-  for (size_t i = 0; i < u->weapons.size(); ++i) {
+  // (a unit with no silo builder keeps a record with no weapon of either kind: it builds and stores nothing)
+  const size_t nw = HasSiloBuilder(sim, u) ? u->weapons.size() : 0;
+  for (size_t i = 0; i < nw; ++i) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, u->weapons[i]->bpRef);
     int w = lua_gettop(L);
     if (lua_istable(L, w) && FieldBool(L, w, "CountedProjectile")) {
@@ -5107,7 +5494,6 @@ bool SiloAddBuild(Sim& sim, Unit* u, int kind) {
   int pending = 0;
   for (int k : s->queue)
     if (k == kind) ++pending;
-  if (s->stage != 0 && s->kind == kind) ++pending;
   if (u->siloAmmo[kind] + pending >= s->maxStore[kind]) return false;
   s->queue.push_back(kind);
   return true;
@@ -5164,6 +5550,7 @@ bool SiloQueueAmmo(Sim& sim, Unit* u, int kind) { return SiloAddBuild(sim, u, ki
 
 void SiloNumbers(Sim& sim, const Unit* u, int building[2], int room[2]) {
   building[0] = building[1] = room[0] = room[1] = 0;
+  if (!HasSiloBuilder(sim, u)) return;
   if (const SiloState* s = u->silo) {
     for (int kind : s->queue)
       if (kind == 0 || kind == 1) ++building[kind];
@@ -5250,7 +5637,9 @@ void SiloTick(Sim& sim, Unit* u) {
       s->ticksTotal = std::max(1, static_cast<int>(ticks));
       s->ticksLeft = s->ticksTotal;
       s->ticks = ticks;
-      s->progress = 0;
+      // (silo+0x48, the beats done, is NOT zeroed here: 0x5cf2bd..0x5cf41c leaves it. It is zero from the
+      // construction, from state 3 and from SiloStopBuild, or it holds what FAF's GiveNukeSiloAmmo(n, true) set:
+      // a missile build that restarts with its progress kept)
       s->perTick[kEnergy] = ticks > 0 ? be * eAdj / ticks : 0;
       s->perTick[kMass] = ticks > 0 ? bm * mAdj / ticks : 0;
       if (s->request) s->request->live = false;
@@ -5288,10 +5677,10 @@ void SiloTick(Sim& sim, Unit* u) {
       return;
     }
     case 3: {
-      if (s->request) {
-        s->request->live = false;
-        s->request.reset();
-      }
+      // (The economy request stays alive: state 3 0x5cf4dd..0x5cf57c does not touch silo+0x2c, the next build's
+      // state 1 replaces it, 0x5cf3af..0x5cf3bc. So the beats between two missiles still take the request's share
+      // of the army's income. Order audit D1.11, CONFIRMED by the original 2026-11-10 with the scene d1_11: a
+      // launcher's army fed 10 energy a beat holds 8, 18, 28 after the missile, where ours gave 10, 20, 30.)
       u->consumptionShown[0] = u->consumptionShown[1] = 0;
       u->unitStates.Erase(US("SiloBuildingAmmo"));
       u->workProgress = 0;
@@ -5300,6 +5689,7 @@ void SiloTick(Sim& sim, Unit* u) {
       CallWeaponMethod(sim, L, u, "OnNukeArmed", wi);
       ++u->siloAmmo[s->kind];
       if (!s->queue.empty()) s->queue.pop_front();
+      s->progress = 0;  // 0x5cf579
       s->stage = 0;
       return;
     }
@@ -5310,34 +5700,63 @@ namespace {
 
 template <int Kind>
 int l_GetSiloAmmo(lua_State* L) {
-  lua_pushnumber(L, CheckObject<Unit>(L, 1)->siloAmmo[Kind]);
+  // 0x6cf47c / 0x6cf06c: no silo builder (unit +0x558) -> 0 (0x6cf4a6 fldz)
+  Unit* u = CheckObject<Unit>(L, 1);
+  lua_pushnumber(L, HasSiloBuilder(*S(L), u) ? u->siloAmmo[Kind] : 0);
   return 1;
 }
 template <int Kind>
 int l_GiveSiloAmmo(lua_State* L) {
   Unit* u = CheckObject<Unit>(L, 1);
-  u->siloAmmo[Kind] += static_cast<int>(luaL_checknumber(L, 2));
-  if (u->silo && u->silo->maxStore[Kind] > 0) u->siloAmmo[Kind] = std::min(u->siloAmmo[Kind], u->silo->maxStore[Kind]);
+  const int n = static_cast<int>(luaL_checknumber(L, 2));  // (truncated: 0x41b520 -> _ftol)
+  // FAF's patch of Unit:GiveNukeSiloAmmo (0x6ced74 -> 0x128eac5, 0x6cedf1 -> 0x128eaeb): called with three
+  // arguments it sets the beats done of the missile in work (silo+0x48 = n), whatever the silo's stage and
+  // kind, and stores nothing; a unit without a silo: nothing at all. FAF's Unit.lua GiveNukeSiloBlocks uses it
+  // to keep a missile's progress when an adjacent structure is finished or lost in mid-build, and when a silo
+  // changes its army. (READ, not run: order audit D1.8.)
+  if (Kind == 1 && lua_gettop(L) == 3) {
+    if (HasSiloBuilder(*S(L), u)) GetSilo(*S(L), u)->progress = static_cast<float>(n);
+    return 0;
+  }
+  // 0x6cedf6 / 0x6cf201: the silo's AdjustStorageCount(kind, n) = `stored += n`, with no clamp at the store's
+  // size; a unit without a silo builder (0x6cf1dd / 0x6cedcd: unit +0x558 null, a unit outside the category SILO):
+  // nothing. Seen (weapons range m_aeoair1, Antares uaow1102, whose CruiseMissile is a counted weapon on a unit with
+  // no SILO): the scene's GiveTacticalSiloAmmo(2) left the original's store at 0, so FAF's RackSalvoFiringState
+  // (DefaultProjectileWeapon.lua 1090: GetTacticalSiloAmmoCount() > 0) never made a missile; ours had kept a silo
+  // for any unit with a counted weapon and fired two at 203 / 205. (Before: order audit D1.12, no clamp.)
+  if (!HasSiloBuilder(*S(L), u)) return 0;
+  u->siloAmmo[Kind] += n;
   return 0;
 }
 template <int Kind>
 int l_RemoveSiloAmmo(lua_State* L) {
   Unit* u = CheckObject<Unit>(L, 1);
-  u->siloAmmo[Kind] = std::max(0, u->siloAmmo[Kind] - static_cast<int>(luaL_checknumber(L, 2)));
+  const int n = static_cast<int>(luaL_checknumber(L, 2));
+  // 0x6cef41: AdjustStorageCount(kind, -n), with no floor at 0; a unit without a silo builder (0x6cf32d /
+  // 0x6cef1d): nothing (order audit D1.12; before, ours stopped at 0)
+  if (!HasSiloBuilder(*S(L), u)) return 0;
+  u->siloAmmo[Kind] -= n;
   return 0;
 }
 int l_StopSiloBuild(lua_State* L) {
   Unit* u = CheckObject<Unit>(L, 1);
-  if (u->silo) {
-    u->silo->queue.clear();
-    if (u->silo->stage == 2) {
-      if (u->silo->request) {
-        u->silo->request->live = false;
-        u->silo->request.reset();
-      }
-      u->unitStates.Erase(US("SiloBuildingAmmo"));
-      u->silo->stage = 0;
+  if (SiloState* s = u->silo) {
+    // SiloStopBuild 0x5cf130..0x5cf1d7 (silo vt+0x2c), in its order (READ, not run: order audit D1.9): auto mode
+    // goes off with the script's OnAutoModeOff; in stage 1 or 2 the consumption shown is zeroed; the state, the
+    // work progress, the stage (whatever it was: a missile done in stage 3 and not yet stored is dropped), the
+    // build list and the beats done are cleared. (Before, a stop in stage 1 left stage 1 with an empty list,
+    // and the next beat read the empty list's front.)
+    if (u->autoMode) {
+      u->autoMode = false;  // Unit::SetAutoMode(false) 0x6a73a0
+      S(L)->CallMethod(L, u, "OnAutoModeOff", 0);
     }
+    if (s->stage == 1 || s->stage == 2) u->consumptionShown[0] = u->consumptionShown[1] = 0;
+    u->unitStates.Erase(US("SiloBuildingAmmo"));
+    u->workProgress = 0;
+    s->stage = 0;
+    s->queue.clear();
+    s->progress = 0;
+    // (the economy request is left as it is, SiloStopBuild 0x5cf130 does not touch silo+0x2c: order audit D1.11)
   }
   return 0;
 }

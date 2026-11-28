@@ -40,6 +40,10 @@ enum class CommandType : int {
 
 // (enable_shared_from_this: the command database keeps an emptied command until the Sync, Sim::commandsEmptied, and a
 // coordinated order points at its partners weakly)
+uint64_t NextCommandCreateSeq();  // (commands.cpp)
+// CUnitCommandQueue::AddCommandToQueue 0x6edd80: append c to u's queue, a Patrol / FormPatrol by the patrol rule
+struct UnitCommand;
+void AppendCommandToQueue(Unit* u, const std::shared_ptr<UnitCommand>& c);
 struct UnitCommand : std::enable_shared_from_this<UnitCommand> {
   int targetPoint = -1;  // CAiTarget bone pick of an entity target (index into AI.TargetBones; -1 none)
   // the order named the army's recon BLIP of an enemy unit (a player's order: the interface only knows blips),
@@ -88,6 +92,21 @@ struct UnitCommand : std::enable_shared_from_this<UnitCommand> {
   // (0x5f2ae7) made while the command heads the unit's queue.
   std::vector<std::weak_ptr<UnitCommand>> coordinatedWith;
   bool coordinationStarted = false;
+  // cmd+0x13c: the command database's creation number (sim+0x98c, taken in the ctor 0x6e81b0 by every command made
+  // through AddIssueData). Only its order matters (AppendCommandToQueue's patrol rule), so a process-wide counter
+  // serves: every command of one sim is made on that sim's thread, in the sim's order.
+  uint64_t createSeq = NextCommandCreateSeq();
+  // The command's listeners that are a transport's move task (a ferry's leg, the landing move of an unload: sim/
+  // transport.cpp LinkMoveListener), in the order they linked: CUnitMoveTask's ctor puts its listener node at the
+  // TAIL of the command's list (0x61827f..0x6182ac: node.prev = head.prev, node.next = head), and the broadcast
+  // 0x6e94a0 calls the nodes from head.next on, so the oldest link hears a SetCommandTarget first. Entries whose move
+  // has ended stay until the unit links again (it then goes to the tail); RetargetUnloadMoves asks each entry whether
+  // its move still links this command.
+  struct MoveLink {
+    uint32_t unitRef = 0;           // EntityRef of the transport
+    std::weak_ptr<void> data;       // its TransportTaskData (the ferry task's for a leg, the unload's for a landing)
+  };
+  std::vector<MoveLink> moveLinks;
 };
 
 // CUnitCommand::IsCoordinating 0x5f24e0: the coordination list is not empty (dead partners count).
@@ -187,6 +206,8 @@ void RetargetMoveTasks(Sim& sim, UnitCommand& c);
 // CUnitPatrolTask's listener 0x61c3e0 (and its reclaim child's 0x620160) for a retargeted patrol command
 void RetargetPatrolTasks(Sim& sim, UnitCommand& c);
 void RetargetMobileBuildTasks(Sim& sim, UnitCommand& c);
+// CUnitCaptureTask's listener 0x604fc0 for a retargeted Capture command (sim/build.cpp CaptureTaskCommandEvent)
+void RetargetCaptureTasks(Sim& sim, UnitCommand& c);
 // CUnitAttackTargetTask's command listener 0x5f4000 for a retargeted command: the running attack tasks of the units
 // it heads, in unit id order (sim/combat.cpp AttackTaskCommandEvent)
 void RetargetAttackTasks(Sim& sim, UnitCommand& c);

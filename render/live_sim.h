@@ -34,6 +34,18 @@ class LiveSim {
     std::string session;    // a game configuration to start as a new game (what a lobby hands over at
                             // Launch: a Lua file holding `GameConfig = { ... }`)
     std::string modUids;    // a text file with one mod uid per line (empty: a session's own GameMods)
+    // [streamplay] With `session`: the orders of a game that was played from it (the interface host's --replay-out
+    // record: <name>.stream beside its .session.lua and .seed), played back as the engine's own --stream does; and
+    // the folders of the engine's own mods a session names by its location (the engine's --our-mods: e.g. the M28
+    // variant at /mods/m28-variant), mounted where the init file did not (else beside the program, or one up).
+    std::string stream;
+    std::vector<std::string> ourMods;
+    // [menumount] (the interface's request 49 R4: its menu flight's battle in the viewer) more folders mounted into the
+    // simulation's files, each "<folder>=<place>" (e.g. the interface's data at /moho64ui, where a session's scenario
+    // may lie); and the map folder whose own blueprints the rules load (PreGameData.CurrentMapDir), where the session's
+    // scenario file lies elsewhere than its map (empty: the scenario file's folder, as a lobby sets it).
+    std::vector<std::string> mounts;
+    std::string mapDir;
     uint32_t seed = 0;      // a new game's random seed; 0: taken from the clock
     std::vector<std::string> maps;  // more folders of map folders, mounted at /maps beside what the init file mounts
     // For tests of a new game: at this beat the army's first unit (its commander) destroys itself at once,
@@ -90,6 +102,11 @@ class LiveSim {
   // The frame at a moment given in ticks, blended between the two beats around it (clamped to the
   // beats kept). False while there is no beat yet.
   bool FrameAt(double tick, Frame* out);
+  // (shell curve) false: shells, beams and entities between beats as they were drawn before (SimFrames::shellBlend).
+  void SetShellBlend(bool on) { frames_.shellBlend = on; }
+  void SetShellStart(bool on) { frames_.shellStart = on; }  // [shellstart] (SimFrames::shellStart)
+  // (far step) how far a unit may go in a beat and still be drawn on the way (SimFrames::farStep); 0: any distance.
+  void SetFarStep(float units) { frames_.farStep = units; }
   // The effect events of the beats computed since the last call, in order (each says its beat).
   void TakeEffectEvents(std::vector<FrameEffectEvent>* out);
   void TakePropEvents(std::vector<FramePropEvent>* out) { frames_.TakePropEvents(out); }

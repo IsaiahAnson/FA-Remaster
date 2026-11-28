@@ -11,6 +11,7 @@
 #pragma once
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -62,12 +63,19 @@ struct Formation {
   int largest = 0;              // largest footprint
   std::vector<FormGroup> groups[2];  // [0] non-air, [1] air
   std::map<uint32_t, std::pair<float, float>> adjusted;  // per entity id: adjusted position cache
+  std::map<uint32_t, std::pair<float, float>> raw;       // per entity id: raw position cache (F+0x2bc), cleared with it
   struct Reservation {
     float x, z;
     int size, layer;
   };
   std::vector<Reservation> reservations;
   uint32_t rebuilds = 0;        // FormationUpdated broadcasts
+  // The members whose CUnitFormAndMoveTask has heard "your group is at goal" (its latch +0x64, set by the listener
+  // 0x619770 on the event 1 that Update raises at 0x59bd19); cleared when such a task is made (FormationTaskStarted)
+  std::set<uint32_t> heard;
+  // The tasks that listener woke in this update (their threads go to the command run list's end), resumed after the
+  // update in the registry's order (FormationsTick / FormationsTickParallel: the update may run on the pool)
+  std::vector<Unit*> woken;
   bool released = false;
 };
 
@@ -89,8 +97,14 @@ bool FormationAdjustedOfForm(UnitCommand& c, Unit* u, float* x, float* z);
 bool FormationGoalOfForm(UnitCommand& c, Unit* u, Vec3* out);
 // u's group has reached the goal (FormationAtGoal + IsInFormation(u)).
 bool FormationGroupAtGoal(Sim& sim, UnitCommand& c, Unit* u);
+// The member's form-and-move task heard its group at goal (latch +0x64); FormationTaskStarted clears it (the task's ctor)
+bool FormationHeardAtGoal(UnitCommand& c, Unit* u);
+void FormationTaskStarted(UnitCommand& c, Unit* u);
 // Per tick: the formation DB update (beat step 11).
 void FormationsTick(Sim& sim);
+// The same step in parallel order, with the moves of every unit to its committed transform and back (Sim::AdvanceBeat's
+// serial block) and the formations' updates on the worker pool: the same game at any thread count.
+void FormationsTickParallel(Sim& sim);
 // Unit::UpdateInfoCache 0x6a9810 (before the unit's motion): formation fields and the speed cap.
 void UpdateInfoCache(Sim& sim, Unit* u);
 // u's current formation (Unit::GetFormation), or null.

@@ -11,6 +11,7 @@
 #include "lighting.h"
 #include "models.h"
 #include "scmap.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -172,6 +173,8 @@ float3 SpraySmallLights(float3 p) {
           float map = lightData[uint(lightGridSize.z) + which * 4 + 3].x;
           [branch] if (map > -0.5 && reaches > 0) reaches *= LampShadow(p, l, uint(map));
           fade = (1 - far2) * (1 - far2) / (1 + 1.5 * far2) * reaches + fade * colour.w * saturate(1 - far2 * 25);
+        } else {
+          fade *= LightShadeHulls(beam, p);  // [lightshade] (a larger light behind a ridge: the ground's shadow, lights.h)
         }
         sum += colour.rgb * fade;
       }
@@ -380,6 +383,7 @@ float Surf::Offset(float x, float z) {
 }
 
 float Surf::Strength(float n, float x, float z) {
+  n -= 1000 * std::floor(n / 1000);  // (which crest of the thousand: the shader's SurfCrest)
   const float s = 0.5f + 0.5f * std::sin(n * 0.897f + x * 0.013f + z * 0.009f);
   const float t = 0.5f + 0.5f * std::sin(n * 2.31f - x * 0.029f + z * 0.041f + 2.0f);
   // [coast] times the stretch's own size of wave n
@@ -671,6 +675,8 @@ void Surf::Begin(float time, bool on, bool side, float rough, const float wind[2
   // [groundfix] the field on a thread of its own, the frames going on; taken in when it is done, the surf fading in over a
   // second from then (at once when it was there from the surf's first frame)
   if (!tried_) StartField();
+  if (waitField && !field_ && worker_.joinable())  // [surfwait] (surf.h)
+    while (!workDone_) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   if (!field_ && TakeField()) fade_ = fieldWaited > 0 ? 0.0f : 1.0f;
   if (!field_ && worker_.joinable()) ++fieldWaited;
   if (lastTime_ >= 0 && time < lastTime_ - 1) puffs_.clear();  // (the clock went back: a run started over)
@@ -707,7 +713,8 @@ void Surf::Constants(float area[4], float look[4], float look2[4], float look3[4
   look2[3] = strength * fade_;
   look3[0] = static_cast<float>(view);
   look3[1] = WetShare();  // [shore] (the beach's wetness: read by the water's pass with World::waterDetail alone)
-  look3[2] = look3[3] = 0;
+  look3[2] = std::max(outsideLap, 0.0f);  // [surshore]
+  look3[3] = 0;
 }
 
 const Surf::Kind& Surf::KindOf(const std::string& blueprint) {

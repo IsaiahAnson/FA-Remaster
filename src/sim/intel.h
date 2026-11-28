@@ -53,12 +53,17 @@ void InitIntelGrids(Sim& sim, lua_State* L);
 void CreateUnitIntel(Sim& sim, lua_State* L, Unit* u);
 // An entity leaves: its circles are removed, its blips lose their source.
 void ReleaseEntityIntel(Sim& sim, Entity* e);
+// Level 3 of Sim::FreeDeadLevel (Sim::ProcessDestroyQueue, before a purged blip is deleted): the blip leaves the
+// list of live blips and its unit's own pointers, should any still name it (the recon database took it out of all
+// of them when it queued the Destroy; a script's own Destroy() of a blip does not).
+void IntelBlipFreed(Sim& sim, Entity* blip);
 // End of a beat: army (tick % N) runs its recon tick; moved sources move their circles.
 void ReconBeat(Sim& sim);
 void AdvanceIntelCoords(Sim& sim);
 // Entity::UpdateIntel 0x679120 -> CIntel::Update 0x76e4c0, which CUnitMotion::SetMotionHorzEvent 0x6b8f30 (and
 // NotifyAttached / ProcessCommonMotionState) runs when the unit's horizontal event has just turned to Stopped.
 void IntelExactUpdate(Sim& sim, Unit* u);
+void IntelCtorForceUpdate(Sim& sim, Unit* u);  // the Unit ctor's AdvanceCoords: CIntel::ForceUpdate (6-tick test)
 // Whether army index a holds a blip of the unit.
 bool ArmyHasBlip(const Unit* u, int a);
 // What army index a's intel grids say of a point now (bits: 1 radar, 2 sonar, 4 omni, 8 vision). water: 0 land or
@@ -69,6 +74,17 @@ void ReconGridPoints(const Sim& sim, int a, int w, int h, int water, std::vector
 // ... and of an entity: 0xF for the army's own and its allies', a unit's held recon flags (Unit::recon), the
 // point's answer for anything else.
 uint32_t ReconOfEntity(const Sim& sim, int a, const Entity* e);
+// For the wrecks' seen sets (Sim::collectPropsSeen, sim/sim_view.cpp): out[i] = the armies (bit a for army index a,
+// a < 32) for which ReconAtPoint(sim, a, pts[i], 0) has the seen bit 8 now: the same rules on the same floats (the
+// army's and its allies' vision, the army's own vision counter-intel unless omni sees there; 0 outside the map),
+// the allies and the grids taken once per call. Reads only. known (optional, one per point): armies already known to
+// have seen it; they are not asked again (their bits in out may be 0), and only the grids of the others and of
+// their allies are read.
+void ArmiesSeeingPoints(const Sim& sim, const std::vector<Vec3>& pts, std::vector<uint32_t>* out,
+                        const std::vector<uint32_t>* known = nullptr);
+// Whether the session has fog of war (ScenarioInfo.Options.FogOfWar is not 'none'; false before the intel grids
+// are made). Without it ReconAtPoint's seen bit is set for every army everywhere on the map.
+bool FogOfWarOn(const Sim& sim);
 void RegisterIntelBindings(lua_State* L);
 
 }  // namespace moho

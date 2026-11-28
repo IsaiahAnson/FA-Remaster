@@ -538,8 +538,15 @@ void UpdateSpeedThrough(Sim& sim, Unit* u) {
            !InCategory(sim, u, "EXPERIMENTAL"))
     v = true;
   else if (cur && State(u, US("AssistMoving"))) v = false;  // (state 22, 0x6aca87)
-  // 0x6aca91..0x6acac2: a formation follower (a leader link, unit+0x584, to another unit) on a move-like head: off
-  else if (cur && IsMoveLikeType(cur->type) && u->formLeader && u->formLeader != EntityRef(u)) v = false;
+  // 0x6aca91..0x6acac2: a formation follower (a leader link, unit+0x584, to another unit) on a move-like head: off.
+  // The link is a weak pointer (0x6acaa0..0x6acaad: empty, or its object at -4): it is empty once the leader's object
+  // is deleted, though UpdateInfoCache 0x6a9810 (its only writer) has not run since. Ours kept the handle. Seen: 6v6_2
+  // (FAF 3840) 11464, army 11's spy plane 0xb00094 guards army 7's engineer 0x700073 (killed 11460, gone 11463) in
+  // a guard formation that engineer led; the guard ends in the command stage and the head becomes a Move with a Move
+  // behind it: the original's speed-through is 1, ours 0 (the dead leader's handle still set).
+  else if (cur && IsMoveLikeType(cur->type) && u->formLeader && sim.FindEntity(u->formLeader) &&
+           u->formLeader != EntityRef(u))
+    v = false;
   // 0x6acac4..0x6acaef: a next order, not coordinated (IsCoordinating 0x5f24e0), and both move-like (0x552c10)
   else v = cur && next && !IsCoordinating(*next) && IsMoveLikeType(cur->type) && IsMoveLikeType(next->type);
   if (!air) {
@@ -2114,14 +2121,16 @@ void AirInit(Sim& sim, Unit* u) {
   BodySetTransform(pb, Transform{q, u->position});
 }
 
-void AirWarp(Sim& sim, Unit* u) {
+void AirWarp(Sim& sim, Unit* u, bool resetTerrain) {
   if (!u->motion.air) return;
   AirMotion& a = A(u);
   BodySetTransform(a.body, Transform{ToW(u->orientation), u->position});
-  const TerrainMap* map = sim.map();
-  float s = Elevation(map, u->position.x, u->position.z);
-  if (map && map->hasWater) s = std::max(s, map->waterElevation);
-  a.curTerrain = s;
+  if (resetTerrain) {
+    const TerrainMap* map = sim.map();
+    float s = Elevation(map, u->position.x, u->position.z);
+    if (map && map->hasWater) s = std::max(s, map->waterElevation);
+    a.curTerrain = s;
+  }
   SetTarget(sim, u, u->position, Vec3{}, 0);
   a.fullSpeed = u->motion.airSpeedThrough;
 }
@@ -2202,6 +2211,25 @@ void AirSetGoal(Sim& sim, Unit* u, Vec3 goal, uint32_t tick, int layer, bool lan
   a.destEntity = 0;  // (a destination is cleared by the next SetGoal)
   u->motion.hasGoal = true;
   u->motion.arrived = false;
+  // SetGoal 0x5a4c60 hands the motion its target at once (SetMotionTarget 0x5a4a90, called at 0x5a4d33, =
+  // CUnitMotion::SetTarget 0x6b85e0), and SetTarget takes MovingUp (11) and MovingDown (10) off a unit that can fly
+  // there and then (0x6b86db..0x6b8715: bp+0x368, then the two bits of unit+0x4a0); an Attached unit's SetGoal
+  // changes nothing (0x5a4c6e..0x5a4c74). Ours takes the goal up in the unit's motion step of the beat
+  // (TakePendingGoal), whose SetTarget clears them too, so only what runs in between saw them (the Lua threads).
+  // Seen (scenes g4b_stage / g4b_order against the original): a bomber coming down idle (MovingDown) gets the
+  // staging call's landing move in the command stage of 54 / 63: the original's line of that beat has no
+  // MovingDown, ours still had it.
+  if (b.canFly && !State(u, US("Attached"))) {
+    SetState(u, US("MovingUp"), false);
+    SetState(u, US("MovingDown"), false);
+  }
+  // ... and SetTarget lets the flight's landing rect go there and then as well (0x6b8883..0x6b88dc: FreeOgridRect
+  // 0x6ab760 when unit+0x5a8 is the copy motion+0x158, the copy cleared either way). Seen (probe P5A5, FAF 3840 pro
+  // replay 2v2_4 11602): army 3's aircraft 0x3000c3, landed on [900,271,902,273], gets its guard-follow goal from
+  // UpdateGuardFollowMoveGoal (0x6144f9) and frees that rect from SetTarget+0x2e2 in the command stage; 0x30008c,
+  // whose guard runs next, finds (901,271) free and lands there ([901,271]). Ours freed it in 0x3000c3's motion step,
+  // after the command stage: 0x30008c found it held and took (906,264).
+  if (!State(u, US("Attached"))) FreeLandRect(sim, u);
   (void)sim;
 }
 
@@ -2316,6 +2344,19 @@ void AirStopHere(Sim& sim, Unit* u) {
   if (u->motion.air) Stop(sim, u, nullptr);
 }
 
+// Unit::KillCleanup 0x6a8790 deletes the steering (unit+0x550, 0x6a881c..0x6a8832); its dtor 0x5d2920 calls
+// CAiSteeringImpl::Stop 0x5d35e0 (0x5d295a), which ends with CUnitMotion::Stop 0x6b8460(motion, 0) (0x5d3675): the
+// motion's target becomes where the unit stands (GetPosition, vt+0x14: the committed transform; the cleanup runs before
+// AdvanceCoords) and an AIR unit's landing layer becomes Air. Seen (probe v3840j_24_stop): 2v2_4 6467, army 3's idle
+// aircraft 0x300036 hovering landed, killed by Lua at 6467: the steering's Stop comes from 0x5d295f in that beat and
+// 6468's air step starts with the target (841.4907, 14.66512, 250.1), its own place (no horizontal drift: d.x 0);
+// ours kept the target of its last Stop (y 24.98) and drifted 0.000122 in x.
+void AirSteeringGone(Sim& sim, Unit* u) {
+  if (!u->motion.air) return;
+  const Vec3 c = sim.coordsPending && u->lastPosTick == sim.tick() ? u->lastPosition : u->position;
+  Stop(sim, u, &c);
+}
+
 // The navigator's SetGoal 0x5a4c60: SetMotionTarget 0x5a4a90 = CUnitMotion::SetTarget at once, status 2. Ours takes
 // a goal up in the unit's motion step of the beat it was given in (a.pending, AirMotionTick).
 void TakePendingGoal(Sim& sim, Unit* u) {
@@ -2347,7 +2388,14 @@ void AirAbort(Sim& sim, Unit* u) {
   if (a.pending && sim.tick() >= a.pendingTick && u->fractionComplete >= 1.0f) TakePendingGoal(sim, u);
   a.pending = false;
   a.destEntity = 0;
-  Vec3 p = PredictAhead(sim, u, 1.0f);
+  // CAiNavigatorAir::AbortMove 0x5a4f00 takes the point from Unit::PredictAheadBomb 0x62cd40 (0x5a4f2f), the function a
+  // bomber asks of its target: the unit's GetPosition (vt+0x14, 0x62cd84) and GetVelocity (vt+0x3c, 0x62cdd3), its
+  // committed transform and last committed displacement, whoever asks. So an abort made inside the entity pass after
+  // the unit's own step (a script run by another entity's turn) starts from where the unit began the beat. Seen: FAF
+  // 3840 pro replay 4v4_2, army 3's air scout 0x300063 guarding the commander 0x300000: at 9619 a shell's impact on the
+  // commander's shield runs shield.lua's IssueClearCommands on it (after the scout's step); the original's air target
+  // is one second ahead of its place of 9618 (y 38.329), ours was from its place of 9619 (y 38.026).
+  Vec3 p = PredictAhead(sim, u, 1.0f, true);
   Stop(sim, u, &p);
   a.steering = false;
   a.fullSpeed = false;
@@ -2413,7 +2461,7 @@ Vec3 PredictAhead(Sim& sim, Unit* u, float t, bool other) {
 // AirTransportUnit.OnMotionHorzEventChange ('Stopped' -> navigator:AbortMove, in the transport's motion), and the
 // original's interceptor still follows its slot in that beat and stops following only at 2214. So it runs in the
 // navigators' stage (LandNavTickUnits), after AirNavArrival, not in the motion pass.
-void AirFormationFollow(Sim& sim, Unit* u) {
+void AirFormationFollow(Sim& sim, Unit* u, bool deferred) {
   if (!u->motion.air || u->fractionComplete < 1.0f) return;
   AirMotion& a = A(u);
   if (!(a.steering && a.inFormation) || u->navIgnoreFormation || (u->navigator && u->navigator->ignoreFormation) ||
@@ -2424,8 +2472,26 @@ void AirFormationFollow(Sim& sim, Unit* u) {
   Unit* L = le && le->kind == Entity::Kind::Unit ? static_cast<Unit*>(le) : nullptr;
   if (f && L && L != u) {
     // (another unit in parallel order's navigators' stage: its status as the stage began, step 5.3)
-    bool good = SeesNavSnapshot(L) ? (L->motion.air ? L->snapAirSteering : L->snapNavStatus == 2)
-                                   : (L->motion.air ? A(L).steering : LandNavStatus(L) == 2);
+    // The leader's navigator vt+0x28 HasGoodPath (0x5a4df0): an air leader's is its status 2 (0x5a4e50), a land
+    // leader's is its PATH navigator's state 5 (CAiNavigatorLand::HasGoodPath 0x5a3eb0), not its status: a land
+    // leader whose search runs (state 3), or that follows a slot itself (6), is not followed. Seen: FAF 3840 pro
+    // replay 4v4_3 6300, army 2's aircraft 0x200030 / 0x200047 guard the tank 0x20000f, which got a Move at 6298;
+    // their guard's follow goals of 6299 stand in the original at 6300 (the tank's path arrives only in its path
+    // queue, after their navigators: inferred); ours took the guard formation's slots, the tank's status being 2.
+    // The original runs each army's path queue at the end of that army's stage (beat_order.md 2.4); ours runs them
+    // all after the last army (LandNavStageEnd). So a land leader of an EARLIER army whose search is under way (path
+    // state 3 / 4) has its path already delivered when the original asks; this turn waits for our path queues.
+    // Seen: 6v6_2 5461, army 7's aircraft 0x700004 guards army 3's commander 0x300000, re-ordered at 5460: the
+    // original follows the slot at 5461.
+    if (!deferred && !SeesNavSnapshot(L) && !L->motion.air && L->army && u->army && L->army->index < u->army->index) {
+      const int st = LandNavPathState(L);
+      if (st == 3 || st == 4) {
+        sim.airFollowDeferred.push_back(EntityRef(u));
+        return;
+      }
+    }
+    bool good = SeesNavSnapshot(L) ? (L->motion.air ? L->snapAirSteering : L->snapNavGoodPath)
+                                   : (L->motion.air ? A(L).steering : LandNavHasGoodPath(L));
     if (good) {
       a.curTarget = u->formSlot;
       SetTarget(sim, u, u->formSlot, Vec3{}, 0);
@@ -2434,6 +2500,15 @@ void AirFormationFollow(Sim& sim, Unit* u) {
     a.inFormation = false;
     a.curTarget = a.goal;
     SetTarget(sim, u, a.goal, Vec3{}, 0);
+  }
+}
+
+void AirFormationFollowDeferred(Sim& sim) {
+  std::vector<uint32_t> v;
+  v.swap(sim.airFollowDeferred);
+  for (uint32_t h : v) {
+    Entity* e = sim.FindEntity(h);
+    if (e && e->kind == Entity::Kind::Unit) AirFormationFollow(sim, static_cast<Unit*>(e), true);
   }
 }
 

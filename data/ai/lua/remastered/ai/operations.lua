@@ -36,6 +36,13 @@ local kLostMemory = 3000   -- ticks a zone where we lost our economy stays a pos
 local kBaseZone = 150      -- world units of travel from the start: a zone this near is the base (phase 7b)
 local kRecallMass = 300    -- enemy mass that can come to a base zone that recalls the army from an operation
 local kRecallTicks = 600   -- after a recall, the base's defence takes every free unit this long
+-- (2026-11-07, step 4: hold back, then come back out) the recall counts the enemy mass IN the base zone, not what can
+-- come there; the defence sends 1.5 x the enemy in the zone + this share of the rest that can come
+local kDefendCome = 0.25
+-- (2026-11-07, step 4 second form) a new attack needs the free army's mass >= kEdge x the enemy land army known within
+-- kNearTravel world units of land travel from our start (not only the fog-faded overall ratio)
+local kEdge = 2.5
+local kNearTravel = 600
 local kScoutFresh = 1200  -- a target looked at by our scouts this recently needs no new look before an attack (7b)
 local kScoutWait = 300    -- after sending scouts to a target, the attack waits this long for their look
 local kTradeWindow = 600   -- ticks over which an attack's real trade is judged (phase 9)
@@ -123,6 +130,12 @@ local function Front(R)
         theirs = theirs + e + S.enemyAirGround[z] + S.enemyNavalGround[z]
         if z ~= R.startZone and S.ownEconomyMass[z] > 0 then table.insert(ownEconomy, z) end
         local present = S.enemyLandCount[z] + S.enemyStructureCount[z]
+        -- (R2, 2026-11-20: the last tick an enemy that shoots ground was known in the zone itself - land, structures,
+        -- aircraft or ships with a rating against ground there; brain.lua RebuildUnsafe)
+        if e + S.enemyAirGround[z] + S.enemyNavalGround[z] > 0 then
+            R.groundSeen = R.groundSeen or {}
+            R.groundSeen[z] = R.tick
+        end
         if present > 0 then
             R.enemyAt[z] = true
             R.enemySeen[z] = R.tick
@@ -589,7 +602,8 @@ end
 
 -- (Lua 5.0 allows a function 32 upvalues: Think reaches the helpers of 2026-11-03 through this one table)
 local X = { Order = Order, AimPoint = AimPoint, ArmyZone = ArmyZone, Pos3 = Pos3, gatherPerUnit = kGatherPerUnit,
-    gatherExtend = kGatherExtend, allyReach = kAllyReach, UnknownMass = UnknownMass, ExpectedArmy = ExpectedArmy,
+    gatherExtend = kGatherExtend, allyReach = kAllyReach, UnknownMass = UnknownMass, defendCome = kDefendCome,
+    edge = kEdge, nearTravel = kNearTravel, ExpectedArmy = ExpectedArmy,
     HuntZone = HuntZone, huntShare = kHuntShare, ShieldUpkeep = ShieldUpkeep }
 
 function Think(brain)
@@ -616,9 +630,23 @@ function Think(brain)
     -- (phase 6, fog of war: what the army saw of the enemy's strength fades slowly, kPeakFade a think, so a few
     -- minutes without sight of its army are not "far ahead"; the duels with fog launched decisive pushes at a ratio
     -- of 20-50 into armies they had not seen for a while)
-    R.theirsPeak = math.max(theirs, (R.theirsPeak or 0) * kPeakFade)
+    -- (2026-11-14, Chris's test of 13 November: "when a greater threat is killed there is a minor lag before it
+    -- attacks") What the army SAW DIE is forgotten at once: the index drops a mobile enemy unit that died in our sight
+    -- from its memory (before, it faded over 60 s there as if it had only walked out of sight), and the strength
+    -- remembered here drops by that unit's rating against ground (Remastered.AISeenDead: the same terms as the front's
+    -- sums). What was only lost from sight still fades by kPeakFade, as phase 6 set.
+    local seenDead = Remastered.AISeenDead(R.army, true)
+    local gone = math.max(0, seenDead.ground - (R.seenDeadGround or 0))
+    local goneUnits, goneMass = seenDead.count - (R.seenDeadCount or 0), seenDead.mass - (R.seenDeadMass or 0)
+    R.seenDeadGround, R.seenDeadCount, R.seenDeadMass = seenDead.ground, seenDead.count, seenDead.mass
+    local remembered = (R.theirsPeak or 0) * kPeakFade
+    R.theirsPeak = math.max(theirs, remembered - gone)
     theirs = R.theirsPeak
     local ratio = ours / math.max(theirs, 1)
+    if gone > 0 and gone >= 0.1 * remembered then
+        Log(R, 'forget', 0, 0, ratio, string.format('saw %d enemy units die (%.0f mass, %.1f of strength): the strength remembered %.1f -> %.1f',
+            goneUnits, goneMass, gone, remembered, theirs))
+    end
     local K = Knobs(brain)
     if math.mod(R.tick, 600) < 50 then  -- (a status line a minute: tests score "pushes when ahead" from these; the
         -- operations think on ticks 10-19 of each 50 since 2026-11-03, still once in the minute's first 50)
@@ -649,7 +677,7 @@ function Think(brain)
     local defendedNow = false
     R.raided = R.raided or {}
     -- the units nearest a zone's centre, until 1.5x the enemy mass that can come there (all of them when `all`)
-    local function Defenders(z, theirsMass, all)
+    local function Defenders(z, theirsMass, all, hereMass)
         local zone = Remastered.AIZone(z)
         -- (2026-11-03, perf: sorted natively, Remastered.AISortIndex - distance, then list order as before)
         local near, keys = {}, {}
@@ -663,7 +691,10 @@ function Think(brain)
         end
         local sent, mass = {}, 0
         for _, k in ipairs(Remastered.AISortIndex(keys)) do
-            if not all and mass >= 1.5 * theirsMass + 1 then break end
+            -- (2026-11-07: 1.5 x the enemy in the zone + kDefendCome x the rest that can come; before, 1.5 x all that
+            -- can come within 400: against M28 every unit, every think, chasing one raider at home)
+            local need = hereMass and (1.5 * hereMass + X.defendCome * math.max(0, theirsMass - hereMass)) or 1.5 * theirsMass
+            if not all and mass >= need + 1 then break end
             local u = near[k]
             table.insert(sent, u)
             busy[u:GetEntityId()] = true
@@ -676,17 +707,21 @@ function Think(brain)
         if z ~= R.startZone then R.raided[z] = R.tick end
         local margin, _, _, _, _, theirsMass = Remastered.AIZoneEstimate(R.army, z, kHorizon, false, kDefenceSoak)
         -- (2026-11-04, fog: the contacts of unknown type there count at unknownMass each, UnknownMass above)
-        local unknown = Remastered.AIZoneForces(R.army, z).enemy.land.unknown
+        local zf = Remastered.AIZoneForces(R.army, z)
+        local unknown = zf.enemy.land.unknown
         theirsMass = theirsMass + unknown * unknownMass
+        -- (2026-11-07) the enemy mass known IN the zone (its land units and unknown contacts)
+        local hereMass = math.min(theirsMass, (zf.enemy.land.mass or 0) + unknown * unknownMass)
         -- the base first (phase 7b): an enemy force of kRecallMass or more at a base zone recalls the army from its
         -- operation, and for kRecallTicks the base's defence takes every free unit. The no-cheat duel against M28
         -- was lost with the army away on an attack while M28's army reached the base and killed the commander.
         local base = Remastered.AIZoneDistance(R.startZone, z, 'land') <= kBaseZone
-        if base and theirsMass >= kRecallMass then
+        if base and hereMass >= kRecallMass then
             if R.op then
                 Log(R, 'recall', z, margin, ratio, string.format('the base is attacked (%.0f mass can come): the %s at zone %d is called off',
                     theirsMass, R.op.kind, R.op.zone))
                 R.op = nil
+                R.recalledAt = R.tick
             end
             R.recallUntil = R.tick + kRecallTicks
         end
@@ -697,7 +732,7 @@ function Think(brain)
                 R.defending = z
             end
             -- (2026-11-03: at the enemies the army knows there, not the zone's centre; orders replace, ORDERS above)
-            local sent = Defenders(z, theirsMass, all)
+            local sent = Defenders(z, theirsMass, all, hereMass)
             defendedNow = true
             if sent[1] then
                 local x, zz = X.AimPoint(R, z, sent)
@@ -889,8 +924,35 @@ function Think(brain)
         end
     end
 
-    -- a new ATTACK / PUSH when ahead, by the estimate at the target
+    -- (2026-11-07, step 4) the real edge: the free army against the enemy army known near
+    local edgeOk = true
     if not R.op and ratio >= kAttackRatio and units[1] then
+        local free, near = 0, 0
+        for _, u in ipairs(units) do free = free + MassOf(R, u) end
+        for _, e in ipairs(enemyZones) do
+            local d = Remastered.AIZoneDistance(R.startZone, e.zone, 'land')
+            if d >= 0 and d <= X.nearTravel then near = near + e.army end
+        end
+        edgeOk = free >= X.edge * near
+        if not edgeOk and R.tick - (R.edgeLogged or -10000) >= 600 then
+            Log(R, 'edge', 0, 0, ratio, string.format('ahead overall, but the free army %.0f mass < %.1f x the enemy army known near %.0f: it waits',
+                free, X.edge, near))
+            R.edgeLogged = R.tick
+        end
+    end
+    -- a new ATTACK / PUSH when ahead, by the estimate at the target
+    -- (2026-11-04, the early army's second form) GUARDS FIRST. ea1's early army (845 mass at minute 6 in a judge game)
+    -- went on "a decisive push" at a ratio of 60 - the enemy's army unseen under fog - and was gone by minute 9: 8,200
+    -- mass of our land units lost in the first 10 minutes against 3,100 before, while the same army at home and at
+    -- its posts cut the extractors lost from 7,300 to 1,700. So no new attack or push while the army is under the pros'
+    -- curve (R.earlyWanted, brain.lua); the defence, the posts and the raids go on.
+    if not R.op and units[1] and (R.armyMass or 0) < (R.earlyWanted or 0) and ratio >= kAttackRatio and
+        R.tick - (R.earlyLogged or -10000) >= 600 then
+        Log(R, 'wait', 0, 0, ratio, string.format('the army (%.0f mass) is under the early curve (%.0f): it guards, no attack yet',
+            R.armyMass or 0, R.earlyWanted or 0))
+        R.earlyLogged = R.tick
+    end
+    if not R.op and ratio >= kAttackRatio and units[1] and edgeOk and (R.armyMass or 0) >= (R.earlyWanted or 0) then
         local push = ratio >= kPushRatio
         local target, margin, bestZone = PickTarget(R, enemyZones, push and K.launchPush or K.launch)
         -- scouting before a push (phase 7b): under fog the estimate at the target is only what the army last saw there.
@@ -929,6 +991,10 @@ function Think(brain)
                 local walk = math.max(0, Remastered.AIZoneDistance(from, stage, 'land'))
                 R.op = { kind = 'gather', push = push, zone = target.zone, stage = stage, since = R.tick,
                     limit = kGatherTicks + math.floor(10 * walk / kGatherSpeed), seq = R.opSeq, n0 = table.getn(units) }
+                if R.recalledAt then
+                    Log(R, 'resume', target.zone, margin, ratio, string.format('out again %d s after the recall', math.floor((R.tick - R.recalledAt) / 10)))
+                    R.recalledAt = nil
+                end
                 Log(R, push and 'push' or 'attack', target.zone, margin, ratio, string.format('%s; target: %s; gathering at zone %d (from zone %d)',
                     push and 'far ahead overall: a decisive push' or 'ahead overall and the estimate favours us', what, stage, from))
                 X.Order(R, units, true, (ZonePos(stage)), 'g' .. R.opSeq, 0)
@@ -971,7 +1037,11 @@ function Think(brain)
     end
 
     -- RAID: an enemy zone with economy and no known defenders, with up to 6 of our lightest combat units
-    if not R.op and units[1] then
+    -- (2026-11-06, the early army: not while the army is under the pros' curve, R.earlyWanted. The kill probe with each
+    -- victim's order (3 judge seeds, minutes 6-9): raiders died with 140 mass of ours within 30 against 150 of the
+    -- enemy's - groups of up to 6 sent one after another past an enemy army the fog hid - 1,000 mass of the 3,800 the
+    -- early army lost in those minutes.)
+    if not R.op and units[1] and (R.armyMass or 0) >= (R.earlyWanted or 0) then
         for _, e in ipairs(enemyZones) do
             if e.economy > 0 and e.strength <= 0 and Remastered.AIZoneDistance(R.startZone, e.zone, 'land') >= 0 then
                 local margin = Remastered.AIZoneEstimate(R.army, e.zone, kHorizon, false, false, true)

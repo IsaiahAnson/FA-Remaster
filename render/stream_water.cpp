@@ -9,6 +9,7 @@
 #include "lighting.h"
 #include "ray_scene.h"
 #include "water_glint.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -320,8 +321,14 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 
   // what lies under it, bent a little by the ripples (not where that would bring in something standing in front)
   float2 bent = uv + N.xz * (0.03 * saturate(bedDepth * 6) / (1 + distance * 0.03));
-  float depthBent = SCENE_DEPTH(int2(bent * viewport.xy), 0);
-  if (depthBent > i.position.z || any(bent < 0) || any(bent > 1)) bent = uv;
+  // ((above water), as the sea's: not off the picture, and not where the picture shows the bank or something standing
+  // above the stream's surface)
+  bool bends = all(bent >= 0) && all(bent < 1);
+  if (bends) {
+    float depthBent = SCENE_DEPTH(int2(bent * viewport.xy), 0);
+    bends = depthBent <= i.position.z && WorldAt(bent * viewport.xy, depthBent).y <= i.world.y;
+  }
+  if (!bends) bent = uv;
   float3 under = behind.SampleLevel(samplerLinearClamp, bent, 0).rgb * 0.7;  // (a wet bed is darker)
   // the bright net of light on a shallow bed in sunlight
   float n1 = CloudNoise(float3(i.world.xz * 2.6 + time * 0.30, time * 0.25));
@@ -1047,6 +1054,12 @@ bool StreamWater::Prepare() {
   }
   if (!water_ || !outlet_ || !white_) fprintf(stderr, "render: streams cannot be drawn as water (%s)\n", why.c_str());
   return water_ && outlet_ && white_;
+}
+
+bool StreamWater::InView(const View& view, const std::function<bool(uint32_t)>& standing) const {
+  for (const Placed& p : placed_)
+    if (!p.whiteWater && (!standing || standing(p.key)) && view.BoxVisible(p.lo, p.hi)) return true;
+  return false;
 }
 
 void StreamWater::Draw(const View& view, const Camera& camera, gfx::Texture behind, gfx::Texture sceneDepth, gfx::Texture heights,

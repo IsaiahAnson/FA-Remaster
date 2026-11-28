@@ -37,6 +37,8 @@
 #endif
 #include <windows.h>
 #endif
+#include "gfx_vulkan_dxc.h"  // [firststart] (ShaderCountsNow)
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 
@@ -76,6 +78,7 @@ struct WorldPicture::Impl {
   bool lowLatency = false;             // SetLowLatency
   bool vulkan = false;                 // SetVulkan
   bool debug = false;                  // SetDebug
+  std::string shaderCache;             // SetShaderCache
   std::vector<uint8_t>* checkCapture = nullptr;  // CaptureNextWindowFrame
   std::unique_ptr<World> world;
   SimFrames frames;
@@ -84,11 +87,17 @@ struct WorldPicture::Impl {
   int focusArmy = 0;                   // SetFocusArmy (1-based; 0: none)
   uint64_t allies = 0;                 // SetAllies (bit n: army n + 1)
   bool lifeBarsOnEnemies = false;      // SetLifeBarsOnEnemies
+  bool alliesPauseMarks = true;        // SetAlliesPauseMarks [pausemark2]
+  bool wrecksOnceSeen = false;         // SetWrecksOnceSeen [wrecksseen]
+  bool wreckPoses = true;              // SetWreckPoses [wreckpose]
+  bool strongWaterMirror = true;       // SetStrongWaterMirror [seamirror]
   bool remasteredEffects = true;       // SetRemasteredEffects
   float effectsQuality = 1;            // SetEffectsQuality
   float upscale = 1;                   // SetUpscale
   bool temporalUpscale = false;        // SetTemporalUpscale
   bool rayReflections = false;         // SetRayReflections (and SetRayTracing)
+  bool noRayTracing = false;           // [gtx1080] SetCardImitation
+  int cardMemoryMB = 0;
   // the lighting options' bundles (SetAtmosphere, SetSoftShadows, SetRayTracing, SetWeatherEffects): -1 not set
   // (the world's own switches left as they are), else off or on
   int atmosphere = -1, softShadows = -1, rayTracing = -1, weatherEffects = -1, groundDetail = -1, frameGeneration = -1;
@@ -288,6 +297,8 @@ struct WorldPicture::Impl {
   // world, the thread opening it, and how it went
   struct Load {
     std::string path;
+    std::function<void(World&)> before;  // [devicelost] (BeginMap's, kept: the map is opened again with it after a device's loss)
+    double warmClock = 0;                // [devicelost] (its warm frames' clock, seconds: 0, or the game's when it is opened again in a game)
     std::unique_ptr<LoadingDevice> device;
     std::unique_ptr<World> world;
     std::thread thread;
@@ -314,7 +325,10 @@ struct WorldPicture::Impl {
       Bundles bundles{};
       int focusArmy = 0;
       uint64_t allies = 0;
-      bool lifeBarsOnEnemies = false, remasteredEffects = true, temporalUpscale = false, weather = false;
+      bool lifeBarsOnEnemies = false, remasteredEffects = true, temporalUpscale = false, weather = false, wrecksOnceSeen = false;
+      bool alliesPauseMarks = true;  // [pausemark2]
+      bool wreckPoses = true;        // [wreckpose]
+      bool strongWaterMirror = true;  // [seamirror]
       float effectsQuality = 1, upscale = 1, dayStart = -1;
       Lens lens;
     };
@@ -355,9 +369,44 @@ struct WorldPicture::Impl {
   };
   std::vector<std::unique_ptr<Going>> going;
   WorldPicture::LoadNumbers loadNumbers;  // (the last map opened behind)
+  // [devicelost] (RecoverDevice) the map of the world shown and BeginMap's `before` it was opened with, to open it again;
+  // the camera it was last drawn by (its warm frames'); whether a recovery's swap is under way (the game's beats and what
+  // was read of it stay); the last recovery's numbers
+  std::string shownPath;
+  std::function<void(World&)> shownBefore;
+  Camera shownCamera;
+  bool shownCameraKnown = false;
+  bool recovering = false;
+  // [notice] SetRecoveryNotice's pixels (a copy: they outlast the device), where a check wants its frame read back, and
+  // LoseDeviceForTest's switch for the next device RecoverDevice makes
+  std::vector<uint32_t> notice;
+  int noticeWidth = 0, noticeHeight = 0;
+  std::vector<uint8_t>* noticeCapture = nullptr;
+  bool loseNextDevice = false;
+  void ShowNotice(WorldPicture::RecoverNumbers* n, double began, std::vector<uint8_t>* capture);
+  WorldPicture::RecoverNumbers recoverNumbers;
+  // (a recovery that let go of the old device and could make no new one yet: what it kept of the game and of the picture,
+  // held for the next RecoverDevice; the picture is lost meanwhile and has no device)
+  struct Recovery {
+    bool pending = false, hadWorld = false;
+    std::string why, path;
+    std::function<void(World&)> before;
+    std::shared_ptr<World::Kept> kept;
+    uint32_t tick = 0;
+    struct Behind {  // (the map that was being opened behind, to begin again)
+      bool on = false, cameraGiven = false, loadWeather = false;
+      std::string path;
+      std::function<void(World&)> before;
+      Camera camera;
+      float loadDay = -1;
+    } behind;
+  } recovery;
+  bool MakeDevice(std::string* error);    // (the device on the picture's window, and the picture's own pipelines)
+  void LetGoForRecovery();                // (a recovery's first half: `recovery` filled, the device and all on it let go of)
+  bool Lost() const { return recovery.pending || (device && device->Lost()); }
   void ServiceLoads(double budgetMs);     // [bgload] (between frames)
   void LetGo(std::unique_ptr<World> old, std::unique_ptr<LoadingDevice> oldDevice);
-  void ForgetWorld();                     // (the picture's own of the world shown, begun afresh for another)
+  void ForgetWorld(bool keepGame = false);  // (the picture's own of the world shown, begun afresh for another; [devicelost] keepGame: the same game's on another world)
   void WarmFrame(Load& l);                // (the map opened behind drawn once unseen: MapReady waits for it)
   void AskWarm(Load& l);                  // [warmtarget] (the frames' thread: a warm frame asked of the loading thread)
   static void WarmBehind(Load& l, bool withBeat = false);  // [warmtarget] (the loading thread: the warm frames asked for, recorded)
@@ -400,17 +449,26 @@ WorldPicture::WorldPicture() : impl_(std::make_unique<Impl>()) {}
 
 void WorldPicture::SetVulkan(bool on) { impl_->vulkan = on; }
 void WorldPicture::SetDebug(bool on) { impl_->debug = on; }
+void WorldPicture::SetShaderCache(const std::string& folder) { impl_->shaderCache = folder; }
+void WorldPicture::SetCardImitation(bool noRayTracing, int cardMemoryMB) {  // [gtx1080]
+  impl_->noRayTracing = noRayTracing;
+  impl_->cardMemoryMB = std::max(cardMemoryMB, 0);
+}
 WorldPicture::~WorldPicture() = default;
 
-bool WorldPicture::Open(const moho::Vfs* vfs, const std::string& mapPath, std::string* error) {
-  Impl& m = *impl_;
-  m.vfs = vfs;
+// The picture's device on its window (the host's, or an invisible one of its own), with what the picture itself draws
+// with it: Open's first half, and [devicelost] RecoverDevice's again on the same window.
+bool WorldPicture::Impl::MakeDevice(std::string* error) {
+  Impl& m = *this;
   gfx::DeviceDesc dd;
   dd.backend = m.vulkan ? gfx::DeviceDesc::Backend::Vulkan : gfx::DeviceDesc::Backend::Direct3D12;
   dd.width = 640;
   dd.height = 360;
   dd.vsync = false;
   dd.debug = m.debug;
+  dd.shaderCache = m.shaderCache;
+  dd.noRayTracing = m.noRayTracing;  // [gtx1080] (SetCardImitation)
+  dd.cardMemoryMB = m.cardMemoryMB;
   if (m.HostShows()) {  // (the host's window: the picture is shown there, at its size)
     dd.window = m.hostWindow;
     dd.display = m.hostDisplay;
@@ -431,7 +489,7 @@ bool WorldPicture::Open(const moho::Vfs* vfs, const std::string& mapPath, std::s
     dd.vsync = m.vsync;
   } else {
 #if defined(_WIN32)
-    m.window = Window::Create("FA Remastered (world picture)", 640, 360, error, false, true);
+    if (!m.window) m.window = Window::Create("FA Remastered (world picture)", 640, 360, error, false, true);
     if (!m.window) return false;
     dd.window = m.window->Handle();
 #else
@@ -442,6 +500,11 @@ bool WorldPicture::Open(const moho::Vfs* vfs, const std::string& mapPath, std::s
   }
   m.device = gfx::Device::Create(dd, error);
   if (!m.device) return false;
+  // [cardlog] the device's report, once for each device made (a recovered one's again): "render: card: ..." on stdout (in the
+  // host's log file once the host takes the program's stdout into it: gfx.h, PrintReport)
+  printf("render: the picture's device: %s on %s, %dx%d\n", m.device->BackendName(), m.device->AdapterName().c_str(), m.device->Width(),
+         m.device->Height());
+  gfx::PrintReport(*m.device);
   if (m.HostShows() && m.lowLatency) m.device->SetLatencyLimiter(true);  // (Low Latency, as set before Open)
   if (m.HostShows() && m.head2.wanted && !m.MakeHead2())  // [head2] (asked before Open)
     fprintf(stderr, "render: the second window: %s\n", m.head2.error.c_str());
@@ -488,6 +551,13 @@ float4 PS(float4 at : SV_Position) : SV_Target {
     m.backdropPipeline = m.device->CreatePipeline(bd, error);
     if (!m.backdropPipeline) return false;
   }
+  return true;
+}
+
+bool WorldPicture::Open(const moho::Vfs* vfs, const std::string& mapPath, std::string* error) {
+  Impl& m = *impl_;
+  m.vfs = vfs;
+  if (!m.MakeDevice(error)) return false;
   // (in the host's window with no map: no world at all, only the interface shown - the menu's)
   if (m.HostShows() && mapPath.empty()) return true;
   // (the surfaces' shaders built to trace rays, for reflections and the small lights' shadows, where the device can:
@@ -499,6 +569,8 @@ float4 PS(float4 at : SV_Position) : SV_Target {
   Impl::ApplyBundlesTo(*m.world, m.BundlesNow());  // (the lighting options, as set before Open; held or not)
   if (!m.world->Open(mapPath, World::Options{}, error)) return false;
   m.frames.SetSightGrid(static_cast<float>(m.world->map.width), static_cast<float>(m.world->map.height));
+  m.shownPath = mapPath;  // [devicelost]
+  m.shownBefore = nullptr;
   return true;
 }
 
@@ -513,6 +585,7 @@ bool WorldPicture::BeginMap(const std::string& mapPath, std::function<void(World
   // (its surfaces' shaders built to trace rays as Open would build them now; the world shown keeps its own: gRayShadersHere)
   load->rays = (m.rayReflections || m.rayTracing > 0) && m.device->RayTracing();
   load->device = std::make_unique<LoadingDevice>(m.device.get());
+  load->before = before;  // [devicelost] (kept with the map: RecoverDevice opens it again)
   Impl::Load* l = load.get();
   // (all of it on the loading thread, the world's making too: its parts' making took half a second on the frames' thread;
   // `before` there as well; the picture's settings as they are now)
@@ -608,13 +681,19 @@ bool WorldPicture::SwapMap() {
     w.orders.markMinPixels = old->orders.markMinPixels;
     w.orders.markMaxPixels = old->orders.markMaxPixels;
   }
-  m.holdLooks = false;  // [ui 39] (the looks held for this map: laid on now)
+  // [devicelost] (a recovery's swap: the same map again for the same game - the looks held for a map opening behind stay
+  // held for it, the beats and what was read of the game stay, RecoverDevice)
+  if (!m.recovering) m.holdLooks = false;  // [ui 39] (the looks held for this map: laid on now)
   m.ApplyBundles();  // (as set now: they may have changed while it opened)
   w.lens = m.lens;
-  m.ForgetWorld();
-  if (!m.heldProps.empty()) m.frames.HoldPropEvents(&m.heldProps);  // [session] (the simulation's first props: the first beat's)
-  if (!m.heldEffects.empty()) m.frames.HoldEffectEvents(&m.heldEffects);  // [deposits] (and its first effects: the deposits' marks)
-  m.sessionArmies = std::move(load->beatFrames);  // [session] (the game read already: GameStarted takes it)
+  m.shownPath = load->path;  // [devicelost]
+  m.shownBefore = std::move(load->before);
+  m.ForgetWorld(m.recovering);
+  if (!m.recovering) {
+    if (!m.heldProps.empty()) m.frames.HoldPropEvents(&m.heldProps);  // [session] (the simulation's first props: the first beat's)
+    if (!m.heldEffects.empty()) m.frames.HoldEffectEvents(&m.heldEffects);  // [deposits] (and its first effects: the deposits' marks)
+    m.sessionArmies = std::move(load->beatFrames);  // [session] (the game read already: GameStarted takes it)
+  }
   m.LetGo(std::move(old), std::move(oldDevice));
   return true;
 }
@@ -635,6 +714,372 @@ bool WorldPicture::RestartMap() {
     m.heldEffects.clear();
   }
   return true;
+}
+
+// --- [devicelost] the graphics device lost, and made again (world_picture.h) ---
+
+bool WorldPicture::ShaderCompilerReady(std::string* message) { return gfx::ShaderCompilerReady(message); }  // [nodxc]
+void WorldPicture::SetLogSink(void (*sink)(int level, const char* line)) { render::SetLogSink(sink); }  // [logsink]
+
+bool WorldPicture::DeviceLost() const { return impl_->Lost(); }
+std::string WorldPicture::DeviceLostReason() const { return impl_->device ? impl_->device->LostReason() : impl_->recovery.why; }
+bool WorldPicture::LoseDeviceForTest() {
+  Impl& m = *impl_;
+  if (!m.device && m.recovery.pending) {  // [notice] (the device RecoverDevice makes next: lost after its notice's frame)
+    m.loseNextDevice = true;
+    return true;
+  }
+  return m.device && m.device->LoseForTest();
+}
+
+// [notice] (world_picture.h)
+void WorldPicture::SetRecoveryNotice(const uint32_t* pixels, int width, int height) {
+  Impl& m = *impl_;
+  if (!pixels || width <= 0 || height <= 0) {
+    m.notice.clear();
+    m.noticeWidth = m.noticeHeight = 0;
+    return;
+  }
+  m.notice.assign(pixels, pixels + static_cast<size_t>(width) * static_cast<size_t>(height));
+  m.noticeWidth = width;
+  m.noticeHeight = height;
+}
+
+void WorldPicture::CaptureRecoveryNotice(std::vector<uint8_t>* out) { impl_->noticeCapture = out; }
+
+// [notice] One frame for the player, presented by RecoverDevice on the device it has just made, before the map is opened:
+// very dark, the notice in its middle. Nothing of a world is needed for it (there is none): the notice is laid into a
+// picture of the window's size here, on the processor (its own size, pixel for pixel; made smaller by averaging where it
+// does not fit: its colours are multiplied by their alpha already, so averaging them is right), handed to the card as one
+// texture and drawn by the interface layer's own pipeline, which the device has from its making.
+void WorldPicture::Impl::ShowNotice(WorldPicture::RecoverNumbers* n, double began, std::vector<uint8_t>* capture) {
+  const int width = device->Width(), height = device->Height();
+  if (!HostShows() || notice.empty() || !layerPipeline || width <= 0 || height <= 0) return;
+  std::vector<uint32_t> frame(static_cast<size_t>(width) * static_cast<size_t>(height), 0u);
+  int drawnWidth = noticeWidth, drawnHeight = noticeHeight;
+  if (noticeWidth <= width && noticeHeight <= height) {
+    const int x0 = (width - noticeWidth) / 2, y0 = (height - noticeHeight) / 2;
+    for (int y = 0; y < noticeHeight; ++y)
+      std::copy_n(notice.data() + static_cast<size_t>(y) * static_cast<size_t>(noticeWidth), noticeWidth,
+                  frame.data() + static_cast<size_t>(y0 + y) * static_cast<size_t>(width) + static_cast<size_t>(x0));
+  } else {
+    const double share = std::min(static_cast<double>(width) / noticeWidth, static_cast<double>(height) / noticeHeight);
+    drawnWidth = std::clamp(static_cast<int>(noticeWidth * share), 1, width);
+    drawnHeight = std::clamp(static_cast<int>(noticeHeight * share), 1, height);
+    const int x0 = (width - drawnWidth) / 2, y0 = (height - drawnHeight) / 2;
+    for (int y = 0; y < drawnHeight; ++y) {
+      const int sy0 = static_cast<int>(static_cast<int64_t>(y) * noticeHeight / drawnHeight);
+      const int sy1 = std::max(sy0 + 1, static_cast<int>(static_cast<int64_t>(y + 1) * noticeHeight / drawnHeight));
+      for (int x = 0; x < drawnWidth; ++x) {
+        const int sx0 = static_cast<int>(static_cast<int64_t>(x) * noticeWidth / drawnWidth);
+        const int sx1 = std::max(sx0 + 1, static_cast<int>(static_cast<int64_t>(x + 1) * noticeWidth / drawnWidth));
+        uint64_t sum[4] = {0, 0, 0, 0};
+        for (int sy = sy0; sy < sy1; ++sy)
+          for (int sx = sx0; sx < sx1; ++sx) {
+            const uint32_t p = notice[static_cast<size_t>(sy) * static_cast<size_t>(noticeWidth) + static_cast<size_t>(sx)];
+            for (int k = 0; k < 4; ++k) sum[k] += (p >> (8 * k)) & 0xffu;
+          }
+        const uint64_t count = static_cast<uint64_t>(sy1 - sy0) * static_cast<uint64_t>(sx1 - sx0);
+        uint32_t p = 0;
+        for (int k = 0; k < 4; ++k) p |= static_cast<uint32_t>((sum[k] + count / 2) / count) << (8 * k);
+        frame[static_cast<size_t>(y0 + y) * static_cast<size_t>(width) + static_cast<size_t>(x0 + x)] = p;
+      }
+    }
+  }
+  gfx::TextureDesc td;
+  td.width = width;
+  td.height = height;
+  td.format = gfx::Format::BGRA8;  // (0xAARRGGBB as bytes in memory: blue, green, red, alpha)
+  td.data = frame.data();
+  td.dataSize = frame.size() * 4;
+  const gfx::Texture picture = device->CreateTexture(td);
+  if (!picture) return;
+  const float dark[4] = {0.012f, 0.014f, 0.020f, 1};
+  device->BeginFrame(dark);
+  device->SetPipeline(layerPipeline);
+  device->SetTexture(0, picture);
+  device->Draw(3);
+  device->EndFrame(capture, true);
+  device->Destroy(picture);
+  if (device->Lost()) return;  // (the caller sees it: nothing was shown for certain)
+  n->noticeSeconds = SteadySeconds() - began;
+  n->noticeWidth = drawnWidth;
+  n->noticeHeight = drawnHeight;
+  printf("render: the recovery's notice shown %.2f s after RecoverDevice began (%dx%d of the notice's %dx%d pixels in the middle of the window's %dx%d)\n",
+         n->noticeSeconds, drawnWidth, drawnHeight, noticeWidth, noticeHeight, width, height);
+}
+WorldPicture::RecoverNumbers WorldPicture::LastRecoverNumbers() const { return impl_->recoverNumbers; }
+
+bool WorldPicture::LetGoOfLostDevice() {
+  Impl& m = *impl_;
+  if (!m.device || m.recovery.pending) return m.recovery.pending;
+  m.LetGoForRecovery();
+  return true;
+}
+
+// [devicelost] The first half of a recovery (RecoverDevice, LetGoOfLostDevice): what the picture keeps of the game and of
+// a map opening behind taken from the worlds' own memory, then everything on the device let go of, and the device.
+void WorldPicture::Impl::LetGoForRecovery() {
+  Impl& m = *this;
+  Recovery& r = m.recovery;
+  r = Impl::Recovery{};
+  r.why = m.device->LostReason();
+
+  // 1. what is kept of the world shown (its own memory: nothing of the device is asked), and of a map opening behind
+  if (m.photo.worker.joinable()) m.photo.worker.join();  // (a photo being made: dropped, its frames were the old device's)
+  m.photo.on = m.photo.assembling = m.photo.done = m.photo.held = m.photo.frameKept = false;
+  m.photo.ready.store(false);
+  m.photo.heldPicture = {};
+  m.photo.drawn.clear();
+  m.photoFrame = false;
+  m.prepared = false;  // (a frame LifeBarAnchors began: gone with the device)
+  r.kept = std::make_shared<World::Kept>();
+  r.hadWorld = m.world && m.world->HaveMap() && !m.shownPath.empty();
+  r.tick = static_cast<uint32_t>(std::max(m.lastTick, 0.0));
+  if (r.hadWorld) m.world->Keep(r.kept.get(), r.tick);
+  r.path = m.shownPath;
+  r.before = m.shownBefore;
+  Impl::Recovery::Behind& behind = r.behind;
+  if (m.load) {
+    behind.on = true;
+    behind.path = m.load->path;
+    behind.before = m.load->before;
+    behind.cameraGiven = m.load->cameraGiven;
+    behind.camera = m.load->camera;
+    behind.loadDay = m.load->loadDay;
+    behind.loadWeather = m.load->loadWeather;
+    // (not wanted as it is: finished and let go of below. Not CancelMap: what PrepareSession took of the game - its first
+    // props' and effects' events - stays held for the same map begun again)
+    m.load->cancelled = true;
+    Impl::Abandon(*m.load);
+    m.cancelled.push_back(std::move(m.load));
+  }
+
+  // 2. everything on the old device let go of, as when a picture goes, and then the device
+  m.sides.clear();
+  m.sideKinds.clear();
+  m.mapSide.reset();
+  m.viewLayer.reset();
+  m.viewLayerTried = m.viewLayerOk = false;
+  m.focus.reset();
+  m.LetGo(std::move(m.world), std::move(m.worldDevice));
+  while (!m.cancelled.empty() || !m.going.empty()) {
+    m.ServiceLoads(-1);
+    if (!m.cancelled.empty() || !m.going.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // (the picture's own on the device: the handles mean nothing on the next one, which makes them again at need)
+  m.layer = {};
+  m.layerPipeline = {};
+  m.layerMadeWidth = m.layerMadeHeight = 0;
+  m.dirtyW = m.dirtyH = 0;
+  m.backdrop = {};
+  m.backdropPipeline = {};
+  m.backdropMadeWidth = m.backdropMadeHeight = 0;
+  m.head2.window = 0;
+  m.head2.picture = {};
+  m.head2.layer = {};
+  m.head2.pictureWidth = m.head2.pictureHeight = m.head2.layerMadeWidth = m.head2.layerMadeHeight = 0;
+  m.head2.asked = m.head2.free = m.head2.composed = m.head2.drawnLast = false;
+  m.checkCapture = nullptr;
+  m.depthIsWindow = false;
+  m.device.reset();
+  r.pending = true;
+}
+
+// The cheapest sound way: nothing of the old device's is mended. Every world and everything else made on it is let go of
+// by the ways a picture's end uses (the loading threads finished, what they ask of this thread done, the worlds destroyed
+// on their own threads: all of it right on a lost device, whose calls do nothing), the device made again on the same
+// window, and the map shown opened again by the way every map is opened behind (BeginMap: its own LoadingDevice, its
+// warm frames, so that the world is let go of later as any other). What the simulation told the old world once only
+// comes from that world's own memory (World::Keep, Give); the beats and all the picture's settings were never on the
+// device and stay where they are.
+bool WorldPicture::RecoverDevice(std::string* error) {
+  Impl& m = *impl_;
+  std::string unused;
+  if (!error) error = &unused;
+  error->clear();
+  Impl::Recovery& r = m.recovery;
+  // ([notice] CaptureRecoveryNotice's place, taken by this call whether or not it gets as far as the notice: never left
+  // behind for a later call, when the caller's vector may be gone)
+  std::vector<uint8_t>* const noticeCapture = m.noticeCapture;
+  m.noticeCapture = nullptr;
+  if (noticeCapture) noticeCapture->clear();
+  if ((!m.device && !r.pending) || !m.vfs) {
+    *error = "the picture is not open";
+    return false;
+  }
+  const double t0 = SteadySeconds();
+  m.recoverNumbers = RecoverNumbers{};
+  RecoverNumbers& n = m.recoverNumbers;
+  if (!r.pending) m.LetGoForRecovery();  // (not when an earlier call got this far: what it kept is still held)
+  const std::shared_ptr<World::Kept> kept = r.kept;
+  const bool hadWorld = r.hadWorld;
+  const uint32_t tick = r.tick;
+  const std::string shownPath = r.path, why = r.why;
+  const std::function<void(World&)> shownBefore = r.before;
+  const Impl::Recovery::Behind behind = r.behind;
+  n.props = static_cast<int>(kept->props.size());
+  n.effects = static_cast<int>(kept->effects.size());
+  n.scars = static_cast<int>(kept->scars.size());  // [settled]
+  n.looks = static_cast<int>(kept->looks.size());
+  n.groundChanged = !kept->heights.empty();
+
+  // 3. the device again, on the same window (after a driver's reset the card may not be back at once: tried for ten seconds)
+  for (;;) {
+    ++n.deviceTries;
+    std::string problem;
+    if (m.MakeDevice(&problem) && m.device && !m.device->Lost()) break;
+    m.device.reset();
+    // (no waiting where waiting cannot help: another picture of the program still holds the lost device)
+    if (SteadySeconds() - t0 > 10 || problem.find("still held by this program") != std::string::npos) {
+      *error = "no graphics device could be made again: " + problem;
+      // (the picture stays lost, DeviceLost: what was kept of the game is held for the next call)
+      fprintf(stderr, "render: the graphics device was lost (%s) and %s\n", why.c_str(), error->c_str());
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  n.deviceSeconds = SteadySeconds() - t0;
+  const Impl::Recovery held = r;  // ([notice] for a second loss before the map is back: lostAgain)
+  r = Impl::Recovery{};  // (the device is there: what was held is in this call's hands)
+  // [notice] The new device lost before the world is back (a card that is still in trouble, or LoseDeviceForTest's switch):
+  // everything begun on it is let go of and it too, as the first was, and what the first letting go kept of the game is
+  // held again (the worlds of this call had nothing of their own to keep). The picture stays lost and the call fails, as
+  // when no device could be made: the host's next RecoverDevice starts from the same kept game. The program holds no lost
+  // device when that one makes its own.
+  const auto lostAgain = [&] {
+    const std::string reason = m.device->LostReason();
+    m.LetGoForRecovery();
+    r.hadWorld = held.hadWorld;
+    r.path = held.path;
+    r.before = held.before;
+    r.kept = held.kept;
+    r.tick = held.tick;
+    r.behind = held.behind;
+    r.why = reason;
+    *error = "the new graphics device was lost before the picture was back (" + reason + "); what was kept of the game is held: call RecoverDevice again";
+    fprintf(stderr, "render: %s\n", error->c_str());
+    n.seconds = SteadySeconds() - t0;
+    return false;
+  };
+
+  // 3b. [notice] one frame for the player (SetRecoveryNotice), on the window's picture: before the map, which takes the time
+  m.ShowNotice(&n, t0, noticeCapture);
+  if (m.loseNextDevice) {  // (checks: LoseDeviceForTest between LetGoOfLostDevice and RecoverDevice)
+    m.loseNextDevice = false;
+    m.device->LoseForTest();
+  }
+  if (m.device->Lost()) return lostAgain();
+
+  // 4. the map shown, opened again as one opened behind, given the game, warmed with the game's last frame, and shown
+  bool ok = true;
+  if (hadWorld) {
+    n.world = true;
+    if (!BeginMap(shownPath, shownBefore)) {
+      *error = "the map could not be begun again";
+      ok = false;
+    } else {
+      Impl::Load* l = m.load.get();
+      l->warmClock = static_cast<double>(tick) * 0.1;
+      if (m.shownCameraKnown) {
+        l->camera = m.shownCamera;
+        l->cameraGiven = true;
+      }
+      if (m.dayStart >= 0) {  // (the hour its frames will have, as PrepareWorld reckons it: the sky made for it unseen)
+        const double hours = m.dayLength > 0 ? static_cast<double>(m.dayStart) + static_cast<double>(tick) * 0.1 / static_cast<double>(m.dayLength) * 24.0
+                                             : static_cast<double>(m.dayStart);
+        l->loadDay = static_cast<float>(std::fmod(hours, 24.0));
+        l->loadWeather = m.weather;
+      }
+      // (the game's last frame for its warm frames, as PrepareSession's first beat: its units' models made unseen)
+      if (!m.frame.units.empty() || !m.frame.projectiles.empty()) l->beat = std::make_unique<Frame>(m.frame);
+      l->beatColors = m.armyColors;
+      const uint32_t seed = m.frames.Seed();
+      l->sessionDone.store(false, std::memory_order_release);
+      l->session = std::thread([l, kept, seed] {
+        CpuTimes::elsewhere = true;  // (as the loading thread's)
+        gRayShadersHere = l->rays ? 1 : 0;
+        // (the world is the loading thread's until it is done: opened, and its warm frames recorded)
+        while (!l->finished.load(std::memory_order_acquire) && !l->stopSession.load(std::memory_order_acquire))
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (l->ok && !l->stopSession.load(std::memory_order_acquire)) {
+          World& w = *l->world;
+          if (seed) w.weatherSeed = seed;  // (the game's weather, as the picture's frames give it)
+          w.Give(*kept);
+          {  // the warm frames again, with what was given: the scenery, the ground, and the game's frame
+            std::lock_guard<std::mutex> lock(l->warmLock);
+            l->roundFrames = 0;
+            l->scenesBuilt = false;
+            l->warmed = false;
+            l->warm = Impl::Load::Warm::Idle;
+          }
+          Impl::WarmBehind(*l, true);
+          l->beat.reset();
+        }
+        l->sessionDone.store(true, std::memory_order_release);
+      });
+      const double began = SteadySeconds();
+      double turned = began;
+      std::string failed;
+      while (!MapReady()) {
+        // ([notice] the loss first: a map that fails to open on a lost device has not failed for good. It used to end the
+        // call with the picture left without its map)
+        if (m.device->Lost()) return lostAgain();
+        if (MapFailed(&failed)) {
+          *error = "the map could not be opened again: " + failed;
+          ok = false;
+          break;
+        }
+        if (SteadySeconds() - began > 300) {
+          *error = "the map was not ready again after five minutes";
+          ok = false;
+          break;
+        }
+        m.ServiceLoads(20);  // (what the opening asks of this thread, and its warm frames: no frame of the window's between)
+        // (a frame of the device's every 10 ms, unseen: its uploads go to the card as they come and their staging memory comes
+        // free again, as between a game's frames. Without it Vulkan waited two seconds for staging memory in every recovery.)
+        if (const double now = SteadySeconds(); now - turned > 0.010 && !m.device->Lost()) {
+          turned = now;
+          const float black[4] = {0, 0, 0, 1};
+          m.device->BeginFrame(black);
+          m.device->EndFrame(nullptr, false);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (ok) {
+        m.recovering = true;
+        ok = SwapMap();
+        m.recovering = false;
+        if (!ok) *error = "the map opened again could not be shown";
+      }
+      if (ok) {
+        if (!m.seen.empty()) m.world->sight.Set(m.seen, m.seenCells);  // (what the focus army sees, as last worked out)
+      } else if (m.load) {
+        CancelMap();
+        m.shownPath.clear();
+        m.shownBefore = nullptr;
+      }
+    }
+    n.mapSeconds = SteadySeconds() - t0 - n.deviceSeconds;
+  }
+
+  // 5. the map that was being opened behind, begun again
+  if (ok && behind.on && !m.device->Lost()) {
+    if (BeginMap(behind.path, behind.before)) {
+      n.loadBegunAgain = true;
+      m.load->cameraGiven = behind.cameraGiven;
+      m.load->camera = behind.camera;
+      m.load->loadDay = behind.loadDay;
+      m.load->loadWeather = behind.loadWeather;
+    }
+  }
+  n.seconds = SteadySeconds() - t0;
+  printf("render: the graphics device made again in %.2f s (%s; the device after %.2f s and %d %s, the map %.2f s): %s; carried over: %d props' "
+         "states, %d effects' events, %d battle scars, %d blueprints' looks%s%s%s\n",
+         n.seconds, why.empty() ? "it was not lost" : why.c_str(), n.deviceSeconds, n.deviceTries, n.deviceTries == 1 ? "try" : "tries", n.mapSeconds,
+         !hadWorld ? "no map was shown" : ok ? shownPath.c_str() : error->c_str(), n.props, n.effects, n.scars, n.looks, n.groundChanged ? ", the ground as the game laid it" : "",
+         n.loadBegunAgain ? "; the map opening behind begun again" : "", ok ? "" : " (NOT as it was)");
+  return ok;
 }
 
 void WorldPicture::SetLoadDayAndWeather(float startHour, float dayLengthSeconds, bool weather) {  // [session]
@@ -672,6 +1117,10 @@ void WorldPicture::Impl::AskWarm(Load& l) {
   s.focusArmy = focusArmy;
   s.allies = allies;
   s.lifeBarsOnEnemies = lifeBarsOnEnemies;
+  s.alliesPauseMarks = alliesPauseMarks;
+  s.wrecksOnceSeen = wrecksOnceSeen;
+  s.wreckPoses = wreckPoses;  // [wreckpose]
+  s.strongWaterMirror = strongWaterMirror;  // [seamirror]
   s.remasteredEffects = remasteredEffects;
   s.effectsQuality = effectsQuality;
   s.upscale = upscale;
@@ -711,6 +1160,10 @@ void WorldPicture::Impl::WarmBehind(Load& l, bool withBeat) {
     w.focusArmy = s.focusArmy > 0 ? s.focusArmy - 1 : -1;
     w.alliedArmies = s.allies;
     w.lifeBarsOnEnemies = s.lifeBarsOnEnemies;
+    w.pauseMarksOnAllies = s.alliesPauseMarks;
+    w.wrecksOnceSeen = s.wrecksOnceSeen;
+    w.wreckPoses = s.wreckPoses;  // [wreckpose]
+    w.water.strongMirror = s.strongWaterMirror;  // [seamirror]
     w.effectsLook = s.remasteredEffects ? World::EffectsLook::Remastered : World::EffectsLook::Original;
     w.effectsQuality = s.effectsQuality;
     w.upscale = s.upscale;
@@ -722,7 +1175,7 @@ void WorldPicture::Impl::WarmBehind(Load& l, bool withBeat) {
     }
     l.device->BeginRecording();
     w.photo = true;
-    w.Begin(camera, s.width, s.height, 0, 0);
+    w.Begin(camera, s.width, s.height, static_cast<float>(l.warmClock), l.warmClock);  // ([devicelost] 0 but for a map opened again in a game)
     if (withBeat && l.beat) {  // [session]
       w.warmAll = true;
       w.AddFrame(*l.beat, l.beatColors);
@@ -797,28 +1250,31 @@ void WorldPicture::Impl::WarmFrame(Load& l) {
 }
 
 // The picture's own of the world shown, begun afresh for another (SwapMap).
-void WorldPicture::Impl::ForgetWorld() {
+void WorldPicture::Impl::ForgetWorld(bool keepGame) {
   // [views] (the views' own pictures and what they kept of their frames are the world before's: let go of while it is
   // still there, through its device, and made afresh for the world now shown)
   sides.clear();
   sideKinds.clear();
   mapSide.reset();  // [minimap]
-  frames.~SimFrames();  // (the beats of the game before: none; it holds a lock, so it is made anew in its place)
-  new (&frames) SimFrames();
-  frames.SetFocusArmy(focusArmy);
-  if (world) frames.SetSightGrid(static_cast<float>(world->map.width), static_cast<float>(world->map.height));
-  frame = Frame{};
-  events.clear();
-  simArmyColors.clear();
-  armyColors.clear();
-  lastTick = 0;
+  if (!keepGame) {  // ([devicelost] not for the same game on a world made anew: its beats, its armies and what was seen stay)
+    frames.~SimFrames();  // (the beats of the game before: none; it holds a lock, so it is made anew in its place)
+    new (&frames) SimFrames();
+    frames.SetFocusArmy(focusArmy);
+    if (world) frames.SetSightGrid(static_cast<float>(world->map.width), static_cast<float>(world->map.height));
+    frame = Frame{};
+    events.clear();
+    simArmyColors.clear();
+    armyColors.clear();
+    lastTick = 0;
+    seen.clear();
+    seenCells = 0;
+  }
   mapGround.clear();
   mapPixels.clear();
   mapWidth = mapHeight = 0;
   mapHour = mapWeather = -100;
+  mapWaiting = false;  // ([devicelost] a ground's picture left on a card that is gone)
   std::fill(mapRect, mapRect + 4, 0.0f);
-  seen.clear();
-  seenCells = 0;
   iconKinds.clear();  // (the old world's icons')
   depthIsWindow = false;
   lightKnown = false;
@@ -1025,6 +1481,7 @@ const std::vector<uint32_t>& WorldPicture::Draw(const Camera& camera, int width,
   Impl& m = *impl_;
   width = std::max(width, 16);
   height = std::max(height, 16);
+  if (m.Lost()) return m.pixels;  // [devicelost] (the last picture, until RecoverDevice)
   if (!m.world) {
     m.pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0xff000000u);
     m.ServiceLoads(m.loadBudgetMs);  // [bgload]
@@ -1081,7 +1538,7 @@ void WorldPicture::SetLowLatency(bool on) {
 }
 
 void WorldPicture::WaitForNextFrame() {
-  if (impl_->device && impl_->HostShows()) impl_->device->WaitForNextFrame();
+  if (impl_->device && impl_->HostShows() && !impl_->Lost()) impl_->device->WaitForNextFrame();  // ([devicelost] no wait on a lost device)
 }
 
 void WorldPicture::SetInterfaceLayer(const uint32_t* pixels, int width, int height, int pitch, int x, int y, int w, int h) {
@@ -1115,6 +1572,7 @@ void WorldPicture::SetInterfaceLayer(const uint32_t* pixels, int width, int heig
 void WorldPicture::DrawToWindow(const Camera& camera, int width, int height, double tick) {
   Impl& m = *impl_;
   if (!m.device || !m.HostShows()) return;
+  if (m.Lost()) return;  // [devicelost] (nothing is drawn with a lost device: the host calls RecoverDevice)
   width = std::max(width, 16);
   height = std::max(height, 16);
   if (m.world && m.photo.on) {  // (photomode) a frame of the photo being made, then the window as it was when it began
@@ -1282,7 +1740,7 @@ void WorldPicture::Impl::LayBackdrop(int width, int height, bool worldDrawn) {
 void WorldPicture::LifeBarAnchors(const Camera& camera, int width, int height, double tick, std::vector<LifeBarAnchor>* out) {
   Impl& m = *impl_;
   out->clear();
-  if (!m.world || !m.device) return;
+  if (!m.world || !m.device || m.Lost()) return;  // ([devicelost] no frame begun on a lost device)
   if (!m.prepared) {
     PrepareWorld(camera, std::max(width, 16), std::max(height, 16), tick);
     m.prepared = true;
@@ -1342,6 +1800,7 @@ void WorldPicture::TakeStats(float endMs) {
 void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, double tick) {
   Impl& m = *impl_;
   const auto t0 = std::chrono::steady_clock::now();
+  if (!m.photoFrame) m.shownCamera = camera, m.shownCameraKnown = true;  // [devicelost] (RecoverDevice warms the world made anew by it)
   // (photomode: a photo's frame is drawn at its own size into the device's photo window; the window keeps its size)
   if (!m.photoFrame && (m.device->Width() != width || m.device->Height() != height)) m.device->Resize(width, height);
   if (m.simArmyColors.empty()) m.simArmyColors = m.frames.ArmyColors();
@@ -1349,6 +1808,10 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
   m.world->focusArmy = m.focusArmy > 0 ? m.focusArmy - 1 : -1;
   m.world->alliedArmies = m.allies;
   m.world->lifeBarsOnEnemies = m.lifeBarsOnEnemies;
+  m.world->pauseMarksOnAllies = m.alliesPauseMarks;  // [pausemark2]
+  m.world->wrecksOnceSeen = m.wrecksOnceSeen;
+  m.world->wreckPoses = m.wreckPoses;  // [wreckpose]
+  m.world->water.strongMirror = m.strongWaterMirror;  // [seamirror]
   m.world->effectsLook = m.remasteredEffects ? World::EffectsLook::Remastered : World::EffectsLook::Original;
   m.world->effectsQuality = m.effectsQuality;
   m.world->upscale = m.upscale;
@@ -1405,8 +1868,9 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
 
   // [heldworld] (the interface's request 45 R2: a replay's jump back holds its last picture while the world is not shown)
   // With the world not shown nothing is made ready to draw: the frame begins black, and of what the game said only what
-  // lasts is kept (the scenery knocked down, the ground laid flat); its effects and hits of the moment are let go, and the
-  // units are where the game has them at the first frame shown again.
+  // lasts is kept (the scenery knocked down, the ground laid flat, and of its effects those that hang on something or lie
+  // on the ground: Effects::QueueHeld); its effects and hits of the moment are let go, and the units are where the game has
+  // them at the first frame shown again.
   if (!m.worldShown) {
     const float black[4] = {0, 0, 0, 1};
     const auto t1 = std::chrono::steady_clock::now();
@@ -1416,6 +1880,7 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
     m.playingNow = playing;
     if (playing) {
       m.frames.TakeEffectEvents(&m.events);
+      m.world->effects.QueueHeld(std::move(m.events), shown);  // [heldworld] (what lasts of them, for when it is shown again)
       m.events.clear();
       std::vector<FramePropEvent> changed;
       m.frames.TakePropEvents(&changed);
@@ -1430,9 +1895,9 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
     return;
   }
 
-  const float clear[4] = {0.05f, 0.06f, 0.08f, 1}, black[4] = {0, 0, 0, 1};
+  const float clear[4] = {0.05f, 0.06f, 0.08f, 1};
   const auto t1 = std::chrono::steady_clock::now();
-  m.device->BeginFrame(m.worldShown ? clear : black);
+  m.device->BeginFrame(clear);
   const auto t2 = std::chrono::steady_clock::now();
   m.stats.waitMs = std::chrono::duration<float, std::milli>(t2 - t1).count();
   // [views] with views, view 0 at its own place's size (where it does not fill the window: drawn into a picture of its own),
@@ -1523,6 +1988,11 @@ void WorldPicture::SetAllies(const std::vector<int>& armies) {
 }
 
 void WorldPicture::SetLifeBarsOnEnemies(bool on) { impl_->lifeBarsOnEnemies = on; }
+void WorldPicture::SetAlliesPauseMarks(bool on) { impl_->alliesPauseMarks = on; }
+
+void WorldPicture::SetWrecksOnceSeen(bool on) { impl_->wrecksOnceSeen = on; }  // [wrecksseen]
+void WorldPicture::SetWreckPoses(bool on) { impl_->wreckPoses = on; }  // [wreckpose]
+void WorldPicture::SetStrongWaterMirror(bool on) { impl_->strongWaterMirror = on; }  // [seamirror]
 
 void WorldPicture::SetRemasteredEffects(bool on) { impl_->remasteredEffects = on; }
 
@@ -1576,6 +2046,196 @@ void WorldPicture::SetHiddenOutlines(bool on) {
 }
 
 bool WorldPicture::RayTracingSupported() const { return impl_->device && impl_->device->RayTracing(); }
+
+// [gtx1080] (world_picture.h) The rule, from what the card held in the measures of 2026-11-14 (SETONS_R, eight M28 armies, the
+// game's full set of looks, --card-memory 8192, the most of the card's memory a run held, MemoryInUse, MB):
+//                              beat 3000 near   beat 9000 near   beat 9000, the whole map
+//   1440p, full textures            6412             7744              7771
+//   the same, shadow map 2048       6215             7548              7599
+//   the same, shadow map 1024       6188             7506              7552
+//   Medium textures                 3238             5235              5260
+//   Low textures                    2280             3313              3340
+//   1080p, full textures            6234 (about 120 MB less a megapixel less)
+// (about 3 GB of the full textures are those World makes ahead while the game starts: what a game will draw later.) Ray
+// tracing added some 150 MB at beat 3000 (kRaysMore: a margin over that). A gigabyte of the card is left to the system and
+// other programs (kSpare). The shadow map's size saves too little to be worth a step of its own.
+//  - ray tracing, and memory for full textures and the rays: Ultra (4), full textures;
+//  - memory for full textures: High (3), full textures;
+//  - memory for Medium textures (an 8 GB card: a GTX 1080's at 1080p and 1440p): High, Medium textures;
+//  - memory for Low textures: Medium (2), Low textures;
+//  - under that: Low (1), Low textures, the shadow map at 1024.
+// At sizes other than 1440p the pictures of the scene are taken to grow with the pixels (kPerMegapixel).
+void WorldPicture::SetShippedShaderCache(const std::string& folder) { gfx::SetShippedShaderCache(folder); }  // [firststart]
+
+void WorldPicture::ShaderWork(int* compiled, int* fromCache, int* compiling) {  // [firststart] (world_picture.h)
+  const gfx::ShaderCounts c = gfx::ShaderCountsNow();
+  if (compiled) *compiled = c.compiled;
+  if (fromCache) *fromCache = c.fromCache;
+  if (compiling) *compiling = c.compiling;
+}
+
+WorldPicture::PresetSuggestion WorldPicture::SuggestedPreset() const {
+  PresetSuggestion s;
+  gfx::Device* device = impl_->device.get();
+  if (!device) return s;
+  const double card = static_cast<double>(device->CardMemory()) / (1 << 20);  // MB
+  const bool rays = device->RayTracing();
+  const double megapixels = static_cast<double>(device->Width()) * static_cast<double>(device->Height()) / 1e6;
+  constexpr double kFull = 7800, kMedium = 5300, kLow = 3350;  // (the late game's most at 1440p, 3.69 megapixels, by texture detail)
+  constexpr double kRaysMore = 400, kPerMegapixel = 130, kSpare = 1024;
+  const double more = (megapixels - 3.69) * kPerMegapixel;
+  char why[400];
+  if (card <= 0) {
+    s.preset = 3;
+    s.reason = "the card's memory is not known: High with full textures, the game's own start";
+    return s;
+  }
+  if (rays && card >= kFull + more + kRaysMore + kSpare) {
+    s.preset = 4;
+    snprintf(why, sizeof why, "ray tracing, and %.0f MB of the card's own: Ultra with full textures (a late game holds about %.0f MB at %.1f megapixels; a "
+             "gigabyte to spare)", card, kFull + more + kRaysMore, megapixels);
+  } else if (card >= kFull + more + kSpare) {
+    s.preset = 3;
+    snprintf(why, sizeof why, "%s; %.0f MB of the card's own: High with full textures (a late game holds about %.0f MB at %.1f megapixels; a gigabyte to spare)",
+             rays ? "ray tracing, but not the memory for it beside full textures" : "no ray tracing (Ultra's one look more)", card, kFull + more, megapixels);
+  } else if (card >= kMedium + more + kSpare) {
+    s.preset = 3;
+    s.textureLevel = 1;
+    snprintf(why, sizeof why, "%s; %.0f MB of the card's own: High with Medium textures (full ones: a late game holds about %.0f MB at %.1f megapixels, too "
+             "near the card's size; Medium about %.0f MB)", rays ? "ray tracing, but not the memory for it" : "no ray tracing", card, kFull + more, megapixels,
+             kMedium + more);
+  } else if (card >= kLow + more + kSpare) {
+    s.preset = 2;
+    s.textureLevel = 2;
+    snprintf(why, sizeof why, "%.0f MB of the card's own: Medium with Low textures (a late game holds about %.0f MB with them at %.1f megapixels)", card,
+             kLow + more, megapixels);
+  } else {
+    s.preset = 1;
+    s.textureLevel = 2;
+    s.shadowQuality = 1;
+    snprintf(why, sizeof why, "%.0f MB of the card's own: Low with Low textures and the smallest shadow map (even they hold about %.0f MB at %.1f megapixels)",
+             card, kLow + more, megapixels);
+  }
+  s.reason = why;
+  return s;
+}
+
+// [vram] (world_picture.h, EstimateCardMemory; the interface's request 57) The card's memory a set of settings takes, by part.
+// The measures, 2026-11-14 (_scratch/render/t1114/card/runs.txt, the morning's; t1114/vram/runs/, vruns.sh, the afternoon's):
+// SETONS_R, the M28 session of eight armies (config_fog.lua, seed 3977804112, --fixed-step), Chris's full looks
+// (helpers/snowhitch/looks.sh), 2560x1440 (3.6864 megapixels), MSAA 4 (the game's default), noon, clear, rays off unless said,
+// --card-memory 8192 (a card of 8 GB imitated: a budget of 7931 MB); a run's figure is "the most" its card memory held over 90
+// frames (Device::MemoryInUse). The late game: beat 9000, near the first land factory (680,341,70,50,20) or over the whole map
+// (512,512,700,65,0). What World makes ahead (readAhead) takes the card's room while there is room (World::PrepareAhead: used
+// + 1 GB under 85 % of the budget), so a part switched off is filled again by it: the afternoon's runs are each one change
+// against a base WITHOUT read-ahead (v_base 6509 MB; again at the end, v_base2, 6510; the morning's same run 6511).
+//  - textures and world (the rest: the map, the units' models, the effects, the fixed buffers): what a late game needs without
+//    read-ahead, by texture detail: High 6427 (near 6509 / 6510 / 6511, far 6344: the cameras' mean), Medium 2949 (far; the
+//    near camera not run), Low 2111 (v_td2, near); less the parts below (at that detail): the textures what is left after the
+//    world, the world 410 (High: 6427 less the textures the log counts, 5028 the cameras' mean, back with the ground's and the
+//    weather's own 604, less the parts below, 1593).
+//  - made ahead, on top, at the 8 GB budget: High 1330 (near 7744 - 6511 = 1233, far 7771 - 6344 = 1427: the mean), Medium
+//    2311 (far 5260 - 2949), Low 1202 (near 3313 - 2111). It is a cache: it only fills room the budget leaves, so with High
+//    textures it stops at the room (2120 of the some 3900 textures made; Medium and Low make all of them), it is less on a
+//    smaller card and more on a larger one (the card's own 24 GB, no imitation: far, 12481 MB held, 8189 MB of textures made
+//    ahead, against 7771 and 3249 at 8 GB). It never pushes the card over its budget: a host may leave it out of a warning.
+//  - window, anti_aliasing (all that grows with the pixels): 125 MB a megapixel at MSAA 4 without upscaling (1920x1080 against
+//    2560x1440, beat 3000, rays off: g_ 6234 -> 6435, 6234 -> 6437, 6234 -> 6437, 6236 -> 6437: +202 MB for 1.6128 megapixels;
+//    the same made ahead in both, 2710 MB; the smaller scene s_ 2869 -> 3068: 124), split by two runs: MSAA 1 (v_msaa1 6353,
+//    -156: 14.1 MB a megapixel a sample more than one) and FSR 1 at 0.59 (v_fsr1 6313, -196 for the 2.4032 megapixels not drawn:
+//    the scene's 81.6 a drawn megapixel at 4 samples, 39.2 of it at one); the window's own size the rest, 43.4.
+//    (MSAA 2 and 8 and other shares of FSR are by this rule, not run.)
+//  - fsr3: FSR 3's own at the window's size: v_fsr3 (0.59, one sample) 6501 against v_msaa1 6353: +148, with the scene's 94.3
+//    not drawn: 242.3, 65.7 a megapixel.
+//  - frame_generation: v_fg (one sample) 6676 against v_msaa1 6353: +323, 87.6 a megapixel.
+//  - shadows: the sun's shadow map, 256 MB at 4096, a quarter of it at each halving (16 bytes a texel: 256, 64, 16). Measured
+//    4096 -> 2048: -196, -172 (High, near and far), -193, -214 (Medium): 194 against 192; 4096 -> 1024: -238, -219: 229
+//    against 240.
+//  - ray_tracing: 200 (beat 9000, rays on against off, read-ahead on: near 7881 - 7744 = 137, far 7917 - 7771 = 146, each with
+//    56 MB of textures fewer made ahead for want of room: 193, 202; beat 3000 at 1080p +154 to +170, the smaller scene +155 to
+//    +182; the same at 1080p and 1440p, so not by the window's size).
+//  - soft_shadows: 0 (v_nosoft 6509, the base's own: a constant of the sun's shader; the contact shadows ride the occlusion
+//    pass, which is there without them). (The game's bundle also switches the shadow mask and the half-size occlusion, which
+//    the viewer's --soft-shadows does not: those were not measured.)
+//  - atmosphere: 68 (v_noatmos 6441); ground_detail: 450 (v_noground 6059; 279 of it textures, the log's count, which follow the
+//    texture detail); weather_effects: 325 (v_noweather 6184; all of it textures: the log counts 458 fewer); surround: 33
+//    (v_nosurround 6476, SETONS_R's sculpted land; a map without one has nothing there).
+//  - the looks' textures by the texture detail: as the base's (the log's count): Medium 1393 / 4932 = 0.282 (far), Low 545 /
+//    5124 = 0.106 (near).
+// Every m_9000 run of the morning and every run of the afternoon comes within 10 % (most within 2 %), but for the 24 GB one
+// (above). The game's size: only Large is measured; Small and Medium give the parts that grow with the game (textures, made
+// ahead, the world) 0 and measured false. The margin: 10 % of the sum, and for each part not measured the most it may be
+// (Small, Medium: the large game's figure for it at these settings; the shadow map with Shadow Fidelity Off: 16 MB, a 1024 one).
+WorldPicture::CardMemoryEstimate WorldPicture::EstimateCardMemory(const CardMemoryChoice& c) {
+  // (the numbers, MB, and MB a megapixel; how each was found: above)
+  static constexpr double kTextures[3] = {4424, 1380, 648}, kMadeAhead[3] = {1330, 2311, 1202}, kTextureShare[3] = {1, 0.282, 0.106};
+  constexpr double kWorld = 410, kWindowOut = 43.4, kScene = 39.2, kSample = 14.1, kFsr3 = 65.7, kFrameGen = 87.6;
+  constexpr double kShadow4096 = 256, kRays = 200, kSoftShadows = 0, kAtmosphere = 68, kSurround = 33;
+  constexpr double kGroundOther = 171, kGroundTextures = 279, kWeatherTextures = 325;
+  CardMemoryEstimate e;
+  e.parts.reserve(14);
+  double notCounted = 0;  // (the most the parts not measured may be)
+  auto part = [&](const char* id, const char* name, double mb, bool measured, double most) {
+    CardMemoryPart p;
+    p.id = id;
+    p.name = name;
+    p.megabytes = measured ? std::max(mb, 0.0) : 0.0;
+    p.measured = measured;
+    if (!measured) notCounted += std::max(most, 0.0);
+    e.totalMB += p.megabytes;
+    e.parts.push_back(p);
+  };
+  const bool large = c.gameSize == CardMemoryChoice::GameSize::Large;
+  const int detail = std::clamp(c.textureDetail, 0, 2);
+  const double megapixels = static_cast<double>(std::max(c.width, 1)) * static_cast<double>(std::max(c.height, 1)) / 1e6;
+  const int samples = c.samples >= 8 ? 8 : c.samples >= 4 ? 4 : c.samples >= 2 ? 2 : 1;
+  const bool fsr3 = c.temporalUpscale && samples == 1;             // (SetTemporalUpscale: with MSAA on, FSR 1 stays)
+  const bool frameGeneration = c.frameGeneration && samples == 1;  // (SetFrameGeneration: with MSAA on, nothing)
+  const double share = std::clamp(static_cast<double>(c.upscale), 0.25, 1.0);
+  const double sceneMegapixels = megapixels * share * share;
+  const double made = c.readAhead ? kMadeAhead[detail] : 0;
+  part("textures", "Textures", kTextures[detail], large, kTextures[detail]);
+  part("made_ahead", "Made ahead (what the armies may build)", made, large, made);
+  part("world", "Map, units and effects", kWorld, large, kWorld);
+  part("window", "Screen size", megapixels * kWindowOut + sceneMegapixels * kScene, true, 0);
+  part("anti_aliasing", "Anti-aliasing (MSAA)", sceneMegapixels * (samples - 1) * kSample, true, 0);
+  part("fsr3", "FSR 3 upscaling", fsr3 ? megapixels * kFsr3 : 0, true, 0);
+  part("frame_generation", "Frame generation", frameGeneration ? megapixels * kFrameGen : 0, true, 0);
+  if (c.shadowSize > 0) {
+    const double side = std::clamp(c.shadowSize, 512, 8192) / 4096.0;
+    part("shadows", "Shadows", kShadow4096 * side * side, true, 0);
+  } else {
+    part("shadows", "Shadows", 0, false, kShadow4096 / 16);
+  }
+  part("soft_shadows", "Soft shadows", c.softShadows ? kSoftShadows : 0, true, 0);
+  part("ray_tracing", "Ray tracing", c.rayTracing ? kRays : 0, true, 0);
+  part("atmosphere", "Atmosphere and clouds", c.atmosphere ? kAtmosphere : 0, true, 0);
+  part("ground_detail", "Ground detail", c.groundDetail ? kGroundOther + kGroundTextures * kTextureShare[detail] : 0, true, 0);
+  part("weather_effects", "Weather effects", c.weatherEffects ? kWeatherTextures * kTextureShare[detail] : 0, true, 0);
+  part("surround", "Land outside the map", c.surround ? kSurround : 0, true, 0);
+  e.marginMB = 0.10 * e.totalMB + notCounted;
+  return e;
+}
+
+// [vram] (world_picture.h)
+double WorldPicture::AdapterMemoryMB() { return static_cast<double>(gfx::Device::AdapterMemory()) / (1024.0 * 1024.0); }
+
+// [vram] (world_picture.h)
+WorldPicture::CardMemoryNow WorldPicture::CardMemory() const {
+  CardMemoryNow n;
+  gfx::Device* device = impl_->device.get();
+  if (!device) return n;
+  constexpr double kMB = 1024.0 * 1024.0;
+  n.totalMB = static_cast<double>(device->CardMemory()) / kMB;
+  uint64_t budget = 0, used = 0;
+  if (device->MemoryBudget(&budget, &used)) {
+    n.budgetMB = static_cast<double>(budget) / kMB;
+    n.usedMB = static_cast<double>(used) / kMB;
+  } else {
+    n.usedMB = static_cast<double>(device->MemoryInUse()) / kMB;
+  }
+  return n;
+}
 
 void WorldPicture::SetTextureDetail(int drop) { impl_->textureDetail = std::clamp(drop, 0, 2); }
 
@@ -1749,6 +2409,10 @@ const std::vector<uint32_t>& WorldPicture::DrawMinimap(int width, int height, bo
   height = std::max(height, 16);
   if (!m.world || !m.world->HaveMap()) {
     m.mapPixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0xff000000u);
+    return m.mapPixels;
+  }
+  if (m.Lost()) {  // [devicelost] (as last drawn, until RecoverDevice)
+    m.mapPixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height), 0xff000000u);
     return m.mapPixels;
   }
   if (m.photo.on && m.mapWidth == width && m.mapHeight == height) return m.mapPixels;  // (photomode: as last drawn while a photo's frames are)
@@ -2050,7 +2714,7 @@ bool WorldPicture::TakePhoto(const Camera& camera, int width, int height, double
   pixels->clear();
   if (madeWidth) *madeWidth = 0;
   if (madeHeight) *madeHeight = 0;
-  if (!m.world || !m.device || width < 16 || height < 16) return false;
+  if (!m.world || !m.device || m.Lost() || width < 16 || height < 16) return false;  // ([devicelost] no photo on a lost device)
   if (m.prepared) {  // (a frame LifeBarAnchors began for the next Draw: ended unseen; that Draw prepares its own)
     m.device->EndFrame(nullptr, false);
     m.prepared = false;
@@ -2261,7 +2925,7 @@ WorldPicture::WeatherNames WorldPicture::WeatherKinds() {
 float WorldPicture::FocusAt(float x, float y) {
   Impl& m = *impl_;
   gfx::CardMemoryWarmUp();  // (photofix2: as SetPhotoMoment)
-  if (!m.world || !m.device || m.photo.on || !m.depthIsWindow) return 0;
+  if (!m.world || !m.device || m.Lost() || m.photo.on || !m.depthIsWindow) return 0;  // ([devicelost])
   if (m.prepared) {  // (a frame LifeBarAnchors began for the next Draw: ended unseen; that Draw prepares its own)
     m.device->EndFrame(nullptr, false);
     m.prepared = false;
@@ -2275,7 +2939,7 @@ float WorldPicture::FocusAt(float x, float y) {
   return m.focus->Read(w.post.Depth(), w.view.width, w.view.height, x * sx, y * sy, false, w.camera, water);
 }
 
-bool WorldPicture::StartPhoto(const Camera& camera, int width, int height, double tick, int supersample) {
+bool WorldPicture::StartPhoto(const Camera& camera, int width, int height, double tick, int supersample, int settleFrames) {
   Impl& m = *impl_;
   Impl::Photo& p = m.photo;
   if (p.assembling && p.ready) {  // (one put together and never asked for)
@@ -2283,7 +2947,7 @@ bool WorldPicture::StartPhoto(const Camera& camera, int width, int height, doubl
     p.assembling = false;
     p.done = true;
   }
-  if (!m.world || !m.device || p.on || p.assembling) return false;
+  if (!m.world || !m.device || m.Lost() || p.on || p.assembling) return false;  // ([devicelost])
   if (p.done) {  // (one made and never taken: let go of)
     p.done = false;
     p.pixels.clear();
@@ -2318,7 +2982,8 @@ bool WorldPicture::StartPhoto(const Camera& camera, int width, int height, doubl
   }
   p.camera = camera;
   p.tick = tick;
-  p.settle = 8;
+  p.settle = std::clamp(settleFrames, 0, 64);  // [photosettle]
+  if (const char* e = getenv("MOHO64_PHOTO_SETTLE")) p.settle = std::clamp(atoi(e), 0, 64);  // (checks: how few frames settle a photo)
   p.frame = 0;
   p.tile = 0;
   // (photofix) whether what the window's frames kept is the photo's: the same light for some frames (the moment as it
@@ -2695,6 +3360,14 @@ void WorldPicture::DrawViews(int width, int height) {
     m.viewShadowTriangles += w.meshes.shadowTriangles;
     m.viewGroundTriangles += w.terrain.drawnTriangles;
   };
+  // [views] the views of this frame told to the particles (particles.h, frameViews): an emitter is out of the picture
+  // only when it is out of every one of them. View 0's as the world has it (PrepareWorld began it); the others' from their
+  // cameras, as their Begin below will make them (an inset whose turn this frame is not, too: its picture stays up).
+  w.particles.frameViews.clear();
+  w.particles.frameViews.push_back(w.view);
+  for (size_t i = 1; i < m.views.size(); ++i)
+    w.particles.frameViews.push_back(View::Make(m.views[i].camera, std::max(m.views[i].rect.width, 16), std::max(m.views[i].rect.height, 16),
+                                                static_cast<float>(m.lastTick * 0.1)));
   // view 0
   const bool fills = m.Fills(m.views[0].rect, width, height);
   if (fills) {
@@ -2757,6 +3430,7 @@ void WorldPicture::DrawViews(int width, int height) {
     w.meshes.shadowDetail = shadowDetail;
     s.drawn = true;
   }
+  w.particles.frameViews.clear();  // [views] (a frame without views, or a side picture's, is its own view's alone)
   m.viewsCounted = true;
   ++m.viewFrames;
   // [head2] the second window's views and its layer put together in its picture

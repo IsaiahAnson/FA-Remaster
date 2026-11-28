@@ -68,6 +68,22 @@ def test_run_record_clean_build_and_nothing_else():
     assert rec["mods"] == [] and rec["map"] is None
 
 
+def test_run_record_reads_the_build_stamp():
+    # (core/build_stamp.h, since the upstream merge of 2026-11-28: ui/build_ui.py's "<commit12>[-dirty], moho64ui, ..."
+    # and tools/build_zig.py's "<commit8>[+changes], built ..., x86-64-v2")
+    rec = lagwatch.run_record("info: moho64ui: build 1ca911590abc-dirty, moho64ui, x86-64-v2\n")
+    assert rec["exe_commit"] == "1ca911590abc" and rec["exe_dirty"] is True
+    rec = lagwatch.run_record("info: moho64ui: build 1ca911590abc, moho64ui, x86-64-v2\n")
+    assert rec["exe_commit"] == "1ca911590abc" and rec["exe_dirty"] is False
+    rec = lagwatch.run_record("info: moho64: build 1ca91159+changes, built 2026-11-28 01:00, x86-64-v2, LTO\n")
+    assert rec["exe_commit"] == "1ca91159" and rec["exe_dirty"] is True
+
+
+def test_run_record_unstamped_build_is_not_a_commit():
+    rec = lagwatch.run_record("info: moho64ui: build unstamped build\n")
+    assert rec["exe_commit"] is None
+
+
 # Copied from a replay run's game.log (lagwatch\pic8-base): no "Mod list set to:", only the blueprint loading's list.
 BP_MOD_LINES = '''info: Active game mods for blueprint loading:
 info:         "T2 T3 Storage FAF Rebalanced"  v91 (90b6f6c0-125a-11de-8c30-0800200c9a8c) by Ejionar & Varaxis

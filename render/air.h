@@ -15,6 +15,7 @@
 // in place of the haze and mist formulas; so do particles, trails and the water. The lamps' beams
 // show in it with their shadows: the billboards of shafts.h are left out while it is on.
 #pragma once
+#include <algorithm>
 #include <utility>  // [views] (std::swap)
 #include <cstdint>
 #include <string>
@@ -61,12 +62,19 @@ class Air {
   // air's dust alone (mist and fog scatter it as they are): in clear air a lamp's beam would hardly show,
   // and the game's lamps are meant to be seen.
   float sunInAir = 1, skyInAir = 1, lampsInAir = 150;
+  // [hazeamt] set by the world: the player's amount of haze (World::hazeMist; 1 as made). The dust is that much (a
+  // twentieth at least), and below 1 the lamps' and the small lights' strengthening on it that much more: their beams
+  // stay as they are in air made clearer.
+  float amount = 1;
+  float DustShare() const { return std::clamp(amount, 0.05f, 2.0f); }
+  float DustNow() const { return std::max(dust, 0.0f) * DustShare(); }
   float storm = 0;  // [stormcells] set by the world: in a storm the sun's light in the air is 0.75 (shafts through the deck's gaps)
   float moonShare = 1;  // [starry] set by the world: the moon's light in the air with the starry night (its glow, Chris: "not as strong")
   float pointsInAir = 15;       // the same for the other small lights (flashes of explosions, glows): a battle is not to be a white cloud
   float lampGlowInAir = 0.25f;  // of a beam's glow to all sides near its lamp (lights.h), what the air shows (all of it made halos)
   float sunForward = 0.6f, lampForward = 0.35f;      // how much of it goes on forward (0: alike to all sides)
   float keep = 0.9f;                   // how much of last frame's a cell keeps
+  float frameShare = 1;                // [cloudkeep] this frame's length in 60ths of a second, at most 1 (Clouds::frameShare)
   // [airjitter] at most this much while FSR 3 brings the frame up (`unjittered` set): the upscaler gathers the frames
   // itself, and on the air's own 0.9 it held the air's brighter frames of a camera move for some seconds after (the
   // picture dimmed by about 1% over 3 to 4 s after each zoom at night, Chris's re-test 2026-11-06); at 0.5 that is
@@ -80,6 +88,17 @@ class Air {
   // what it looks at, and the turn of its axis in radians), at least `keepMoving` of it; a frame that keeps less takes two
   // places a cell (less flicker). 0: as much kept in motion as standing, as before. Standing still: as before.
   float letGo = 25, keepMoving = 0.4f;
+  // [airsteady] (Chris's test of 2026-11-09: "flickering headlights", "the map flicker in the high-up view is still there")
+  // A cell took one place a frame, at the same share of its depth in every cell, and while FSR 3 brings the frame up it
+  // keeps only half of the frame before (keepUpscaled). A lamp's beam is far narrower than a cell is deep, so the one
+  // place fell into it in one frame and beside it in the next: the shaft over a headlight jumped from frame to frame.
+  // And from high up, under clouds, the sky's light in a cell was whole or half by which haze the place was drawn from
+  // (GatherSpread), in all cells at once: the whole view pulsed. Now each cell takes `places` places a frame, evenly
+  // spread over its depth from a start of its own (neighbours and the cells along a column differ, so what a pixel sees
+  // through them is near the mean in every frame), and the sky's light takes the cell's thickness as it is. The mean
+  // is what it was. `steady` false: one place, one start for all, the sky's light by the place, as before.
+  bool steady = true;
+  int places = 4;
   // [sunlight] The light shafts (sunlight.h, World::lightShafts), set by the world before Build: the low band's haze and
   // the haze under the clouds thicken the air, and the band's sunlight near the eye is left to the shafts' pass; `heights`
   // the ground's (Terrain::HeightTexture), `woods` where the woods are (Sunlight::Woods). Off (or none): the gather as

@@ -165,14 +165,16 @@ def play(args, out, extra):
 
 # ---- the run's record ----
 
-R_BUILD = re.compile(r'moho64: build (\S+?)(\+dirty)?\s*$', re.M)
+# (core/build_stamp.h's stamp: "<commit>[-dirty], moho64ui, ..." from ui/build_ui.py, "<commit>[+changes], built ..."
+# from tools/build_zig.py; before it, "<commit>[+dirty]". "unstamped build" names no commit)
+R_BUILD = re.compile(r'moho64(?:ui)?: build ([0-9a-f]{7,40})([+-](?:dirty|changes))?(?=[,\s]|$)', re.M)
 R_REPLAY_FILE = re.compile(r"moho64ui: this game's replay is (.+)$", re.M)
 R_MOD = re.compile(r'\[(?:SIM|UI)\] "(.*)"\s+v\S+ \(([^)]+)\) by ')
 R_BP_MOD = re.compile(r'^\S*\s+"(.*)"\s+v\S+ \(([^)]+)\) by ')  # (a line of "Active game mods for blueprint loading:")
 
 
 def run_record(log_text):
-    """The build (from the exe's 'moho64: build <sha>[+dirty]' line), the mods of the last 'Mod list set to:' (a replay
+    """The build (from the exe's 'moho64ui: build <sha>[-dirty], ...' line), the mods of the last 'Mod list set to:' (a replay
     or a game without the lobby has none: then those of the last 'Active game mods for blueprint loading:') and the
     map(s) played. A key the log does not have is None (an older exe, a replay with no mod list)."""
     rec = {'exe_commit': None, 'exe_dirty': None, 'mods': [], 'map': None}

@@ -305,13 +305,18 @@ int l_CreateAnimator(lua_State* L) {
 }
 int l_PlayAnim(lua_State* L) {  // (anim [, looping]) -> SetAnimationResource 0x63fba0
   Animator* a = A(L);
+  // cfunc_CAnimationManipulatorPlayAnimL 0x6406f0: an animation given as nil (lua_type 0, 0x640747..0x640751) is
+  // nothing: no error, the manipulator unchanged, and NO value returned (eax = 0 results). A value that is no string
+  // is a type error (0x6407c4: LuaObject::TypeError 0x9072d0, "string"); an empty name an error "PlayAnim: Got empty
+  // filename" (0xe220bc). Seen (weapons range m_aeoland2 / m_aeonav1): Antares' ualx401 OnShieldEnabled and gmas308
+  // OnCreate play bp fields that are nil (Display.AnimationOpen, Weapon[i].AnimationOpen); the original logs nothing
+  // and the scripts go on, ours raised "PlayAnim: invalid animation" (59 errors) and cut them short.
+  if (lua_type(L, 2) == LUA_TNIL) return 0;
   const char* path = lua_tostring(L, 2);
-  // (no name, nil or "": FAF's CConstructionStructureUnit.OnCreate asks for Display.AnimationOpen, which Reclaim Turret
-  // Aggressive's turrets and Ultra Shields' FRL0101 do not have, and FAF logs no error for it; the animator is then
-  // one with no animation, as for a file that cannot be read, and the script goes on)
-  static const ScaAnim kNoAnim;
+  if (!path) return luaL_error(L, "attempt to string a %s value", lua_typename(L, lua_type(L, 2)));
+  if (!*path) return luaL_error(L, "PlayAnim: Got empty filename");
   a->looping = lua_gettop(L) > 2 && lua_toboolean(L, 3);
-  const ScaAnim& h = path && *path ? ReadSca(*Sim::From(L), path) : kNoAnim;
+  const ScaAnim& h = ReadSca(*Sim::From(L), path);
   a->hasAnim = h.ok;
   a->anim = h.ok ? &h : nullptr;
   a->frames = h.frames;
@@ -319,7 +324,12 @@ int l_PlayAnim(lua_State* L) {  // (anim [, looping]) -> SetAnimationResource 0x
   a->time = 0;
   a->watch.clear();
   if (h.ok && a->entity && a->entity->skeleton)
-    for (const std::string& n : h.names) a->watch.push_back(a->entity->skeleton->Find(n));
+    // (0x63fc61: CAniSkel::FindBoneIndex 0x54a7b0, a byte-exact compare: an animation bone named 'torso' does not
+    // drive the mesh's 'Torso'. Seen (oracle probes P5H2 / P5H3, FAF 3840 pro replay 4v4_2): the Seraphim commander
+    // 0x700000 (xsl0001) folding into its transport 0x700077 at 9617..9623 with XSL0001_afold.sca, whose bones 1
+    // 'torso' and 3 'Torso' both found the mesh's bone 3 'Torso' in ours: the original's bone 3 keeps its rest place
+    // (0, 0.0438, 0) and only turns; ours moved it to (0, 1.838, -0.13) and the attach put the commander 1.8 lower.)
+    for (const std::string& n : h.names) a->watch.push_back(a->entity->skeleton->FindExact(n));
   // (0x63fc6a: every bone of the animation goes through AddWatchBone 0x63b6d0, which takes the manipulator out
   // of the actor's list and puts it back behind the others of its precedence)
   if (h.ok && !h.names.empty()) a->seq = Sim::From(L)->NextManipSeq();
@@ -489,6 +499,16 @@ void AnimTick(Sim& sim) {
     Advance(a);
   }
   v.resize(w);
+}
+
+void AnimatorsDropPurged(Sim& sim) {
+  if (!sim.animState) return;
+  for (Animator* a : AS(sim).animators) {
+    const Entity* e = a->entity;
+    if (!e || a->unit || !e->destroyQueued || sim.FindEntity(e->handle) == e) continue;
+    a->entity = nullptr;  // (its methods take a missing entity: PlayAnim, SetBoneEnabled)
+    a->alive = false;     // (Gone: AnimTick takes it off the list)
+  }
 }
 
 void ReleaseAnimators(Sim& sim) { sim.animState.reset(); }

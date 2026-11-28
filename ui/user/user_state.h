@@ -118,13 +118,38 @@ class UserState {
     std::string userDir;
     std::function<bool(lua_State* L, const std::string& file, std::string* why)> launchReplay;
     std::function<std::string()> currentReplay;
+    // The window's next shown frame read back and handed to `got` as RGBA bytes (w * h * 4; empty when the renderer
+    // read none back): the screenshot of the report by hand (report.cpp). False, and `got` never called, where the
+    // program draws into no window. Unset: none.
+    std::function<bool(std::function<void(const std::vector<uint8_t>& rgba, int w, int h)> got)> captureWindow;
     // Whether a launched game is loading (the front end's WorldIsLoading(); unset: never).
     std::function<bool()> worldLoading;
+    // Which step of a load is running (moho64ui_LoadStep, for the loading screen's line: Chris, 2026-11-27, the
+    // ideas' number 7): 1 the game's rules read, 2 the simulation started, 3 the interface's state made, 4 the game's
+    // first beats, 5 the map's picture made ready; 0 while nothing loads. Unset: 0.
+    std::function<int()> loadStep;
+    // The main menu's flight as it stands, pushed as a table (moho64ui_MenuFlight, for tests: app/menu_flight.h
+    // PushInfo); unset: moho64ui_MenuFlight returns nil.
+    std::function<void(lua_State* L)> menuFlightInfo;
+    // The graphics device's recovery, for tests (app/game_session.h: GameSession::AskDeviceRecovery and
+    // PushDeviceState behind moho64ui_RecoverDevice and moho64ui_DeviceState); unset: both return nil.
+    std::function<bool(const std::string& mode, std::string* why)> recoverDevice;
+    std::function<void(lua_State* L)> deviceState;
+    // The card's memory as the picture shown sees it (GameSession::CardMemoryNow; moho64ui_CardMemoryNow, the Options'
+    // graphics-memory strip). Unset, or false from it: none known.
+    std::function<bool(double* totalMB, double* budgetMB, double* usedMB)> cardMemoryNow;
+    // The renderer's suggestion for this card (GameSession::SuggestedPreset; moho64ui_SuggestedPreset, the Options'
+    // recommendation). Unset, or false from it: none known.
+    std::function<bool(int* preset, int* textureLevel, int* shadowQuality, std::string* reason)> suggestedPreset;
     // The scripts' clock (CurrentTime, GetSystemTimeSeconds) runs on while a frame's scripts run, as the
     // original's GetSystemTimer does (FA exe 0x955730, which both read): on in a live window; off in a test
     // run, whose clock goes in fixed frame steps.
     bool liveClock = false;
     int width = 1920, height = 1080;    // the head's size in pixels
+    // The heads (root frames) the state makes at StartMainScript: 1, or 2 with the original's second head (its device's
+    // head 1: DisplayMode::heads, main.cpp), head 1 then of head1Width x head1Height pixels.
+    int heads = 1;
+    int head1Width = 0, head1Height = 0;
     // The script that sets the state up: the front end's, or /lua/SessionInit.lua for the state
     // a game's interface runs in (the original makes a new state for every session, FA exe 0x885de0).
     std::string bootScript = "/lua/userInit.lua";
@@ -168,6 +193,9 @@ class UserState {
     // played scanned from its own replay once it is over; `start`: begin that scan now if it is not); unset, or
     // nullptr from it: none (user/replay_timeline.h, moho64ui_GameMoments).
     std::function<ReplayTimelineSource*(bool start)> gameMoments;
+    // The score screen's "watch this moment" (the host's GameSession::AskWatchMoment; moho64ui_WatchMoment): the
+    // game left for its own replay at that beat. Unset: there is none.
+    std::function<bool(uint32_t tick, const std::string& name, std::string* why)> watchMoment;
     // What is shown where the front end plays its background film (the main menu's): a moving
     // picture of the host's; nullptr: nothing is shown there (the film itself is not decoded).
     BackdropSource* backdrop = nullptr;
@@ -245,6 +273,8 @@ class UserState {
     float drag[2] = {0, 0};
     float wheel = 0;
     bool taking = false;
+    // (whose photo is being made: the photo mode's, or the console's remaster_photo; for the console's lines)
+    const char* takingFor = "remaster_photo_mode";
   };
   PhotoModeState photoMode;
   // The follow camera (ours, Chris's approval of 2026-10-23: worldview.cpp FollowCamFrame, its frame
@@ -277,6 +307,9 @@ class UserState {
   // The head's size, also before the main script makes the root frames (the display mode the
   // player's option chose at the start).
   void SetHeadSize(int width, int height);
+  // The second head (Config::heads, head1Width, head1Height), also before the main script makes the root frames:
+  // `heads` 1 or 2 (a frame made already stays: GetNumRootFrames does not change within a state).
+  void SetSecondHead(int heads, int width, int height);
   // A session's state made on the loading thread (main.cpp: with the simulation, before the load is through) gets
   // the session's links when it is handed over: `links`' waitForBeat, groundHeight, beatRunning, beatViews, gameTime,
   // commandSource, ownArmy, world, pace and timeline, and its head size (the window may have been resized meanwhile).
@@ -298,7 +331,9 @@ class UserState {
   // simulation's copies made at each sync point (the engine's SyncSnapshots, sim/sim_snapshot.h: the same code, exact),
   // so no wait for a running beat; through LiveSim only until the first copy exists. False: no such blueprint / none.
   bool BuildSite(const std::string& blueprint, const float at[3], float site[3], bool* canBuild);
-  bool Reclaimable(const float at[3], float within, ReclaimableView* out);
+  // (armyMask: 0 every prop; else a wreck none of those armies has seen is passed over: the option "Wrecks appear
+  // only once seen", LookSettings::wrecksOnceSeen)
+  bool Reclaimable(const float at[3], float within, ReclaimableView* out, uint32_t armyMask = 0);
   // What the scripts ask of the simulation every frame, copied when a beat's sync comes (the
   // simulation is idle then), so that asking never waits for a beat: the focus army's economy
   // (EconomyTotals of sim/sim_view.h, its twelve numbers in order). session_bindings.cpp.
@@ -332,6 +367,10 @@ class UserState {
   bool endGameCopy = false;
   int pauseOwnerCopy = -1;
   std::vector<std::string> commandSourcesCopy;
+  // Each army's command sources (the simulation's Army::sources, the original's user-side army+0x128 set), in the
+  // armies' order: which sources may command it. FAF's scripts take a defeated player's source off every army
+  // (ToObserver's SetCommandSource) where observing is allowed; the focus army's check reads it.
+  std::vector<std::vector<int>> armySourcesCopy;
   bool economyCopied = false;  // (these copies are there: one beat's sync came)
   void CopyFromSimulation();
   // Tests only (moho64ui_PretendBeat, a run with a test script): beatRunning() answers true as if a beat ran on its
@@ -366,6 +405,15 @@ class UserState {
 
 // Preferences: GetPreference / SetPreference / SavePreferences (prefs.cpp).
 void RegisterPrefsBindings(lua_State* L);
+// moho64ui_CardMemoryEstimate / moho64ui_CardMemoryNow (card_memory.cpp: the Options' graphics-memory strip).
+void RegisterCardMemoryBindings(lua_State* L);
+// The report (report.cpp, the report bundle's part (c)): the zip written into "reports" beside the preferences; its
+// file, or "" with `why`. The console's remaster_report [note] and moho64ui_Report([note]).
+std::string WriteReport(lua_State* L, const std::string& note, std::string* why);
+// The automatic crash report (report.cpp): once in a run, when a kept earlier run crashed and has no report yet, the
+// report written onto the Desktop and said on the menu's notice line; its file, or "" with `why`.
+std::string AutoCrashReport(lua_State* L, std::string* why);
+void RegisterReportBindings(lua_State* L);
 void LoadPrefs(lua_State* L, const std::string& file);
 // Take over the original game's profiles once, when our preferences file does not exist yet
 // (Chris's decision, 2026-10-12: take over the player's existing profile once, on first start; read
@@ -381,7 +429,13 @@ int ImportPreferences(lua_State* L, const std::string& source, std::string* why)
 // (func_DoPreload 0x88bee0, USER_SavePreferences 0x8c91a0) and when the program closes
 // (CScApp::Destroy 0x8d0f20); our states each keep a copy, so the host writes at those moments
 // and when a game's state goes (what it changed would be lost with it).
+// The write is never in place: <file>.tmp, read back, then the file before becomes <file>.bak (prefs.cpp).
 void SavePreferencesOf(lua_State* L);
+// Once at the program's start, before anything reads the preferences: a file that is empty or cannot be read as
+// preferences is set aside as <file>.broken_<date>_<time> (never written over, never deleted) and the backup or the
+// save that was under way takes its place. Returns what it did, for the player (empty: nothing); the same text is
+// moho64ui_PrefsNotice()'s.
+std::string CheckPrefsFile(const std::string& file);
 // The text of the game's own /preferences/Game.prefs (moho::kGamePrefsPath, held in memory: sim/session.h),
 // which FAF's /lua/system/Blueprints.lua reads for PreGameData (LoadPreGameData: CurrentMapDir, whose *.bp files
 // load with the rules; IconReplacements): `PreGameData = { ... }` with CurrentMapDir = `mapDir` (the session's
@@ -394,12 +448,17 @@ void RegisterBasicBindings(lua_State* L);
 // A script has asked for the program to end (ExitApplication): the host's loops stop after the
 // frame. One flag for the whole program, whichever state asked.
 bool ExitRequested();
+// The host itself asks for the same end (ours: the graphics device lost for good, GameSession::ServeDevice).
+void RequestExit();
 // A script has asked to leave the running game (ExitGame: back to the front end) or to start it
 // over (RestartSession): 1 or 2, once, then 0 again. The host acts on it between two frames.
 int TakeSessionRequest();
 // The host starts the running game over between two frames, as RestartSession() asks (the replay timeline's jump
 // back: replay_timeline.h).
 void RequestSessionRestart();
+// The host leaves the running game for its replay between two frames (TakeSessionRequest gives 3; the score
+// screen's "watch this moment": GameSession::AskWatchMoment keeps which replay and where).
+void RequestSessionWatch();
 // The world interface provider and a running session's facts (session_bindings.cpp).
 void RegisterSessionBindings(lua_State* L);
 // Units as the interface sees them, selection (user_units.cpp). RefreshUserUnits brings them up
@@ -517,17 +576,41 @@ struct DisplayMode {
   std::vector<DisplayScreen> screens;
   int screen = 0;
   // The Secondary Adapter's screen the program started with (-1: disabled, or a window: the original opens a
-  // second head only in full screen, CScApp::CreateDevice 0x8d0712..0x8d08fe). Not shown yet: the second head's
-  // world view needs a second picture of the renderer's (ui/README.md, the display mode).
+  // second head only in full screen, CScApp::CreateDevice 0x8d0712..0x8d08fe).
   int secondScreen = -1;
-  // Whether the Secondary Adapter's list offers the other screens: only where a second head can be shown (off:
-  // "Disabled" alone, as on a PC with one screen). MOHO64UI_SECOND_HEAD=1 turns it on, for tests.
+  // The heads the program runs with, decided once at the start as the original's device is made once
+  // (docs/ui-dualscreen.md 3.2; main.cpp): 1, or 2 with the second head, a window of its own of secondWidth x
+  // secondHeight (the second screen's own size: full screen there; or the test window below). Every interface state
+  // makes a root frame per head. Window 2 is shown by the renderer's second window (its world view drawn there: the
+  // renderer's answer to ui request 48); without it (--gdi, or it failed) head 1's interface only, its world view black.
+  int heads = 1;
+  int secondWidth = 0, secondHeight = 0;
+  // MOHO64UI_SECOND_WINDOW=WxH / --second-window WxH (tests, and a PC with one screen): head 1 is a framed window of
+  // that size on the primary's screen, also beside a windowed primary. Ours.
+  bool secondWindowTest = false;
+  // Whether the Secondary Adapter's list offers the other screens (where the PC has two screens or more; one screen:
+  // "Disabled" alone, as the original with one adapter): where the renderer's second window can show the second head's
+  // world (the renderer's picture in a window, not --gdi: main.cpp). MOHO64UI_SECOND_HEAD=1 turns it on also without
+  // (tests: headless runs have no window).
   bool secondHeadShown = false;
   // The screen the live window is on (its middle), as last looked at (after it opened and after each change of
   // mode); -1 without a window.
   int windowScreen = -1;
+  // The framed window's place in the preferences (ours, Chris 2026-11-13: "a remembered window place"; the keys are
+  // the original's, Windows.Main.x / y / width / height / maximized, of which it writes the size and "maximized",
+  // 0x8cdd40, and only reads the corner, 0x8d0bdc). `placeKept`: this run opens its window by them and writes them
+  // when the window goes (a live window whose mode the command line left free: main.cpp; run_window.cpp).
+  bool placeKept = false, placeKnown = false, placeMaximized = false;
+  int placeX = 0, placeY = 0;
 };
 DisplayMode& Display();
+// The window's place from the preferences into Display(): Windows.Main.width / height (both there: the window's
+// size, the original's read at 0x8d09ee; else what it was), x / y (placeKnown when both are there), maximized.
+void ReadWindowPlace(lua_State* L);
+// Alt+Enter (ours, Chris 2026-11-13): the other display mode, as if the player had chosen it as the Options'
+// Primary Adapter: a full screen on screen `screen` of Display()'s list (the one the window is on), or a window.
+// The profile's option follows (and the Secondary Adapter's list), unless the command line chose the mode.
+void TogglePrimaryMode(lua_State* L, bool toFull, int screen);
 // A screen mode's key ("width,height,rate" or "width,height,rate,N", see DisplayMode): the screen it names (its
 // adapter), `ownAdapter` when the key has no fourth number; -1 when it is no such key (windowed, disabled,
 // overridden).
@@ -538,7 +621,7 @@ int ScreenOfModeKey(const std::string& key, int ownAdapter);
 // 0x8d37c0; FAF's options.lua sends it whenever the primary's choice changes). Each gives its default.
 void SetupPrimaryAdapterSettings(lua_State* L);
 void SetupSecondaryAdapterSettings(lua_State* L, bool windowed);
-// The program's own looks, each a player's choice in the game's Options menu (Video tab; Chris,
+// The program's own looks, each a player's choice in the game's Options menu (Remastered tab; Chris,
 // 2026-10-15: "The new looks will go into options menu for each player"). The options send them
 // as console commands (remaster_effects, remaster_effects_quality, remaster_tracers,
 // remaster_rich_ground, remaster_snow_tracks; keymap.cpp), and the game's picture takes them
@@ -601,6 +684,49 @@ struct LookSettings {
   // its army's colour (true, the default: Team colour) or in its faction's own (Faction colour: UEF blue for a red
   // player's units). Console remaster_lamp_colour team|faction.
   bool lampsTeamColour = true;
+  // Wrecks Appear Once Seen (ours, Chris 2026-11-13; OFF by default = the original's and FAF's way: a wreck made out
+  // of sight shows under the fog at once and the reclaim cursor and labels answer over it). On: a unit's wreck is in
+  // the picture (the renderer's WorldPicture::SetWrecksOnceSeen), under the reclaim cursor and among FAF's reclaim
+  // labels only once the focus army or an ally has had its place in sight (the engine's PropSeenBy and
+  // ReclaimableAt's armyMask, Sim::collectPropsSeen; ui requests engine 61, renderer 53). Trees, rocks, the map's
+  // own wrecks and a death's scorch and smoke are never held back; an observer sees everything. Console
+  // remaster_wrecks_once_seen 0|1.
+  bool wrecksOnceSeen = false;
+  // Allies' Pause Marks (ours, Chris 2026-11-13: "I don't think I should be able to see what allies pause", then, told
+  // that the original marks them too, "yeah lets make it an option"): the pause mark on allies' paused or switched-off
+  // units as on one's own (true, the default: the original's icon pass marks every unit of an allied army, 0x85bd99
+  // IArmy::IsAlly) or on the focus army's own units only. The renderer's WorldPicture::SetAlliesPauseMarks (his answer
+  // to ui request 54, render e4a967c1; the mark itself now sits on the unit's icon place as the original's). Console
+  // remaster_allies_pause_marks 0|1.
+  bool alliesPauseMarks = true;
+  // Wreck Poses (the renderer's request of 2026-11-17, render 7b30aa05, with the engine's batch 173; by Chris's rule
+  // that a look is a player's option): a unit's wreck keeps the pose its unit died in, as in the original (true, the
+  // default: a tank's turret stays turned, a walker lies as it fell), or every wreck in its resting pose (false, as
+  // the remaster drew them until then). The renderer's WorldPicture::SetWreckPoses. Console remaster_wreck_poses 0|1.
+  bool wreckPoses = true;
+  // Land Mirrored in Water (the renderer's WorldPicture::SetStrongWaterMirror, render 507b42ca; Chris to the renderer,
+  // 2026-11-17: "Yes, default on"; an option by his rule that a new look keeps the earlier way): without ray tracing
+  // the water mirrors land and rocks strongly, as the ray-traced mirror does (true, the default), or as the remaster
+  // drew it until then, mostly the sky (false). With ray tracing on it changes nothing. Console
+  // remaster_land_mirror 0|1.
+  bool strongWaterMirror = true;
+  // Vapour Contrails (the renderer's World::ribbons.contrailVapour, render 74a8c0c7 [contrailvapour]; Chris, 2026-11-20:
+  // "Yes add the option for contrails"; an option by his rule that a new look keeps the earlier way): an aircraft's
+  // contrail is drawn as vapour: pale, lit by the hour's sun or moon as a thin cloud is, lighting nothing (true, the
+  // default: the look since that render), or as the remaster drew it until then: a bright trail by the tracers' rule,
+  // as bright at night as by day (false). Console remaster_contrail_vapour 0|1.
+  bool contrailVapour = true;
+  // Shadows of Trees Outside the Map (the renderer's World::surroundTreeShadows, render ffc7877c [surshadow],
+  // 2026-11-21): the trees that stand on the land outside the map cast real shadows (true: the look since that
+  // render; needs shadows, the modern look and the surround's detail), or none as before (false). In no preset;
+  // 0.12 ms of the card a frame at most (the renderer's measure). Console remaster_outside_shadows 0|1.
+  bool outsideShadows = true;
+  // Head Lamp Colour (the renderer's request 78, Chris's test of 2026-11-13 on the redone units' head lamps: "option
+  // for either or follow the color of your team color is best"; World::headLampColour): 0 White (as the units' files
+  // have them: a flashlight's warm white), 1 Faction (the faction's own colour: the UEF's blue), 2 Team (the army's
+  // colour: the default here, Chris's "is best"; the renderer's own default is 0). The lamps are the remaster's: the
+  // original's units have none. Console remaster_head_lamp_colour white|faction|team (0|1|2).
+  int headLampColour = 2;
   // Scorch Glow (the renderer's HotMetal::softScorch, render 5d77cf6; Chris: the remastered look the default, the old one
   // kept): a death's fresh scorch on the ground with hot metal on: soft (true, the default: a deep-red bed with bright
   // cracks) or bright (the earlier orange-hot sheet). Console remaster_scorch soft|bright.
@@ -617,9 +743,11 @@ struct LookSettings {
   //  - unitDetail (World::unitDetail 1 / 0, render 5ee436a; Chris, a factory's side 'feels too low res'): a grain finer
   //    than a texel in a remastered unit's paint and relief where its textures are magnified (the nearest zoom only;
   //    none at play zoom); off: as before. Console remaster_unit_detail 0|1.
-  //  - cloudMix (World::clouds.mix 1 / 0, render b6e66de, request 56; Chris 2026-11-06): the 3D clouds at random places
-  //    and of mixed sizes (Cloud Layout: Mixed); 0 = Even, in rows, as before. Only with the 3D clouds (Atmosphere).
-  //    Console remaster_cloud_layout 0|1.
+  //  - cloudLayout (World::clouds.mix 0 / 1 / 2; render b6e66de, request 56, Chris 2026-11-06; the third value render
+  //    135feb4a, request 75, Chris 2026-11-11): the 3D clouds' Cloud Layout. 1 Mixed, at random places and of mixed
+  //    sizes (the default; Chris tuned it on 2026-11-09, untouched); 0 Even, in rows of one size, as before; 2 Varied,
+  //    clouds of more sizes in a fair sky (wide masses, middling clouds, few of the smallest, clearer sky between).
+  //    Only with the 3D clouds (Atmosphere). Console remaster_cloud_layout 0|1|2 (or even|mixed|varied).
   //  - stormCells (World::stormCells, render 309e718, request 57; Chris 2026-11-06 "Yes, keep it"): a storm's clouds in
   //    towering cells (Storm Clouds: Cells); off = Plain, the storm as before. Only with the 3D clouds (Atmosphere).
   //    Console remaster_storm_clouds 0|1.
@@ -647,15 +775,34 @@ struct LookSettings {
   //    off: as an ordinary unit. stealthLook (World::stealthLook, ours): the player's own and allied units hidden from
   //    radar in a faint veil; off: as ever. Consoles remaster_cloak_look 0|1, remaster_stealth_veil 0|1.
   bool oceanGlitter = true, shoreSoak = true, remasteredGate = true, ghostLook = true, guideOverGrass = true;
-  bool cloakLook = true, stealthLook = true, seaSparkle = false, unitDetail = true, cloudMix = true;
+  bool cloakLook = true, stealthLook = true, seaSparkle = false, unitDetail = true;
+  int cloudLayout = 1;
   bool stormCells = true, starryNight = true;
+  // warpInColours (World::warpInColours, the renderer's request 67): a commander's warp-in in its faction's colours;
+  // off: the earlier warp-in. Console remaster_warpin_colours 0|1.
+  bool warpInColours = true;
+  // waterFxMirror (World::waterFxMirror, the renderer's request 69): the water mirrors blasts, fire, beams, tracers,
+  // trails and shield shells; off: none of them, as before. Console remaster_water_mirror 0|1.
+  bool waterFxMirror = true;
   int shieldBend = 1;
   float unitGlow = 0.75f, sharpen = 0.5f;
+  // Haze & Mist (ours; Chris on the menu flight's dusk, 2026-11-09: "mist/haze should be an option we can adjust like
+  // unit glow"; the renderer's World::hazeMist, its answer to request 50): how much of the clear weather's haze and
+  // mist the modern look shows, 1 as made, 0 clear air, up to 2. The weather's own fog, storm and snowfall stay, and
+  // the original look has none of it. A taste setting: no preset level sets it. Console remaster_haze_mist 0..2.
+  float hazeMist = 1.0f;
   // Colour Vision (ours, the Interface tab; Chris, 2026-10-23): the armies' colours as the player SEES them replaced by
   // a palette that stays apart for a kind of colour blindness: 0 Off (the original's colours), 1 Deuteranopia,
   // 2 Protanopia, 3 Tritanopia, 4 High Contrast (session_bindings.cpp, ColorVisionColor). Only what is shown changes:
   // the simulation keeps its army colours, so a replay is the same with it on or off.
   int colorVision = 0;
+  // Menu Background (ours, the Interface tab; Chris approved 2026-11-08, docs/ui-menuflight.md): what plays behind the
+  // main menu, 0 Remastered Flight (the live battle over Seton's Clutch Remastered: app/menu_flight.h, the default),
+  // 1 Original Dusk (the menu's background as before: stock Seton's in the evening), 2 Still (one picture, the lightest).
+  // Menu Battle Sound: the flight's battle heard from afar (true: Distant) or not (false, the default: music only, the
+  // original's menu). Consoles remaster_menu_background flight|dusk|still, remaster_menu_sound off|distant.
+  int menuBackground = 0;
+  bool menuBattleSound = false;
   // cam_DefaultMiniLOD (the minimap's mesh level; FAF's minimap.lua and multifunction.lua set it from the profile's
   // "Disable meshes", disableMinimapMesh, ticked by default: ConExecute("cam_DefaultMiniLOD 0"), else "... 1.8"): not 0,
   // the minimap stamps the script's meshes (pings, beacons) under its icons (the renderer's SetMinimapMeshes, render
@@ -785,7 +932,7 @@ const std::string* CustomNameOf(lua_State* L, uint32_t id);
 std::string SelectionSetsText(lua_State* L, uint32_t id);
 bool AnyCustomNames(lua_State* L);
 bool AnySelectionSets(lua_State* L);
-// The frame rate the player's options ask for. Ours: "Frame Rate" in the Video tab (Chris,
+// The frame rate the player's options ask for. Ours: "Frame Rate" in the Remastered tab (Chris,
 // 2026-10-15, via the renderer track: "have options for all and default is vsync on"):
 // remaster_frame_rate vsync | uncapped | <frames a second>. The game's own two, "Vertical Sync"
 // (SC_VerticalSync) and "Frametime" (SC_FrameTimeClamp, the shortest frame in milliseconds),
@@ -827,14 +974,45 @@ struct FrameTimes {
   int beats = 0;
 };
 FrameTimes& Times();
-// MOHO64UI_LONG_FRAMES=<ms> (16 when it is not a number): each frame of a live window longer than that from the one
-// before is logged with the parts of the frame (run_window.cpp) and what ran long in it: an engine function the
-// scripts called (the binding profile is on with it), a part of the host's step (main.cpp), a Lua collection of the
-// interface's state or the simulation's (lua_gpg_prof_gc). A tool for finding the hitches; only the window's thread
-// notes (a collection on the beats' thread is counted apart: BeatThreadGcMs; what a game's state made on the loading
-// thread does there is left out).
+// The long-frame log: each frame of a live window longer than its threshold from the one before is logged with the
+// parts of the frame (run_window.cpp), the card's time (the newest frame the card finished, as the world's picture
+// last gave it: WorldPicture::LastStats().gpuMs; left out when no picture was drawn in the frame) and what ran long
+// in it: an engine function the scripts called (with the variable set: the binding profile is on with it), a part of
+// the host's step (main.cpp), a Lua collection of the interface's state or the simulation's (lua_gpg_prof_gc). A tool
+// for finding the hitches; only the window's thread notes (a collection on the beats' thread is counted apart:
+// BeatThreadGcMs; what a game's state made on the loading thread does there is left out).
+// MOHO64UI_LONG_FRAMES=<ms> sets the threshold (16 when it is not a number), =0 or =off turns it off. Unset, a live
+// window logs the frames longer than kWindowDefaultMs (LongFramesInWindow, from its thread before its first frame; the
+// renderer's request 79, 2: an outside machine's log names its hitches too) and a run without a window none (its own
+// watchdog, main.cpp, is apart). The window's default writes at most LongFrameLimit::kLines lines a minute
+// (LongFrameLimit); with the variable set every long frame has its line.
+// The limit of the long-frame lines (a bad stretch must not flood the log): a minute begins with a long frame (the
+// first after the last minute ended); of its long frames the first kLines are written, the others counted, and when
+// the minute ends (Tick, each frame; Flush, at the window's end) one line says how many were not written and the
+// longest of them. Plain numbers, no window: the test ui/tests/long_frames_limit.lua runs it through
+// moho64ui_LongFrameLimitForTests (keymap.cpp).
+struct LongFrameLimit {
+  static constexpr int kLines = 30;
+  static constexpr double kMinuteSeconds = 60.0;
+  double from = -1;  // the minute's start, s (the window's clock); below 0: none running
+  int written = 0, held = 0;
+  double heldLongestMs = 0;
+  int heldLongestFrame = 0;
+  // each frame, before Take: when the minute running has ended, the line about those not written in it ("" when
+  // none were, and while it runs)
+  std::string Tick(double seconds);
+  // a long frame: true when its line is to be written, false when it is only counted
+  bool Take(double seconds, double ms, int frame);
+  // the window's end: the line about those not written in the minute that has not ended ("" when none)
+  std::string Flush();
+};
 struct LongFrameLog {
+  // (33 since 2026-11-27, Chris's idea 2, "stutter details in the log by default": until then 100, and a stutter one
+  // feels at 60 frames a second is a frame of two or three; his own launchers have set 33 since October)
+  static constexpr double kWindowDefaultMs = 33.0;
   double thresholdMs = 0;  // 0: off
+  float cardMs = -1;  // this frame's: the card's time the world's picture last gave (below 0: no picture drawn)
+  LongFrameLimit limit;  // (the window's lines)
   std::thread::id thread;  // the window's
   std::vector<std::pair<const char*, double>> notes;  // this frame's: what (a name that stays), ms
   void Note(const char* what, double ms) {
@@ -856,6 +1034,20 @@ struct LongFrameLog {
   std::string AsideSummary() const;
 };
 LongFrameLog& LongFrames();
+// MOHO64UI_LONG_FRAMES as it is set: below 0 not set, 0 off ("0", "off", a number not above 0), else the threshold.
+double LongFramesVariable();
+// Whether a long frame's line also names what ran long in it (the engine functions the scripts called, the control
+// whose Draw took longest): with the variable set to a threshold, and, since 2026-11-27, in a live window with the
+// variable not set (SetLiveWindowRun: said by the host once its options are read, before the first state is made,
+// because the functions are wrapped for timing as they are registered). Measured before it became the default
+// (the suite's job `scale`, 5,000 units, on CPUs 0-15, twice each): a paused frame 0.57 and 0.67 ms without the
+// timing, 0.81 and 0.63 ms with it (inside the runs' own spread); the one cost seen is the selection of all 5,000
+// units at once, 42 ms without and 49 to 53 ms with (about 70 ns for each engine function called).
+void SetLiveWindowRun(bool live);
+bool LongFrameDetail();
+// A live window's loop, on its thread before its first frame: with the variable not set, the log on at
+// kWindowDefaultMs on this thread (the Lua collections' hook with it); one line says which case it is.
+void LongFramesInWindow();
 // Whether this is the program's main thread (the one the first user state was made on: the front end's); a session's
 // state is made on the loading thread (main.cpp), and what its scripts do there that touches what the main thread
 // owns waits for it or is left out (the sound system's language, the profile's counts).
@@ -900,9 +1092,11 @@ void WorldCameraShowBox(lua_State* L, const float lo[3], const float hi[3], floa
 // or a script's move of that camera hands it back. remaster_photo: the world at twice the view's size, as a PNG in
 // <the preferences' folder>/screenshots, named by the PC clock's date and time (in any game).
 void CineCameraCommand(lua_State* L, const std::string& value);
-void CinePhotoCommand(lua_State* L);
+void CinePhotoCommand(lua_State* L, const std::string& rest = std::string());
 // cam_SetLOD <camera> <scale> (worldview.cpp): the LOD scale of a camera, as the original's console command sets it.
 void CameraLodCommand(lua_State* L, const std::string& rest);
+// UI_TrackUnit <camera> ... (worldview.cpp): each named camera follows the selection, or lets go (the original's).
+void TrackUnitCommand(lua_State* L, const std::string& rest);
 // The photo mode (worldview.cpp; ours, not the original's: Chris's approval of 2026-10-18, the visuals session's look
 // 7). The console's remaster_photo_mode [on|off] (no word: it turns over; the key "Photo mode", Alt-P at first), in a
 // game or a replay: a free camera, the picture's own time of day, weather and lens, and photos up to four times the

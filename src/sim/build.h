@@ -74,6 +74,11 @@ struct BuildTask : public ScriptObject {
   std::shared_ptr<struct GuardData> gdata;          // the guard task (CUnitGuardTask)
   std::shared_ptr<struct AttackData> adata;         // the attack task (CUnitAttackTargetTask)
   std::shared_ptr<struct PatrolData> pdata;         // the patrol / attack-move task (CUnitPatrolTask)
+  // For Sim::SweepTasks (nothing in the simulation reads these): its place in Sim::owned_ (a task
+  // that went through Sim::Own), and the sweep that last reached it from a holder
+  uint32_t ownedSlot = 0xffffffffu, reachedSweep = 0;
+  static void* operator new(size_t n);  // (MOHO64_DEAD_TRAP: pages of its own, sim/write_trap.cpp)
+  static void operator delete(void* p);
 };
 
 Vec3 SnapStructurePosition(Sim& sim, const BlueprintInfo& bp, Vec3 p);
@@ -110,14 +115,20 @@ bool GuardSteersItself(const Unit* u);
 // (null when neither is an attack task).
 const BuildTask* ThreadAttackTask(const Unit* u);
 const BuildTask* PatrolChildTask(const BuildTask& t);  // (sim/commands.cpp: the patrol's pushed child, or null)
+// The tasks t holds (Sim::SweepTasks): its site-clearing reclaim (sub), its guard's child, its patrol's child, a
+// transport task's pushed child and its work task. Into out (room for 5); returns how many, nulls left out.
+int TaskChildren(const BuildTask& t, BuildTask** out);
 // Movement helpers for command tasks (sim/combat.cpp).
 bool TaskCanMove(const Unit* u);
 void TaskMoveToward(Sim& sim, Unit* u, const Vec3& goal);
 // A task's walk made by NewMoveTask 0x6190a0 (CUnitMoveTask ctor 0x6180e0 with its rally override; build.cpp MoveTaskWalk).
 void TaskMoveTaskWalk(Sim& sim, Unit* u, const Vec3& goal);
+bool MoveTaskOverrideGoal(Sim& sim, Unit* u, Vec3* out, int rect[4]);  // (the move task ctor's rally override)
 // CUnitReclaimTask's command listener 0x620160: the target of the command it listens to changed.
 void ReclaimTaskCommandEvent(Sim& sim, Unit* u, BuildTask& c, const UnitCommand& cmd);
 void RepairTaskCommandEvent(Sim& sim, Unit* h, BuildTask& ch, const UnitCommand& c);
+// CUnitCaptureTask's command listener 0x604fc0 (Receive): the command it listens to changed.
+void CaptureTaskCommandEvent(Sim& sim, Unit* u, BuildTask& t, const UnitCommand& c);
 // CUnitMobileBuildTask's command listener 0x5f80c0: the command it listens to changed.
 void MobileBuildCommandEvent(Sim& sim, Unit* u, BuildTask& t, const UnitCommand& cmd);
 // CUnitMoveTask::OnEvent 0x618c40 for a task's walk under way (it links the queue's head command): the navigator's goal
@@ -137,6 +148,7 @@ bool RectFreeOfUnits(Sim& sim, const int r[4]);
 bool IsImmobileFactory(Sim& sim, const Unit* u);
 void AddFactoryCommand(Unit* f, const std::shared_ptr<UnitCommand>& c);
 void ClearFactoryCommandQueue(Unit* f);
+bool RemoveFactoryCommand(Unit* f, UnitCommand& c);  // vf+0x34, for the stream's RemoveCommandFromQueue
 std::shared_ptr<UnitCommand> IssueFactoryCommand(Sim& sim, const std::vector<Unit*>& units, CommandType type,
                                                  const Vec3& pos, uint32_t targetId, bool clear);
 void SetUpInitialRally(Sim& sim, Unit* f);
@@ -148,6 +160,9 @@ std::vector<Unit*> Guards(Sim& sim, const Unit* g);
 
 // Missile silos (CAiSiloBuildImpl): queued and automatic missile builds; a unit's beat.
 void SiloTick(Sim& sim, Unit* u);
+// Whether the unit has a silo builder (the original's unit +0x558): only a unit in the category SILO gets one
+// (Unit::Unit 0x6a6237..0x6a629f: IsInCategory("SILO") -> AI_CreateSiloBuilder 0x5cf980).
+bool HasSiloBuilder(Sim& sim, const Unit* u);
 int TickCapture(Sim& sim, lua_State* L, Unit* u, BuildTask& t);
 void EndCapture(Sim& sim, lua_State* L, Unit* u, BuildTask& t);
 // Child tasks another task starts for its unit: the repair / build-assist task (CUnitRepairTask::operator new

@@ -11,6 +11,8 @@
 // Use, with a simulation `sim` and the game's files mounted in `vfs`:
 //   sim.collectEffects = true;                       before the simulation's first beat
 //   sim.collectProps = true;                         the same, for the scenery's changes (wreckage, trees)
+//   sim.collectPropsSeen = true;                     the same, for SetWrecksOnceSeen (which armies have seen a wreck)
+//   sim.collectCopiedPoses = true;                   the same, for wrecks that keep their unit's pose (SetWreckPoses)
 //   sim.collectHits = sim.collectImpacts = sim.collectHealth = true;
 //                                                    the same, for the looks that answer hits (marks on units,
 //                                                    ripples, blast waves; about 1% of a beat's time)
@@ -53,6 +55,98 @@ class WorldPicture {
   // Makes an invisible window and a graphics device and loads the map. `vfs` must outlive this.
   // After UseWindow: the device draws into the host's window instead (no invisible window).
   bool Open(const moho::Vfs* vfs, const std::string& mapPath, std::string* error);
+  // [nodxc] (Chris, 2026-11-09; the interface's request 51) Whether the shader compiler is beside the program
+  // (dxcompiler.dll, gfx.h's ShaderCompilerReady): false with one sentence for the player in `message`, naming the full
+  // path it must be at. For a host to ask at its start, before it makes its window, and say so in a dialog of its own.
+  // Without it Open fails with the same sentence as its error (no device is made: it used to go on with Direct3D's old
+  // compiler and hang at the first map frame).
+  static bool ShaderCompilerReady(std::string* message);
+  // [logsink] Where the renderer's lines go (render/log_print.h). One sink for the whole program, shared by every
+  // picture: the host installs it first thing, before any picture is made or opened, so that the device's report is
+  // caught; no picture ever sets or resets it. `sink` is handed EVERY line the renderer prints, the card's start-up
+  // report ("card: ...") and the looks' report ("looks: ...") among them, one whole line per call, without its
+  // newline and without the lead "render: " (the host puts its own "render:" before it; the few lines without that
+  // lead come as they are). `level` is the engine's log's (moho::LogLevel): 1 info for what was printed on stdout,
+  // 2 warning for what was printed on stderr. It is called on the thread that printed (the renderer prints from
+  // several), so it must be safe to call from any thread at once. With a sink nothing goes to stdout or stderr;
+  // nullptr: back to them. A thread's unfinished line is handed over when the thread ends; render::LogFlush hands
+  // the calling thread's over at once: a HOST CALLS render::LogFlush (render/log_print.h) BEFORE IT WRITES A CRASH
+  // REPORT and at the program's end, so that a line the renderer was half-way through printing is in the log.
+  static void SetLogSink(void (*sink)(int level, const char* line));
+
+  // --- [devicelost] the graphics device lost, and made again (Chris, 2026-11-09, the review's A4) ---
+  // The card's device can go while a game runs: the driver is reset (another program's fault, or the card's: it happened
+  // here on 2026-11-06, a bake beside the game), updated, or the card hangs. The game is the simulation's and is not
+  // lost; what is, is everything made on the device. From the frame that notices it (the device says it once on stderr
+  // with its reason) DeviceLost is true and this picture draws nothing: Draw gives its last pixels, DrawToWindow,
+  // DrawMinimap and the photo calls do nothing, no error line a frame. The host then calls RecoverDevice, on the thread
+  // that draws, between frames; Beat may go on meanwhile (the beats are kept and go on being taken).
+  bool DeviceLost() const;
+  std::string DeviceLostReason() const;  // (one sentence, for a log or a message; empty while it is not lost)
+  // Everything made anew on a new device, the same game going on: every world and everything else on the old device is
+  // let go of, the device made again on the same window (tried for up to ten seconds: after a reset the driver may not
+  // be back at once), and the map shown opened again as BeginMap opens one (with its `before`, where it had one), given
+  // what the old world kept of the game (World::Kept says what is carried over and what begins afresh), drawn unseen
+  // with the game's last frame until warm, and shown. It returns when that is done: some seconds, the window not
+  // drawn meanwhile. Kept besides: every setting of the picture's own, the beats (GameStarted and Beat are NOT to be
+  // called again; the simulation need not stop), the focus army and what it has seen, the second window. A map being
+  // opened behind when the device went is begun again (BeginMap with the same path and `before`, its SetLoadCamera and
+  // SetLoadDayAndWeather; a session handed to it by PrepareSession is not made ahead again, its events are kept).
+  // The host's part afterwards, as after SwapMap: the switches it set on world() itself set again (world() is another
+  // object); the interface layer given again (any SetInterfaceLayer call with the pixels: the whole of it is handed
+  // over), and the backdrop where one is on (SetBackdrop). A photo being made is dropped (TakeDonePhoto gives none).
+  // Also right when the device is not lost (it is made anew all the same: for checks). False with `error`: no device
+  // could be made (DeviceLost stays true: try again later, or close), or the map could not be opened again (the
+  // picture is then as opened without a map: MapSize 0, world() null).
+  // A program with MORE THAN ONE picture (the interface's menu background beside its window's): Direct3D 12 keeps one
+  // device a card for the whole program, so all its pictures lose their device together, and none can make a new one
+  // while another still holds the lost one (RecoverDevice then fails at once and says so). Such a program first calls
+  // LetGoOfLostDevice on every picture (or destroys those it does not need), then RecoverDevice on each.
+  bool RecoverDevice(std::string* error = nullptr);
+  // RecoverDevice's first half alone: what is kept of the game taken, everything on the device and the device let go
+  // of. The picture stays lost (DeviceLost) and draws nothing until RecoverDevice, which then does the rest. For a
+  // program with several pictures, see there. False: the picture has no device.
+  bool LetGoOfLostDevice();
+  // What the last RecoverDevice took: seconds in all, until the new device was there (the old let go of first) and for
+  // the map (opened, given the game, warmed, shown); what was carried over; whether a map opening behind was begun again.
+  struct RecoverNumbers {
+    double seconds = 0, deviceSeconds = 0, mapSeconds = 0;
+    int deviceTries = 0;
+    int props = 0, effects = 0, looks = 0;
+    int scars = 0;  // [settled] (the battle scars past their time: World::Kept::scars)
+    bool world = false, groundChanged = false, loadBegunAgain = false;
+    // [notice] (SetRecoveryNotice) when the notice's frame was handed to the screen, seconds from the call's start (-1: none
+    // was shown), and the size it was drawn at in the window (its own, or smaller where it did not fit)
+    double noticeSeconds = -1;
+    int noticeWidth = 0, noticeHeight = 0;
+  };
+  RecoverNumbers LastRecoverNumbers() const;
+  // [notice] (the interface's request 52; Chris, 2026-11-11: yes) A picture for the player while RecoverDevice opens the map
+  // again: in full screen there is no title bar, and without it the last frame stands still for the seconds the map takes
+  // and nothing says why. `pixels`: `width` x `height` of them, row after row with nothing between the rows, each
+  // 0xAARRGGBB with the colour already multiplied by its alpha, exactly as SetInterfaceLayer's (alpha 0: the dark ground
+  // shows). They are copied here, on the processor's side, so they outlast the device: hand them in once, at any time
+  // (before a loss, or between LetGoOfLostDevice and RecoverDevice), and again when the window's size or the language
+  // changes; pixels null or a size of 0: none any more.
+  // What RecoverDevice does with it, on a picture shown in the host's window (UseWindow and its kin) and on no other: as
+  // soon as the new device and its swap chain are there (some tenths of a second into the call) and before the map is
+  // opened, it presents ONE frame, very dark all over, with the notice in its middle, one pixel of it to one pixel of the
+  // window (not stretched: a small box with the text on a dark ground is what is expected, and text drawn for the
+  // window's pixels stays sharp only at its own size). A notice wider or higher than the window is made smaller to fit,
+  // its shape kept. That frame stays on the screen until the first frame of the game after the recovery. No notice set:
+  // RecoverDevice presents nothing, as before. No device could be made: nothing can be shown. The second window shows
+  // nothing of it.
+  void SetRecoveryNotice(const uint32_t* pixels, int width, int height);
+  // (checks) The notice's frame as the next RecoverDevice presents it, read back into `out` (RGBA bytes, the window's
+  // width x height x 4); left empty where none is shown.
+  void CaptureRecoveryNotice(std::vector<uint8_t>* out);
+  // (checks: the viewer's --lose-device-at) Loses this picture's device on purpose (gfx.h, Device::LoseForTest: Direct3D
+  // 12 for real, by ID3D12Device5::RemoveDevice; Vulkan made up); the next frame notices. False: no device, or it cannot.
+  // [notice] Between LetGoOfLostDevice and RecoverDevice (the picture has no device then): the device that RecoverDevice
+  // makes next is lost in the same way right after the notice's frame (or where that would be), for trying a second loss
+  // in the middle of a recovery. RecoverDevice then returns false with DeviceLost still true and everything it had kept
+  // of the game held, as when no device could be made: the next RecoverDevice starts from there.
+  bool LoseDeviceForTest();
 
   // --- [bgload] a map opened behind the one shown (the interface's request 37) ---
   // A picture that goes from map to map (the menu's, a game's, the menu's again) is opened once on the host's window
@@ -180,6 +274,14 @@ class WorldPicture {
   void SetVulkan(bool on);
   // (checks) Before Open: the graphics API's validation layer, where installed (the viewer's --debug).
   void SetDebug(bool on);
+  // (checks) Before Open: where the device keeps its compiled shaders and the driver's pipelines (gfx.h,
+  // DeviceDesc::shaderCache: "" the user's own folder, as at first; "-" none kept), for a test that must not write into
+  // the folder the player's game uses (the viewer's --recover-test with --shader-cache).
+  void SetShaderCache(const std::string& folder);
+  // [gtx1080] (checks) Before Open: a smaller card imitated on this one (gfx.h, DeviceDesc::noRayTracing, cardMemoryMB): no ray
+  // tracing (RayTracingSupported false, as on a GTX 1080), and that much card memory (0: the card's own). The device's report
+  // in the log says so.
+  void SetCardImitation(bool noRayTracing, int cardMemoryMB);
   // The host's interface, laid over the world by the next DrawToWindow: `width` x `height` pixels
   // (the window's size), each 0xAARRGGBB with the colour already multiplied by its alpha (alpha 0:
   // the world shows through), `pitch` pixels from one row to the next. (x, y, w, h) is the part that
@@ -260,6 +362,28 @@ class WorldPicture {
   // "Always Show Enemy Lifebars": OFF at first, as the original). For no one army: every unit's.
   void SetAllies(const std::vector<int>& armies);
   void SetLifeBarsOnEnemies(bool on);
+  // [pausemark2] The game's pause mark (over a unit that is paused or has a toggle off) shows over the focus army's own
+  // units and, as the original, over its allies' (ON at first); off: over its own units only. A player's option
+  // (Chris, 2026-11-13). The mark is centred on the unit's icon place, as the original draws it.
+  void SetAlliesPauseMarks(bool on);
+  // [wrecksseen] Wrecks appear only once seen (World::wrecksOnceSeen; ui request 53): OFF at first, the original's
+  // way (a wreck made out of sight is drawn under the fog at once). On: a wreck made in the game is drawn only from
+  // the moment the focus army or an ally has had its place in sight, with its heat, smoke, shadow and pile; one
+  // destroyed before that is never drawn. With no focus army everything is drawn. May be set at any time: put on in
+  // a game, the wrecks not seen so far go from the next frame; put off, all held back show at once. A change of
+  // the focus army is followed. Trees and other props made in the game are never held back. A player's option.
+  void SetWrecksOnceSeen(bool on);
+  // [wreckpose] A unit's wreck keeps the pose its unit died in (World::wreckPoses): ON at first, the original's way
+  // (TryCopyPose: a wreck's turret stays turned where it pointed, a walker's legs where they stood). Off: every wreck
+  // in its mesh's rest pose, as this renderer drew them before. Needs Sim::collectCopiedPoses set before the
+  // simulation's first beat (without it no pose is told and every wreck is at rest); a wreck made before a save was
+  // loaded has none; a remastered unit's own wreck model made in one piece (every vertex on one bone) never wears one,
+  // one bound to the unit's bones does. May be set at any time. A player's option.
+  void SetWreckPoses(bool on);
+  // [seamirror] The water's mirror of land and rocks WITHOUT ray tracing made stronger (Water::strongMirror): ON at first
+  // (Chris, 2026-11-17). Off: the mirror as this renderer drew it before (seen low over the sea the water mirrors mostly
+  // the sky there). With ray tracing on it changes nothing. May be set at any time. A player's option, if one is wanted.
+  void SetStrongWaterMirror(bool on);
   // The game's effects remastered (the visuals track's files where it has made some: true, as at
   // first) or as the original has them (false). A player's option.
   void SetRemasteredEffects(bool on);
@@ -357,6 +481,93 @@ class WorldPicture {
   // After Open (of any picture, the menu's too): whether this device has ray tracing (Direct3D 12 with DXR 1.1,
   // Vulkan with ray queries; never on the Mac), for greying SetRayTracing out where it would do nothing.
   bool RayTracingSupported() const;
+  // [gtx1080] After Open (of any picture, the menu's too): the settings this card is suggested for a first start, by what its
+  // report reads (ray tracing, the card's own memory) and the window's size: `preset` the interface's remastered looks' level
+  // (remaster_preset: 0 Off, 1 Low, 2 Medium, 3 High, 4 Ultra), `textureLevel` the game's Texture Detail (texture_level: 0
+  // High, 1 Medium, 2 Low; SetTextureDetail), `shadowQuality` the game's Shadow Fidelity (shadow_quality: 3 a sun's shadow
+  // map of 4096, 2 of 2048, 1 of 1024), and the reason in words, for the log and a tooltip. The rule and the measures it
+  // rests on: world_picture.cpp, SuggestedPreset. preset -1: no device yet (nothing suggested). BY MEMORY AND RAY TRACING
+  // ALONE: how fast a card draws is not part of the rule (no card of a GTX 1080's kind was here to measure; the first
+  // outside machine's log will say), so a host should let the player's own choice stand over it.
+  struct PresetSuggestion {
+    int preset = -1, textureLevel = 0, shadowQuality = 3;
+    std::string reason;
+  };
+  PresetSuggestion SuggestedPreset() const;
+  // [firststart] (the interface's request 58; Chris, 2026-11-20: a first start with an empty shader cache stands for a
+  // minute and more while shaders are compiled inside the first frames) What the shader compiler has done in this program
+  // and whether it is at work NOW: `compiled` shaders compiled so far, `fromCache` read back from the cache instead,
+  // `compiling` how many compiles run at this moment. Static, cheap, from any thread, with or without a picture open:
+  // for a host's watch that must tell a frame held by a first start's compiling (the numbers move, or `compiling` is
+  // not nought) from a program that hangs. It says nothing of how much is still to come: that needs the list of what a
+  // game needs, which comes with the shaders shipped compiled (docs/render-answers.md, the answer to that request).
+  static void ShaderWork(int* compiled, int* fromCache, int* compiling);
+  // [firststart] A folder of compiled shaders shipped with the build (gfx_vulkan_dxc.h, SetShippedShaderCache): read
+  // where the player's own cache has none, never written. For the whole program; before the first Open. "": none.
+  static void SetShippedShaderCache(const std::string& folder);
+  // [vram] (the interface's request 57: the Options' "graphics memory" strip; Chris, 2026-11-14) An estimate of the card's
+  // memory a set of settings takes, by part, without a picture or a map, and the card's own figures now.
+  // CardMemoryChoice: plain values a caller fills (the defaults: the case measured, Chris's full looks at 2560x1440 without
+  // ray tracing). The renderer's own rules hold as they do in a game: with more than one sample (MSAA) FSR 3 is not drawn (FSR 1
+  // at the share in its place) and there is no frame generation (SetTemporalUpscale, SetFrameGeneration); the interface's
+  // LookSettings::SceneSamples already gives 1 under either.
+  struct CardMemoryChoice {
+    int width = 2560, height = 1440;  // the picture's (the window's) pixels
+    float upscale = 1.0f;             // SetUpscale's share (1: none; FSR 1, or FSR 3's with temporalUpscale)
+    bool temporalUpscale = false;     // FSR 3 (SetTemporalUpscale)
+    bool frameGeneration = false;     // SetFrameGeneration
+    int samples = 4;                  // the scene's samples a pixel (anti-aliasing: 1, 2, 4; 8 the viewer's too)
+    int textureDetail = 0;            // the game's Texture Detail: 0 High, 1 Medium, 2 Low (SetTextureDetail)
+    bool rayTracing = false;          // SetRayTracing (where RayTracingSupported)
+    int shadowSize = 4096;            // the game's Shadow Fidelity: the sun's shadow map 4096 High, 2048 Medium, 1024 Low; 0 Off
+    bool softShadows = true;          // SetSoftShadows
+    bool atmosphere = true;           // SetAtmosphere (light in the air, the volumetric clouds, the sky from tables, ...)
+    bool groundDetail = true;         // SetGroundDetail
+    bool weatherEffects = true;       // SetWeatherEffects (the real ocean and the surf with them)
+    bool surround = true;             // the land outside the map (the map's edge "beyond", World::mapSurround; a map with one)
+    // What a game will want later made ahead (World::readAhead). NOT a player's choice: always on in a game (the viewer's
+    // --no-read-ahead alone switches it off); here so that the estimate can be held against such runs.
+    bool readAhead = true;
+    // The game's size, one named choice. Only Large is measured: eight armies on a 1024 map (20 km, SETONS_R) late in the
+    // game (beat 9000, 15 minutes). Small and Medium give the parts that grow with the game measured = false.
+    enum class GameSize { Small, Medium, Large };
+    GameSize gameSize = GameSize::Large;
+  };
+  // One part of the estimate. `id`: stable (parts are added, an id is never renamed; a host shows an id it does not know by
+  // its `name`); `name`: plain words for the player; both live as long as the program. `megabytes` 0 with measured true: the
+  // part is off (nothing); 0 with measured false: NOT COUNTED YET (never "free").
+  struct CardMemoryPart {
+    const char* id = "";
+    const char* name = "";
+    double megabytes = 0;
+    bool measured = false;
+  };
+  // `totalMB` the parts' sum; `marginMB` how far the card's real figure may lie from it either way: 10 % of the sum where
+  // every part is measured, more where one is not (world_picture.cpp, EstimateCardMemory: how much and why).
+  struct CardMemoryEstimate {
+    std::vector<CardMemoryPart> parts;
+    double totalMB = 0, marginMB = 0;
+  };
+  // Pure arithmetic from the measures of 2026-11-14 (world_picture.cpp says which run each number rests on): no device, no
+  // file, any thread, any time (before Open too); about a microsecond. The parts in a fixed order (not by size).
+  // "made_ahead" is what a game makes ahead of its use (the kinds the armies may build) as long as the card has room: it is
+  // given as it came on a card of 8 GB; it is less on a smaller card and more on a larger one by itself, and never takes the
+  // card over its budget, so a warning that the card is too small may leave it out.
+  static CardMemoryEstimate EstimateCardMemory(const CardMemoryChoice& choice);
+  // After Open (of any picture, the menu's too): the card's memory now, megabytes. `totalMB` the card's own (Device::
+  // CardMemory; SetCardImitation's where set); `budgetMB` what the system lets this program use now before it moves some of
+  // it out to the computer's memory; `usedMB` what this program uses now (Device::MemoryBudget; where the card does not say
+  // the budget, budgetMB 0 and usedMB Device::MemoryInUse). All 0 without a device. On the picture's own thread.
+  struct CardMemoryNow {
+    double totalMB = 0, budgetMB = 0, usedMB = 0;
+  };
+  CardMemoryNow CardMemory() const;
+  // [vram] The card's own memory, megabytes, WITHOUT a picture or a device (gfx::Device::AdapterMemory): the adapter this
+  // program's Direct3D 12 device would be made on, asked of the system alone; any thread, any time, a few milliseconds.
+  // For the Options' memory strip where no picture exists yet (the menu with its background off). 0 where it cannot
+  // be told this way (not Windows): use CardMemory().totalMB once a picture is open. No imitation (SetCardImitation)
+  // is counted in: this is the card itself.
+  static double AdapterMemoryMB();
   // The texture detail setting (TextureCache::detail): 0 all sizes (as at first), 1 the largest left out
   // (half width and height, a quarter of the memory), 2 the two largest. Before Open: it applies to what
   // the next Open loads. The sun's shadows' detail is the world's `shadowSize` (world()->shadowSize).
@@ -422,7 +633,8 @@ class WorldPicture {
   // mouse's brackets (ren_SelectBoxes), and the world itself (ren_Oblivion: off = Draw and
   // DrawToWindow show black under the interface; the game goes on underneath). [heldworld] (the interface's request 45
   // R2) Off, nothing of the world is made ready to draw (15-30 ms a frame on a 4v4 before): of what the game says
-  // meanwhile only what lasts is kept (scenery knocked down, ground laid flat); effects and hits of the moment are let go.
+  // meanwhile only what lasts is kept (scenery knocked down, ground laid flat, the effects that hang on something or lie
+  // on the ground: Effects::QueueHeld); effects and hits of the moment are let go.
   void SetStrategicIcons(bool on);
   void SetSelectionMarks(bool on);
   void SetWorldShown(bool on);
@@ -696,7 +908,13 @@ class WorldPicture {
   // a busy card takes tiles and a free one one picture (whether `supersample` 0 draws it twice as large still goes by
   // TakePhoto's rule, as before). With the lens on, its working pictures at the photo's size are let go of when the
   // photo is done. False when a photo is being made already, or there is no world.
-  bool StartPhoto(const Camera& camera, int width, int height, double tick, int supersample = 0);
+  // [photosettle] `settleFrames`: the frames drawn at the photo's size before the one kept (8 as before; 0 to 64).
+  // While they are drawn the window's picture stands. Where the window's frames have kept the photo's light and eye
+  // (the photo key in a running game: the same moment, the camera the window shows) 2 gave the same photo as 24 to
+  // within 2 of 255 in every pixel (measured 2026-11-14 at 1920x1080, a view down on a base and a low view with sky
+  // and clouds, the window with and without FSR 3); with the bounce light on, a photo whose light or eye is not the
+  // window's still takes three times as many for its first picture.
+  bool StartPhoto(const Camera& camera, int width, int height, double tick, int supersample = 0, int settleFrames = 8);
   // How far the photo has come, 0..1 (1: done, until taken); 0 when none is being made (back to 0 with TakeDonePhoto
   // false: it could not be made, the card had no room for its picture).
   float PhotoProgress() const;

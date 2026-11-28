@@ -5,6 +5,55 @@ commit, hardware, scenario, numbers). Newest first.
 
 **Hardware (all rows):** AMD Ryzen 9 9950X3D, NVIDIA RTX 4090, the screen at 240 Hz, vertical sync on.
 
+## 2026-11-12: the interface with 5,000 units (the scale gate, ui/tests/scale.lua)
+
+A measure, nothing changed ("optimise at the end"). One scene: the suite's session_ai_cheats.lua (SCMP_009, 4
+armies), 5,000 UEF light tanks made by the cheat callback, all in view; a run without a window, 1920x1080, pinned to
+CPUs 16-31 (the half without the big cache), nothing else running. The test is the suite's job `scale`; it holds
+each number inside a budget of three times and more, and logs each as a "TEST note". Two runs, the same to within
+the spread shown.
+
+**The interface alone (`--no-world`: no picture of the world is made):**
+
+| State | A frame, game paused | The interface drawn once | The interface's share of a beat (*) | The simulation's beat meanwhile |
+|---|---|---|---|---|
+| Before the units | | | 0.8 to 1.2 ms | 0.3 ms |
+| Idle, nothing selected | 2.2 ms | 5.5 to 6.1 ms | 17 ms | 18 ms |
+| All 5,000 selected | +1.2 | +4.0 to +5.1 | +1.4 to +2.4 | 18 ms |
+| Build mode (commander selected) | +0.3 to +0.7 | +4.4 to +6.1 | +0 | 18 ms |
+| The economy overlay | +0 | +0 | +0 | 19 to 21 ms |
+| All selected, 1,000 of them moving | +0.8 to +1.5 | +3.1 to +4.3 | +6.0 | 2,500 to 2,900 ms |
+| The same with Shift held | +0.6 to +1.3 | +1.9 to +4.5 | +5.5 to +6.4 (the command graph itself: 1.0 ms) | 45 to 49 ms |
+
+(*) The PC's time for the beats run, less the simulation's own time in them (`moho64ui_BeatTimes`): six frames and
+what the program does for the interface after a beat.
+
+Selecting the 5,000 (the call and the two frames after): 62 to 67 ms.
+
+What it says: nothing in the interface grows by the square of the count any more (the command graph, 1 ms, was the
+Shift freeze), and no state costs more than a few milliseconds over idle. The idle cost itself, 2.2 ms a frame with
+5,000 units and nothing selected against next to nothing before, is the largest single number and is not attributed
+yet. The review's reasoned 3.5 to 5 ms a frame for the economy overlay did not show (tanks have no economy numbers:
+with 5,000 extractors it may); its 2.5 to 4 ms for build mode shows as 4 to 6 ms in the drawn frame.
+
+**A correction (the first version of this section, on 3301700f, was wrong):** it gave "a beat's worth" as the PC's
+whole time for a beat and read +40 to +51 ms for a big moving selection as the interface's cost. That time is the
+simulation's: with a thousand tanks pushing through four thousand standing ones its beats swing from 30 ms to
+2.5 s, and the rounds measured with the selection happened to fall on slower beats. With the simulation's time
+taken out (the table above) the selection costs 6 ms a beat. The test measures the share now, not the whole.
+
+**With the world's picture (the suite's usual way for a game: the picture made and read back):** a frame of the same
+idle scene, game paused, takes 21 to 28 ms, of which "the picture's scene: Draw" in the binding profile is 16.3 ms.
+The renderer's answer the same day: that is the read-back way's wait, not drawing work (Draw waits there for the
+card to finish the frame and for the pixels to come back, on the slower cores); in a live window (his viewer,
+SETONS_R, Chris's looks with ray tracing, 1920x1080, no vertical sync) the same 5,000 tanks cost about 4.3 ms a frame
+over one tank, nearly all of it the card (2,995,000 triangles), under 1 ms of processor.
+
+**The simulation with this crowd (the engine's, told to him as numbers):** ONE move order for all 5,000 tanks made
+one beat take 50 s (measured with the world's picture, by the PC's clock; the click and its two frames 115 ms); with
+1,000 of the 5,000 on a move order, the beats while they push through the others take 2.5 to 2.9 s each over six
+beats. LIKELY the formation and the tanks' way through each other; not read.
+
 ## 2026-11-07: a skirmish's first beats inside the load (helper "startfreeze", on adf1c5d4 + its patch)
 
 Chris's start as he plays it, measured in a window: SETONS_R, his game 18's table (his mods: Antares, Wyvern, our
@@ -424,3 +473,40 @@ every frame the same as a full redraw, pixel for pixel.
 
 Early game for comparison (2026-10-15, before the change, the rebuilt Seton's at start): 1600x900 4.3 ms a frame
 (the interface's drawing 2.1 ms), 3840x2160 9.0 ms (3.7 ms).
+
+## The photo key (Ctrl-Alt-F12, `remaster_photo`): how long the world's picture stands still (2026-11-14)
+
+Why: Chris's test of 2026-11-13, "Game freezes for a second". The renderer shows the world as it was while a photo's
+frames are drawn (`WorldPicture::StartPhoto`: its settling frames, then the photo's), so the photo's draw time is the
+time the game's picture stands still. In his game (4K full screen, upscale 0.59, a late game) the photo of twice the
+view's size took ten frames of 75 to 146 ms, 0.93 s (`_scratch\bigtest\game_prev.log`, frames 546548-546557).
+
+Measured here: a game from `session_ai.lua` at twelve seconds, headless at 3840x2160 with the world drawn, the test
+template's preferences (every look on), the side build of 2026-11-14 06:10, pinned to CPUs 16-31; three photos each
+way, 8 to 10 s apart; the numbers are the renderer's own (`LastPhotoNumbers`, now in the log's line "the photo's
+frames: ..."). Three series: 06:06 and 06:10 (the engine's gate 164 ran until about 06:12) and 06:22 (seven of the
+engine's programs were running): the CPU was shared each time, and the series differ by a factor of two; within
+each series the two sizes are a factor of about three apart.
+
+| The photo | Size | Frames | The picture stands still | Put together (on a thread) |
+|---|---|---|---|---|
+| twice the view, the renderer's supersampling (as until 2026-11-13; now `remaster_photo fine`) | 7680x4320, drawn once | 9 | 0.74, 0.82, 1.10 s (06:06); 0.42, 0.49, 0.91 s (06:10); 0.87, 1.00, 1.33 s (06:22) | 0.14 to 0.17 s |
+| twice the view, supersample 1 (the first fix tried) | 7680x4320, drawn once | 9 | 0.92, 1.29, 1.42 s (06:06) | 0.14 to 0.15 s |
+| the view's own size, drawn once, 8 settling frames (the key from 06:56 to the next build) | 3840x2160 | 9 | 0.15, 0.15, 0.28 s (06:10); 0.32, 0.38, 0.45 s (06:22) | 0.04 to 0.05 s |
+| the view's own size, drawn once, 2 settling frames (the key since the build after 08:00) | 3840x2160 | 3 | 0.17, 0.12, 0.12 s (08:00; the fine photo in that series: 1.08, 0.72, 0.75 s) | 0.04 s |
+
+What they say: asking for no supersampling changes nothing, because at 7680x4320 the renderer's own choice is
+already to draw once (`by` 1): the cost is the size. A photo of the view's own size stands still for 0.15 to 0.45 s
+here, about a third of the larger one's time in the same series. Not measured: his own late game in a window on his
+screen (the log's new line will say it the next time he presses the key). What is left is the renderer's nine frames (eight settle the clouds and the light in the air at
+the photo's size): fewer of them for a photo of the view's own size would bring it under a tenth of a second
+(ui/REQUESTS.md 56).
+
+**Two settling frames (the renderer's answer to 56, render 3e7618fa, `StartPhoto`'s `settleFrames`).** At the
+window's own size and camera the settled pictures are carried over, so the key's photo asks for 2: three frames in
+0.12 to 0.17 s, a sixth of the fine photo's time in the same series. That the photo is as settled as with eight:
+the three photos of the 08:00 series (2 frames) and the three of the 06:10 and 06:22 series (8 frames), each made
+small to 480x270, have the same mean colours to a tenth of 255 (77.9 / 73.8 / 44.6, 78.1 / 74.2 / 45.2, 77.7 / 73.9
+/ 44.6: the same game, seed and moments); the renderer's own compare of one run is in docs/render-answers.md (a mean
+difference of 0.02 to 0.05 of 255, no pixel off by more than 2). Not measured: falling rain or snow, a night with
+many lamps (his note: 3 or 4 frames if noise shows there).

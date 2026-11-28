@@ -31,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <unordered_map>
 
 #include "core/log.h"
 #include "core/speculate.h"
@@ -216,6 +217,225 @@ static bool TerrainTriHit(float nx, float ny, float nz, float fcx, float fcz, fl
   return false;
 }
 
+// The cell (cx, cz) against the ray's piece tIn .. tOut (0x47740e..0x47768b), cut along its diagonal into two
+// triangles: P0 = ray at tIn, P1 = ray at tOut, k = cx - cz; which triangle by (P.x - P.z) against k at both ends;
+// a piece that crosses the diagonal (t = (k - (O.x - O.z)) / (D.x - D.z)) gives the first triangle P0 -> M and, if
+// that misses, the second M -> P1.
+static bool TerrainCellHit(const TerrainMap* map, int cx, int cz, const Vec3& O, const Vec3& D, float tIn, float tOut,
+                           float* dist) {
+  const Vec3 P0{O.x + D.x * tIn, O.y + D.y * tIn, O.z + D.z * tIn};
+  const Vec3 P1{O.x + D.x * tOut, O.y + D.y * tOut, O.z + D.z * tOut};
+  const float fcx = static_cast<float>(cx), fcz = static_cast<float>(cz);
+  const float hA = map->HeightAt(cx, cz), hC = map->HeightAt(cx + 1, cz + 1);
+  // 0x4778f0: the triangle holding (cx, cz + 1); 0x477b80: the one holding (cx + 1, cz)
+  auto triA = [&](const Vec3& a, const Vec3& b) {
+    const float ay = map->HeightAt(cx, cz + 1) - hA, by = hC - hA;
+    return TerrainTriHit(ay - by, 1.0f, by * 0.0f - ay, fcx, fcz, hA, O, D, a, b, tIn, dist);
+  };
+  auto triB = [&](const Vec3& a, const Vec3& b) {
+    const float ay = map->HeightAt(cx + 1, cz) - hA, by = hC - hA;
+    return TerrainTriHit(by * 0.0f - ay, 1.0f, ay - by, fcx, fcz, hA, O, D, a, b, tIn, dist);
+  };
+  const float k = static_cast<float>(cx - cz);
+  const float e0 = P0.x - P0.z, e1 = P1.x - P1.z;
+  auto mid = [&]() {
+    const float tm = (k - (O.x - O.z)) / (D.x - D.z);
+    return Vec3{O.x + D.x * tm, O.y + D.y * tm, O.z + D.z * tm};
+  };
+  if (k > e0) {
+    if (k > e1) return triA(P0, P1);
+    const Vec3 M = mid();
+    return triA(P0, M) || triB(M, P1);
+  }
+  if (!(e1 < k)) return triB(P0, P1);
+  const Vec3 M = mid();
+  return triB(P0, M) || triA(M, P1);
+}
+
+// A block's highest sample as 0x475bf0 reads it from the height field's min/max pyramid: level L >= 1, block (bx, bz)
+// clamped to the level's size, the entry's high word times 1 / 128 [0xe4f6dc]. The pyramid is exact: a level-1 entry
+// is the 3 x 3 samples from (2 bx, 2 bz), a higher one its 2 x 2 children (CHeightField::UpdateBounds 0x476bb0), and
+// SetElevationRect 0x477e10 refreshes it over (x0 - 1, z0 - 1) .. (x1, z1) of the samples it wrote, which are all the
+// entries those samples are in. So the value is taken from the samples here and kept per thread until a height
+// changes. The levels (CHeightField's ctor 0x476090, w and h the map's cells): bsr(max(w, h) - 1) + 1 of them
+// (0x4760d7..0x4760f7), level k a grid of max(1, w >> k) x max(1, h >> k) entries (0x47613c..0x476185, 0x478630). An
+// entry's children are the two (or, at the level's end, the one) entries from 2 b of the level below, so on a map
+// whose size is no power of two a high entry reaches less far than (b + 1) << L: its last level-1 entry is followed
+// down here.
+static int TerrainPyramidLevels(const TerrainMap* map) {
+  int n = 0;
+  for (unsigned v = static_cast<unsigned>(std::max(map->width(), map->height()) - 1); v; v >>= 1) ++n;
+  return n;
+}
+static float TerrainBlockMax(const TerrainMap* map, int L, int bx, int bz) {
+  struct Kept {
+    uint64_t stamp = 0;
+    std::unordered_map<uint64_t, uint16_t> m;
+  };
+  static thread_local Kept kept;
+  if (kept.stamp != map->heightStamp() || kept.m.size() > 65536) {
+    kept.stamp = map->heightStamp();
+    kept.m.clear();
+  }
+  const int w = map->width(), h = map->height();
+  bx = std::clamp(bx, 0, std::max(1, w >> L) - 1);
+  bz = std::clamp(bz, 0, std::max(1, h >> L) - 1);
+  const uint64_t key = (static_cast<uint64_t>(L) << 48) | (static_cast<uint64_t>(bz) << 24) | static_cast<uint64_t>(bx);
+  auto it = kept.m.find(key);
+  if (it == kept.m.end()) {
+    int lx = bx, lz = bz;  // the entry's last level-1 entry on each axis
+    for (int k = L; k > 1; --k) {
+      lx = std::min(2 * lx + 1, std::max(1, w >> (k - 1)) - 1);
+      lz = std::min(2 * lz + 1, std::max(1, h >> (k - 1)) - 1);
+    }
+    const int x0 = bx << L, z0 = bz << L, x1 = std::min(2 * lx + 2, w), z1 = std::min(2 * lz + 2, h);
+    uint16_t m = 0;
+    for (int z = z0; z <= z1; ++z) {
+      const uint16_t* row = map->heightRow(z);
+      for (int x = x0; x <= x1; ++x) m = std::max(m, row[x]);
+    }
+    it = kept.m.emplace(key, m).first;
+  }
+  return static_cast<float>(it->second) * 0.0078125f;
+}
+
+// CHeightField's line test 0x477030 as the exe walks it, level by level over the min/max pyramid, for the part
+// [nearT, farT] of the ray already clipped to the map in x and z. TerrainLineHit below walks the ray's cells only,
+// which gives the same answer as long as the pyramid does nothing but skip blocks the ray passes above. That fails
+// for a ray that runs exactly along a block's edge in z (its x the same at both ends, on a multiple of the block
+// size), because of how the walk goes one level down (0x4773a1..0x477409):
+//   - the stepper has already moved on to the next block (0x477230..0x477277: across x when ((curZ + step) - z1) dx
+//     > ((curX + step) - x1) dz, else across z); to go down, the move is taken back, and WHICH move it was is not
+//     remembered but tested again on the corner it led to: (curZ - z1) dx > (curX - x1) dz takes the z move back,
+//     anything else the x move (0x4773c7: comiss, jbe). For a z move that test is "the block's corner lies left
+//     of the line", true whenever the line has any dx; with dx = 0 and curX = x1 both sides are 0, and curX goes
+//     back one block instead: the walk now stands one block to the LEFT and still one block AHEAD in z;
+//   - the stepper is then set to the finer step (0x40d960): the ray's start is not inside that block, so each
+//     halving picks the half the ray "enters" (0x40da40..0x40da9c), which takes curX half-way back to the line: the
+//     block just left of the line, in the next row; and the walk goes on from there (jmp 0x477230) with t_in still
+//     the entry of the block it meant to go down into (only 0x477226 writes it).
+// So the finer blocks of the block being entered are never tested, and the first cell tested, a whole coarse block
+// further on, gets P0 = the ray at that old entry: if P0 is under THAT cell's plane the hit is "at t_in", back at
+// the coarse block's edge. Seen (weapons range, scene uefland, R0 hup, 3559): the land scout uel0101 at (638, 622)
+// shoots along x = 638 at a target on a pedestal (the samples 636..640 x 640..644 at 42, the plate at 40). The
+// shell's step from z 636.97 (y 41.658) to z 639.44: level 2, block (636,636), down to level 1; block (638,636) is
+// passed above; block (638,638) holds the pedestal's edge (max 42), so the walk goes down from it: curX 638 -> 636,
+// curZ stays 640, then (637,640) at level 0: the cell is the pedestal's flat top, P0 = (638, 41.6807289, 638) is
+// under 42: Terrain hit there, in the air two cells before the slope. Ours hit the slope a beat later, at
+// (638, 41.7131157, 639.856567).
+// A ray with no dz that runs exactly along a block's edge in x (its z the same at both ends, on a multiple of the
+// block size, so z1 = curZ) is the mirror case, met in the halving instead: the take-back is right (the corner test
+// is 0 > 0, so the x move goes back), but of the halving's two tests (0x40da40..0x40da9c) the first, "(curX - x1) dz
+// < ((step + curZ) - z1) dx" (0x40da6d; not below: curZ += step at 0x40da72), keeps curZ (0 < step dx), and the
+// second, "(curZ - z1) dx < ((step + curX) - x1) dz" (0x40da91; not below: curX += step at 0x40da96), is 0 < 0:
+// false, so curX moves on by the half step although the ray enters the block's first half. Again the
+// cells of that half are never tested and the first cell tested gets P0 = the ray at the coarse block's entry.
+// Seen (weapons range, scene f_sernav, FAF 3840; probe w8_sernav): two sanheavycavitationtorpedo03 children
+// (0x100000ae / 0x100000af) run west along z = 820 at y 14.63 toward the ridge outside the flattened plate (the
+// samples at x 16 at 10, at x 15 at 29.2). Step of 0x100000ae at 1781, x 17.44 -> 15.94: level 1, block (16, 820)
+// passed above, block (14, 820) (max 30.08) gone down into: curX back to -16 (mirrored), then the halving moves it to
+// -15, so cell (14, 820) is tested with P0 = the ray at x 16 (the block's entry), under that cell's plane: Terrain
+// hit at (16, 14.62667, 820), Impact at 1782; 0x100000af's step at 1782 the same at x 16. The original's Impact
+// 0x69dec0: exactly these two places and beats. Ours (the cells' walk) found the slope in cell (15, 820) at
+// x 15.76 in the 1782 step for both (both Impacts at 1783, one OnImpact Random late).
+// Read besides: the level it starts at = bsr(ceil((far - near) max(|D.x|, |D.z|) 2.0 [0xdfeb0c])), at most the
+// number of pyramid levels, at least 0 (0x4770f4..0x4771b9); the clip against the map's highest sample before it
+// (0x477830..0x4778b9 in 0x4776e0: the top level's entry (0, 0); a ray going down starts where it comes under it,
+// one going up ends where it rises above it; the ray's part must not be empty).
+static bool TerrainLineHitPyramid(const TerrainMap* map, const Vec3& O, const Vec3& D, float nearT, float farT,
+                                  float* dist) {
+  const int w = map->width() + 1, h = map->height() + 1;  // height samples per row / column
+  const int levels = TerrainPyramidLevels(map);
+  if (D.y != 0.0f) {
+    const float t = (TerrainBlockMax(map, levels, 0, 0) - O.y) / D.y;
+    if (0.0f > D.y) {
+      if (t > nearT) nearT = t;
+    } else if (!(t > farT)) {
+      farT = t;
+    }
+  }
+  if (farT < nearT) return false;
+  auto floorI = [](float v) {  // (frndint, one down when above: 0x40d901..0x40d91b)
+    const float r = std::nearbyint(v);
+    return static_cast<int>(r) + (v < r ? -1 : 0);
+  };
+  const float ax = std::fabs(D.x), az = std::fabs(D.z);
+  const float span = ((farT - nearT) * (az <= ax ? ax : az)) * 2.0f;
+  const float spanR = std::nearbyint(span);
+  const int cells = static_cast<int>(spanR) + (span > spanR ? 1 : 0);
+  int L = -1;
+  for (unsigned v = cells > 0 ? static_cast<unsigned>(cells) : 0u; v; v >>= 1) ++L;
+  if (L >= levels) L = levels;
+  if (L < 0) L = 0;
+  // the stepper 0x40d860: mirrored so that the ray runs toward +x and +z (a block's index = cur XOR mask, mask =
+  // -step on a mirrored axis)
+  int step = 1 << L;
+  const float xN = D.x * nearT + O.x, xF = D.x * farT + O.x, zN = D.z * nearT + O.z, zF = D.z * farT + O.z;
+  const bool mx = xF < xN, mz = zF < zN;
+  const float x0 = mx ? -0.0f - xN : xN, x1 = mx ? -0.0f - xF : xF;
+  const float z0 = mz ? -0.0f - zN : zN, z1 = mz ? -0.0f - zF : zF;
+  const float dx = x1 - x0, dz = z1 - z0;
+  int maskX = mx ? -step : 0, maskZ = mz ? -step : 0;
+  int curX = floorI(x0) & -step, curZ = floorI(z0) & -step;
+  int cx = maskX ^ curX, cz = curZ ^ maskZ;
+  float tIn = nearT;
+  for (int guard = 0; guard < 4000000; ++guard) {
+    const int nX = curX + step, nZ = curZ + step;
+    if ((static_cast<float>(nZ) - z1) * dx > (static_cast<float>(nX) - x1) * dz) curX = nX;
+    else curZ = nZ;
+    const float fcurX = static_cast<float>(curX);
+    bool last = false;
+    float tOut;
+    int ncx = cx, ncz = cz;
+    if (fcurX > x1 || static_cast<float>(curZ) > z1) {
+      last = true;
+      tOut = farT;
+    } else {
+      ncx = maskX ^ curX;
+      ncz = curZ ^ maskZ;
+      if (cx != ncx) tOut = (static_cast<float>(std::max(cx, ncx)) - O.x) / D.x;
+      else tOut = (static_cast<float>(std::max(cz, ncz)) - O.z) / D.z;
+    }
+    if (cx >= 0 && cx < w - 1 && cz >= 0 && cz < h - 1) {
+      if (L > 0) {
+        const float top = TerrainBlockMax(map, L, cx >> L, cz >> L);
+        if (top >= D.y * tIn + O.y || top >= D.y * tOut + O.y) {
+          // one level down (0x4773a1): the move taken back by the test on the corner, then 0x40d960
+          if ((static_cast<float>(curZ) - z1) * dx > (fcurX - x1) * dz) curZ -= step;
+          else curX -= step;
+          --L;
+          const int fine = 1 << L;
+          if (x0 >= static_cast<float>(curX) && z0 >= static_cast<float>(curZ)) {  // the ray starts in this block
+            step = fine;
+            maskX = maskX ? -fine : 0;
+            maskZ = maskZ ? -fine : 0;
+            curX = floorI(x0) & -fine;
+            curZ = floorI(z0) & -fine;
+          } else {
+            do {
+              step >>= 1;
+              maskX >>= 1;
+              maskZ >>= 1;
+              if (!((static_cast<float>(curX) - x1) * dz < (static_cast<float>(step + curZ) - z1) * dx)) curZ += step;
+              else if (!((static_cast<float>(curZ) - z1) * dx < (static_cast<float>(step + curX) - x1) * dz)) curX += step;
+            } while (fine < step);
+          }
+          cx = maskX ^ curX;
+          cz = curZ ^ maskZ;
+          continue;  // (t_in stays)
+        }
+      } else if (TerrainCellHit(map, cx, cz, O, D, tIn, tOut, dist)) {
+        return true;
+      }
+    }
+    if (last) return false;
+    tIn = tOut;
+    cx = ncx;
+    cz = ncz;
+  }
+  return false;
+}
+
 // CHeightField's line test 0x477030 (behind STIMap::Intersection 0x476f30): the first t in [nearT, farT] at which
 // the ray O + D t is under the terrain. The exe walks a min/max pyramid of the heights; what it ends up testing
 // are the ray's cells in order, each cut along its (x, z) -> (x + 1, z + 1) diagonal into two triangles. (The
@@ -252,6 +472,39 @@ static bool TerrainLineHit(const TerrainMap* map, const Vec3& O, const Vec3& D, 
   const float x0 = mx ? -0.0f - xN : xN, x1 = mx ? -0.0f - xF : xF;
   const float z0 = mz ? -0.0f - zN : zN, z1 = mz ? -0.0f - zF : zF;
   const float dx = x1 - x0, dz = z1 - z0;
+  // A ray with no dx or no dz: the exe's own walk (TerrainLineHitPyramid above: only such a ray can run along a
+  // block's edge). MOHO64_DEBUG_TERRAINWALK=1 logs each such ray whose answer the cells' walk below would not have
+  // given; =2 also walks every other ray both ways and logs a difference (the answer stays the cells').
+  static const int dbgWalk = getenv("MOHO64_DEBUG_TERRAINWALK") ? atoi(getenv("MOHO64_DEBUG_TERRAINWALK")) : 0;
+  static thread_local bool inDbg = false;
+  const bool alongAxis = dx == 0.0f || dz == 0.0f;
+  if (!inDbg) {
+    if (alongAxis && !dbgWalk) return TerrainLineHitPyramid(map, O, D, nearT, farT, dist);
+    if (dbgWalk && (alongAxis || dbgWalk >= 2)) {
+      float tp = 0.0f, tc = 0.0f;
+      const bool hp = TerrainLineHitPyramid(map, O, D, nearT, farT, &tp);
+      inDbg = true;
+      const bool hc = TerrainLineHit(map, O, D, nearT, farT, &tc);
+      inDbg = false;
+      static std::atomic<uint64_t> nRays{0}, nNoDx{0}, nDiffer{0};
+      const bool differ = hp != hc || (hp && std::memcmp(&tp, &tc, sizeof tp) != 0);
+      const uint64_t n = ++nRays;
+      if (alongAxis) ++nNoDx;
+      if (differ) {
+        ++nDiffer;
+        Logf(LogLevel::Info, "terrainwalk: %s ray O %.9g %.9g %.9g D %.9g %.9g %.9g t %.9g..%.9g: pyramid %d %.9g, cells %d %.9g",
+             dx == 0.0f ? "z" : dz == 0.0f ? "x" : "any", O.x, O.y, O.z, D.x, D.y, D.z, nearT, farT, hp ? 1 : 0, tp,
+             hc ? 1 : 0, tc);
+      }
+      if ((n & (n - 1)) == 0 || n % 100000 == 0)
+        Logf(LogLevel::Info, "terrainwalk: count %llu rays walked both ways, %llu of them with no dx or no dz, %llu differ",
+             static_cast<unsigned long long>(n), static_cast<unsigned long long>(nNoDx.load()),
+             static_cast<unsigned long long>(nDiffer.load()));
+      const bool usePyramid = alongAxis;
+      if (usePyramid ? hp : hc) *dist = usePyramid ? tp : tc;
+      return usePyramid ? hp : hc;
+    }
+  }
   int curX = static_cast<int>(std::floor(x0)), curZ = static_cast<int>(std::floor(z0));
   int cx = mx ? ~curX : curX, cz = mz ? ~curZ : curZ;
   float tIn = nearT;
@@ -272,42 +525,7 @@ static bool TerrainLineHit(const TerrainMap* map, const Vec3& O, const Vec3& D, 
       if (cx != ncx) tOut = (static_cast<float>(std::max(cx, ncx)) - O.x) / D.x;
       else tOut = (static_cast<float>(std::max(cz, ncz)) - O.z) / D.z;
     }
-    if (cx >= 0 && cx < w - 1 && cz >= 0 && cz < h - 1) {
-      const Vec3 P0{O.x + D.x * tIn, O.y + D.y * tIn, O.z + D.z * tIn};
-      const Vec3 P1{O.x + D.x * tOut, O.y + D.y * tOut, O.z + D.z * tOut};
-      const float fcx = static_cast<float>(cx), fcz = static_cast<float>(cz);
-      const float hA = map->HeightAt(cx, cz), hC = map->HeightAt(cx + 1, cz + 1);
-      // 0x4778f0: the triangle holding (cx, cz + 1); 0x477b80: the one holding (cx + 1, cz)
-      auto triA = [&](const Vec3& a, const Vec3& b) {
-        const float ay = map->HeightAt(cx, cz + 1) - hA, by = hC - hA;
-        return TerrainTriHit(ay - by, 1.0f, by * 0.0f - ay, fcx, fcz, hA, O, D, a, b, tIn, dist);
-      };
-      auto triB = [&](const Vec3& a, const Vec3& b) {
-        const float ay = map->HeightAt(cx + 1, cz) - hA, by = hC - hA;
-        return TerrainTriHit(by * 0.0f - ay, 1.0f, ay - by, fcx, fcz, hA, O, D, a, b, tIn, dist);
-      };
-      const float k = static_cast<float>(cx - cz);
-      const float e0 = P0.x - P0.z, e1 = P1.x - P1.z;
-      auto mid = [&]() {
-        const float tm = (k - (O.x - O.z)) / (D.x - D.z);
-        return Vec3{O.x + D.x * tm, O.y + D.y * tm, O.z + D.z * tm};
-      };
-      bool hit;
-      if (k > e0) {
-        if (k > e1) {
-          hit = triA(P0, P1);
-        } else {
-          const Vec3 M = mid();
-          hit = triA(P0, M) || triB(M, P1);
-        }
-      } else if (!(e1 < k)) {
-        hit = triB(P0, P1);
-      } else {
-        const Vec3 M = mid();
-        hit = triB(P0, M) || triA(M, P1);
-      }
-      if (hit) return true;
-    }
+    if (cx >= 0 && cx < w - 1 && cz >= 0 && cz < h - 1 && TerrainCellHit(map, cx, cz, O, D, tIn, tOut, dist)) return true;
     if (last) return false;
     tIn = tOut;
     cx = ncx;
@@ -403,6 +621,23 @@ Entity* TargetEntity(Sim& sim, const AiTarget& t) {
   // and turn from 2952; ours dropped it at 2949 and they hit the water a beat early.)
   return e;
 }
+// A target held through the army's recon blip of a unit (viaBlip) whose unit is gone (deleted): the original's
+// CAiTarget holds the BLIP (its weak pointer +4), which outlives the unit, so HasTarget 0x5e2a10 (0x5e2a5a: the
+// blip's +0x99, which nothing sets for a blip) stays true and GetTargetPosGun 0x5e2a90 gives the blip's own point
+// (ReconBlip::GetTargetPoint 0x5bf5f0 with no unit, BlipPointUnitGone) while the blip exists. Ours keeps the unit's
+// handle and the blip's (blipId, set when the weapon took the target): that blip, while it exists (as the shells'
+// BlipOfTarget, projectile.cpp, for UpdateTracking 0x69c8f0 and the ctor's 0x69bb61). Seen: 4v4_3 (FAF 3840) 10301,
+// army 2's ACU 0x200000 (xsl0001): its ChronotronCannon, enabled again after the overcharge of 10300, held the blip
+// of 0x7000d2 (killed by that overcharge, gone at 10301); the original's turret tracks the blip's point at 10301, is
+// on target, and the fire task fires at 10302 (OnFire; the shot after MuzzleChargeDelay at 10306, the projectile
+// 270532821 before the tactical missile's three Randoms); ours held still (no target), fired at 10307 / 10308.
+static const Entity* GoneUnitsBlip(Sim& sim, const AiTarget& t) {
+  if (t.type != 1 || !t.viaBlip || t.fakeId || !t.blipId) return nullptr;
+  if (t.entityId && sim.FindEntity(t.entityId)) return nullptr;
+  const Entity* b = sim.FindEntity(t.blipId);
+  return b && !b->destroyQueued && b->kind == Entity::Kind::Blip ? b : nullptr;
+}
+
 // CAiTarget::HasTarget 0x5e2a10
 bool HasTarget(Sim& sim, const AiTarget& t) {
   if (t.type == 2) return true;
@@ -412,7 +647,7 @@ bool HasTarget(Sim& sim, const AiTarget& t) {
     return f && !f->destroyQueued;
   }
   Entity* e = TargetEntity(sim, t);
-  if (!e) return false;
+  if (!e) return GoneUnitsBlip(sim, t) != nullptr;
   if (e->kind == Entity::Kind::Unit) {
     // A target held as the army's recon BLIP (a player's order, or a blip a weapon took after its unit died): the
     // blip itself is asked (0x5e2a5a: its +0x99, which only Entity::Kill 0x679a80 sets, and nothing kills a blip),
@@ -426,9 +661,19 @@ bool HasTarget(Sim& sim, const AiTarget& t) {
   return true;
 }
 // CAiTarget::EntityLost 0x5e2db0: the entity behind the target (a blip's unit, GetEntity 0x5e2ce0) is killed (+0x99)
+// A target that IS a recon blip (an order given on the blip after its unit died, or a weapon's): GetEntity (0x5e2cfc
+// vt+0x1c IsReconBlip, then the blip's unit link +0x270) is the blip's unit, and a blip without one is lost too
+// (0x5e2dc6: je 0x5e2dd6, al = 1), as TaskTargetLost below says. Seen (FAF 3840 pro replay 6v6_4): at 13349 army 3's
+// five T2 point defences (ueb2301, 0x300010 ...) take their second Attack, on the blip 0x30200096 whose unit is gone;
+// at 13350 the original's queues are empty (acquire code 4 = lost; for an immobile attacker AttackEvent ends it);
+// ours asked the blip itself (not dead), reported 3 and the orders stood.
 bool EntityLost(Sim& sim, const AiTarget& t) {
   if (t.type != 1) return false;
   const Entity* e = TargetEntity(sim, t);
+  if (e && e->kind == Entity::Kind::Blip) {
+    const Unit* s = static_cast<const ReconBlip*>(e)->source;
+    return !s || s->dead || !sim.FindEntity(EntityRef(s));
+  }
   return e && e->dead;
 }
 
@@ -511,7 +756,10 @@ Vec3 TargetPos(Sim& sim, const AiTarget& t, bool centre) {
       return f->position;
     }
     Entity* e = TargetEntity(sim, t);
-    if (!e) return NaNVec();
+    if (!e) {  // (the blip of a unit that is gone: its own place with the centre flag, 0x5e2b44, else 0x5bf5f0)
+      if (const Entity* b = GoneUnitsBlip(sim, t)) return centre ? b->position : BlipPointUnitGone(sim, b);
+      return NaNVec();
+    }
     if (e->kind == Entity::Kind::Unit) return centre ? e->position : UnitTargetPoint(static_cast<Unit*>(e), t.aimBone);
     // A recon blip as the target's entity (Projectile:SetNewTarget with a blip: FAF's RetargetThread hands a homing
     // shell its weapon's current target, which can be a blip): the blip is no unit (vt+0x10 0x5bdb10 gives null), so
@@ -543,7 +791,14 @@ Vec3 TargetPos(Sim& sim, const AiTarget& t, bool centre) {
     // already stepped in this beat is aimed at where the beat began with it (ours: its held shape).
     const Vec3& cp = e->shapeHeld ? e->shapePos : e->position;
     const Quat& cq = e->shapeHeld ? e->shapeOri : e->orientation;
-    if (e->kind == Entity::Kind::Projectile && e->blueprint) return Add(cp, RotateM(cq, e->bpCenter));
+    // A prop the same (0x679d19: the entity's blueprint, +0x6c: CollisionOffsetX, SizeY x 0.5 + CollisionOffsetY,
+    // CollisionOffsetZ turned by the committed orientation and added to the place; no scale). Seen: setons_1 6486, army
+    // 0's ACU (uel0001, RightZephyr) shooting the prop 0x2ff0017e: the original's solver (probe v3840i_s1_aim) aims at
+    // (480.8622, 19.46288, 544.7604), ours at the prop's origin (480.865265, 19.4129715, 544.76001); our laser flew 7 mm
+    // under the terrain in its 6493 step and hit there (impact 6494, one OnImpact Random too many), the original's hit
+    // the terrain at 6497 (probe v3840i_s1_impact).
+    if ((e->kind == Entity::Kind::Projectile || e->kind == Entity::Kind::Prop) && e->blueprint)
+      return Add(cp, RotateM(cq, e->bpCenter));
     return cp;
   }
   return NaNVec();
@@ -562,7 +817,38 @@ Vec3 TargetPosLastPose(Sim& sim, const AiTarget& t, const Unit* u) {
 // transform is committed at the beat's end, so a target WITHOUT an aim bone - the centre of its collision
 // primitive, from the entity's own transform - still stands and lies as the beat began, also when the target
 // has taken its step already. (With an aim bone the point comes from the pose, which moved with that step.)
+// A jammer's FAKE blip the same: ReconBlip::GetTargetPoint 0x5bf5f0 is its unit's Unit::GetTargetPoint 0x6ab340 plus
+// the fake's offset +0x27c (0x5bf624..0x5bf658), and with the pick -1 that is Entity::GetBoneWorldTransform(-1)
+// 0x679ce0 (0x6ab357), on the unit's committed transform +0x9c / +0xac (0x679d53..0x679d9c). Seen: FAF 3839 pro replay
+// 4v4_setons_2, 13408: army 2's cruiser 0x2000e0 has 12 AA nanodarts (115 each) homing on a fake of army 7's spy plane
+// 0x7000b9 (14 units off it); the plane steps before them, so ours aimed one beat of its flight (2.7) ahead of the
+// original's point. One of the original's darts, circling the fake, struck the plane at 13408 (its impact's Lua
+// Random is draw 3554528, right after the fourth dart's zig-zag draws); ours's all passed ten units wide.
 Vec3 TargetPosBeatStart(Sim& sim, const AiTarget& t) {
+  if (t.type == 1 && t.aimBone == -1 && t.fakeId)
+    if (const Entity* f = sim.FindEntity(t.fakeId); f && f->kind == Entity::Kind::Blip) {
+      const ReconBlip* fb = static_cast<const ReconBlip*>(f);
+      const Unit* src = fb->source && sim.FindEntity(EntityRef(fb->source)) ? fb->source : nullptr;
+      if (src && src->shapeHeld && src->blueprint) {
+        const Vec3 tp = Add(src->shapePos, RotateM(src->shapeOri, src->bpCenter));
+        return Vec3{fb->offset.x + tp.x, fb->offset.y + tp.y, fb->offset.z + tp.z};
+      }
+    }
+  // A recon blip that IS the target's entity (a shell Lua turned onto it: Projectile:SetNewTarget with the weapon's
+  // current target, FAF's RetargetThread) the same as a fake: ReconBlip::GetTargetPoint 0x5bf5f0 asks its unit's
+  // Unit::GetTargetPoint 0x6ab340 (bone -1: the committed transform), plus the blip's offset. Seen (oracle probes
+  // P5K2b / P5K3): FAF 3839 pro replay setons_3 14306, army 7's dart 275775638 retargeted onto the blip 0x306000db of
+  // army 6's 0x6000d4: the original steers at the unit's place as the beat began; ours at where it had moved this
+  // beat (the point the original's watch reads a beat later), and the dart turned 0.013 aside.
+  if (t.type == 1 && t.aimBone == -1 && !t.fakeId)
+    if (const Entity* b = TargetEntity(sim, t); b && b->kind == Entity::Kind::Blip) {
+      const ReconBlip* rb = static_cast<const ReconBlip*>(b);
+      const Unit* src = rb->source && sim.FindEntity(EntityRef(rb->source)) ? rb->source : nullptr;
+      if (src && src->shapeHeld && src->blueprint) {
+        const Vec3 tp = Add(src->shapePos, RotateM(src->shapeOri, src->bpCenter));
+        return Vec3{rb->offset.x + tp.x, rb->offset.y + tp.y, rb->offset.z + tp.z};
+      }
+    }
   if (t.type == 1 && t.aimBone == -1 && !t.fakeId)
     if (Entity* e = TargetEntity(sim, t); e && e->shapeHeld) {
       if (e->kind == Entity::Kind::Unit && static_cast<Unit*>(e)->blueprint)
@@ -636,7 +922,21 @@ void BoneWorld(const Entity* e, int bone, Vec3* pos, Quat* rot) {
     }
   }
   const bool posed = e->poseQ.size() == bones.size();
-  for (int k = n - 1; k >= 0; --k) {
+  int top = n - 1;
+  // A bone hung on an entity (Entity::boneEntityAttaches): its composite is the stored transform itself
+  // (GetCompositeTransform 0x54bec0 with +0x1d set: +0x20..+0x38 copied, no parent), and the bones below it are
+  // placed from it; the deepest such bone of the chain is where the walk starts. (The last one made for a bone wins:
+  // each manipulator writes the bone over in its turn.)
+  if (!e->boneEntityAttaches.empty())
+    for (int k = 0; k < n && top == n - 1; ++k)
+      for (auto it = e->boneEntityAttaches.rbegin(); it != e->boneEntityAttaches.rend(); ++it)
+        if (it->bone == chain[k]) {
+          p = it->pos;
+          r = it->rot;
+          top = k - 1;
+          break;
+        }
+  for (int k = top; k >= 0; --k) {
     const size_t bi = static_cast<size_t>(chain[k]);
     const Bone& b = bones[bi];
     const Vec3 lp = posed ? e->poseP[bi] : Vec3{b.localPos.x * s, b.localPos.y * s, b.localPos.z * s};
@@ -646,6 +946,87 @@ void BoneWorld(const Entity* e, int bone, Vec3* pos, Quat* rot) {
   *pos = p;
   *rot = r;
 }
+
+namespace {
+// CBoneEntityManipulator::MoveManipulator 0x6347e0: the unit's bone a.bone placed on the entity's bone. With the
+// entity still there (its weak pointer, +0x88), the entity's bone world transform (vt+0x48 with +0x90) less the
+// pivot turned by its rotation (MultQuadVec 0x452d40 of +0x94, subtracted per axis 0x6348bd..0x6348f5); with it gone,
+// the rotation 1 and the place (0, -10000, 0) (0x63482d..0x634859). (The pose's radius at +0x88, the farthest such
+// bone from the unit, is for the view and is not kept.)
+void BoneEntityAttachMove(Sim& sim, Entity::BoneEntityAttach& a) {
+  Entity* t = sim.FindEntity(a.target);
+  if (!t) {
+    a.rot = Quat{0.0f, 0.0f, 0.0f, 1.0f};
+    a.pos = Vec3{0.0f, -10000.0f, 0.0f};
+    return;
+  }
+  Vec3 p;
+  Quat q;
+  if (t->kind == Entity::Kind::Unit || a.targetBone >= 0 || !t->blueprint) {
+    BoneWorld(t, a.targetBone, &p, &q);
+  } else {
+    // Entity::GetBoneWorldTransform 0x679ce0, bone -1 of an entity with a blueprint (a shell, a prop): the committed
+    // transform (+0x9c) with the blueprint's centre turned by it and added (0x679d22..0x679dc0)
+    const Vec3& ep = t->shapeHeld ? t->shapePos : t->position;
+    q = t->shapeHeld ? t->shapeOri : t->orientation;
+    const Vec3 c = RotateM(q, t->bpCenter);
+    p = Vec3{ep.x + c.x, ep.y + c.y, ep.z + c.z};
+  }
+  const Vec3 v = RotateM(q, a.pivot);
+  a.rot = q;
+  a.pos = Vec3{p.x - v.x, p.y - v.y, p.z - v.z};
+}
+
+// The unit's pose pass (UnitAimTick, after its other manipulators): each bone hung on an entity follows it again
+// (CAniPose::UpdateBones 0x54b5f0 clears +0x1d each beat and the manipulator sets it once more in its turn).
+void BoneEntityAttachesTick(Sim& sim, Unit* u) {
+  for (auto& a : u->boneEntityAttaches) BoneEntityAttachMove(sim, a);
+  if (!u->boneEntityAttaches.empty()) ++u->poseVersion;
+}
+
+// unit:AttachBoneToEntityBone(bone, entity, entityBone, flag) 0x634f00: the unit (SCR_FromLua_Unit 0x5936c0), its
+// bone, the entity and its bone (0x692580 with -1 allowed), and a new CBoneEntityManipulator (0x634460) on the unit's
+// pose, whose constructor takes the pivot from the bone's bounds (InitPivotFromBoneBounds 0x634700) and moves the bone
+// AT ONCE (0x6345cf: MoveManipulator 0x6347e0). So a bone read right after, or one of its children, already stands
+// where the entity puts it. Seen: uefstr1 5208, FAF's CreateUnitDestructionDebris on uxl0021 0x19 makes a
+// DebrisBoneAttachLow01 at 'Turret' and hangs 'Turret' on it, then makes the next at 'Turret_Barrel', the child: the
+// original's shell 0x1000001e starts at (260, 40.2031, 909.865) = the first shell's place + its centre (0, 0.5, 0)
+// - Turret's pivot (0, 0.60681, 0.18513) + the barrel's offset; ours, with the call a stub, at the unmoved barrel
+// (260, 40.31, 910.05): its whole flight 0.107 higher, the ground met a beat later (an OnImpact Random a beat late).
+// (The flag, argument 5, marks the pose bone +0x49 for the view only.)
+int l_AttachBoneToEntityBone(lua_State* L) {
+  Unit* u = ToObject<Unit>(L, 1);
+  Entity* t = ToObject<Entity>(L, 3);
+  if (!u || !t || !u->skeleton) return 0;
+  auto boneOf = [L](const Entity* e, int arg) {
+    if (lua_type(L, arg) == LUA_TNUMBER) return static_cast<int>(lua_tonumber(L, arg));
+    if (lua_isstring(L, arg) && e->skeleton) return e->skeleton->Find(lua_tostring(L, arg));
+    return -1;
+  };
+  const int bone = boneOf(u, 2);
+  if (bone < 0 || bone >= u->skeleton->Count()) return 0;
+  Entity::BoneEntityAttach a;
+  a.bone = bone;
+  a.target = EntityRef(t);
+  a.targetBone = boneOf(t, 4);
+  a.pivot = u->skeleton->bones()[static_cast<size_t>(bone)].boundsCenter;
+  static const bool dbg = getenv("MOHO64_DEBUG_BONEATTACH") != nullptr;
+  Vec3 before;
+  Quat beforeQ;
+  if (dbg) BoneWorld(u, bone, &before, &beforeQ);
+  BoneEntityAttachMove(*S(L), a);
+  u->boneEntityAttaches.push_back(a);
+  ++u->poseVersion;
+  if (dbg)
+    Logf(LogLevel::Info,
+         "boneattach %u unit %u bone %d (%s) on %u bone %d: was %.9g %.9g %.9g, entity at %.9g %.9g %.9g q %.9g %.9g %.9g "
+         "%.9g centre %.9g %.9g %.9g, pivot %.9g %.9g %.9g -> %.9g %.9g %.9g",
+         S(L)->tick(), u->id, bone, u->skeleton->bones()[static_cast<size_t>(bone)].name.c_str(), t->id, a.targetBone,
+         before.x, before.y, before.z, t->position.x, t->position.y, t->position.z, a.rot.x, a.rot.y, a.rot.z, a.rot.w,
+         t->bpCenter.x, t->bpCenter.y, t->bpCenter.z, a.pivot.x, a.pivot.y, a.pivot.z, a.pos.x, a.pos.y, a.pos.z);
+  return 0;
+}
+}  // namespace
 
 // CAniPose::UpdateBones 0x54b5f0: every bone back to the skeleton's rest transform
 void PoseReset(Entity* e) {
@@ -797,6 +1178,7 @@ struct CombatBpData {
   float intel[5] = {0, 0, 0, 0, 0};  // Vision, WaterVision, Radar, Sonar, Omni radii
   bool radarStealth = false, sonarStealth = false, cloak = false;
   bool command = false, benign = false, structure = false;
+  bool patrolHelper = false, sacuBehavior = false;  // (PatrolHelperOf, CommandOrSacuOf)
 };
 
 static const CombatBpData& GetCombatBpData(Sim& sim, lua_State* L, const BlueprintInfo& bp) {
@@ -846,6 +1228,8 @@ static const CombatBpData& GetCombatBpData(Sim& sim, lua_State* L, const Bluepri
   d.command = BpInCategory(sim, &bp, "COMMAND");
   d.benign = BpInCategory(sim, &bp, "BENIGN");
   d.structure = BpInCategory(sim, &bp, "STRUCTURE");
+  d.patrolHelper = BpInCategory(sim, &bp, "PATROLHELPER");
+  d.sacuBehavior = BpInCategory(sim, &bp, "SACU_BEHAVIOR");
   return cache.emplace(&bp, std::move(d)).first->second;
 }
 
@@ -855,10 +1239,6 @@ static const CombatBpData& CB(Unit* u) {
     u->combat = &GetCombatBpData(*sim, sim->L(), *u->blueprint);
   }
   return *u->combat;
-}
-
-void PrefetchCombatData(const std::vector<Unit*>& units) {
-  for (Unit* u : units) (void)CB(u);
 }
 
 // ---- weapons: values and predicates ---------------------------------------------------------------
@@ -988,8 +1368,11 @@ int TargetStatus(Sim& sim, UnitWeapon* w, const AiTarget& t) {
   return SolutionStatus(w, p, nullptr);
 }
 
-bool CheckSilo(UnitWeapon* w) {
-  if (!w->bp->countedProjectile) return true;
+// UnitWeapon::CheckSilo 0x6d5500: a counted weapon (bp +0x124) asks its unit's silo builder (unit +0x558) for the
+// store of its kind (vt+0x14, NukeWeapon bp +0x121); with no silo builder - a unit outside the category SILO, see
+// HasSiloBuilder - there is nothing to ask and the weapon may fire (0x6d551a -> 0x6d5538: true).
+bool CheckSilo(Sim& sim, UnitWeapon* w) {
+  if (!w->bp->countedProjectile || !HasSiloBuilder(sim, w->unit)) return true;
   return w->unit->siloAmmo[w->bp->nukeWeapon ? 1 : 0] > 0;
 }
 
@@ -1162,6 +1545,24 @@ __attribute__((noinline)) bool PickPointBelowWater(Sim& sim, Entity* e, int* bon
 // in this beat (its position, +0xac, against the one before, +0xc8, by memcmp 0x4f0a50: 0x6d7924..0x6d7938), or
 // when the count is down to 0 (0x6d793a). The entry keeps no place of its own: an entity that moved some beats ago
 // and stands again stays on the list.
+// (Both places are the COMMITTED transforms, as in the miss test below (MovedCommitted): "moved between the last two
+// AdvanceCoords". Since batch 150 the decay also runs from a shell's impact inside the entity pass (the miss drop's
+// SetTarget with an entity target), where an entity that has already taken its step has its pending place in
+// `position`: ours compared that with the committed one, "moved in this beat". Seen: FAF 3840 pro replay 2v2_3 10766,
+// three-shot salvos of army 3 on two Rhinos that stop and start: one salvo went to the other Rhino.)
+static bool MovedCommitted(const Sim& sim, const Entity* e) {
+  if (e->kind == Entity::Kind::Unit) {
+    const Unit* x = static_cast<const Unit*>(e);
+    if (x->lastPosTick == sim.tick()) return !SameBits(x->lastPosition, x->prevLastPosition);
+    return !SameBits(x->position, x->lastPosition);
+  }
+  if (e->kind == Entity::Kind::Projectile) {
+    const Projectile* x = static_cast<const Projectile*>(e);
+    if (x->prevPosTick == sim.tick()) return !SameBits(x->prevPos, x->prevPosBefore);
+    return !SameBits(x->position, x->prevPos);
+  }
+  return false;
+}
 void DecayBlacklist(Sim& sim, UnitWeapon* w) {
   auto& bl = w->blacklist;
   bl.erase(std::remove_if(bl.begin(), bl.end(),
@@ -1169,12 +1570,7 @@ void DecayBlacklist(Sim& sim, UnitWeapon* w) {
                             const int left = --b.counter;
                             Entity* e = sim.FindEntity(b.id);
                             if (!e) return true;
-                            const Vec3& before = e->kind == Entity::Kind::Unit
-                                                     ? static_cast<const Unit*>(e)->lastPosition
-                                                     : e->kind == Entity::Kind::Projectile
-                                                           ? static_cast<const Projectile*>(e)->prevPos
-                                                           : e->position;
-                            if (!SameBits(e->position, before)) return true;
+                            if (MovedCommitted(sim, e)) return true;
                             return left <= 0;
                           }),
            bl.end());
@@ -1234,19 +1630,7 @@ void WeaponImpactEvent(Sim& sim, UnitWeapon* w, int event) {
   // entity that has already taken its step in this beat. Then its committed position is what the step started
   // from: a unit's lastPosition, the one before its prevLastPosition; a shell's prevPos, the one before
   // prevPosBefore.)
-  auto moved = [&sim](const Entity* e) {
-    if (e->kind == Entity::Kind::Unit) {
-      const Unit* x = static_cast<const Unit*>(e);
-      if (x->lastPosTick == sim.tick()) return !SameBits(x->lastPosition, x->prevLastPosition);
-      return !SameBits(x->position, x->lastPosition);
-    }
-    if (e->kind == Entity::Kind::Projectile) {
-      const Projectile* x = static_cast<const Projectile*>(e);
-      if (x->prevPosTick == sim.tick()) return !SameBits(x->prevPos, x->prevPosBefore);
-      return !SameBits(x->position, x->prevPos);
-    }
-    return false;
-  };
+  auto moved = [&sim](const Entity* e) { return MovedCommitted(sim, e); };
   if (!u->weapons.empty() && u->weapons[0] == w) {  // (weapon +0xa4 == 0: the unit's first weapon)
     Entity* de = u->desiredTarget.type == 1 ? TargetEntity(sim, u->desiredTarget) : nullptr;
     if (de && IsMobile(u) && !moved(u) && EntityLayerBit(de) != 16 && !moved(de)) {
@@ -1267,7 +1651,17 @@ void WeaponImpactEvent(Sim& sim, UnitWeapon* w, int event) {
         found = true;
       }
     if (!found) w->blacklist.push_back({ref, 10});
-    SetTarget(sim, w, AiTarget{});
+    // ... and the weapon is handed an ENTITY target without an entity (0x5d9786..0x5d97bd: type 1 at +0, the weak
+    // pointer null, PickTargetPoint 0x5e28f0 finds nothing to pick, then SetTarget 0x6d5f30), not "no target". So
+    // SetTarget sees a target before and after: no OnLostTarget (0x6d5f6a..0x6d5f78 only for had and not has), and
+    // the next real target brings no OnGotTarget (0x6d616b..0x6d6181 only for not had and has). HasTarget is false
+    // (no entity), WeaponHasTarget true (it reads the type only, 0x6d8e7c). Seen (weapons range, m_cybland1 cell 1,
+    // brmt3mcm4's laserbodyweapon, ReTargetOnMiss): the 11th miss at 265; ours raised OnLostTarget, the state machine
+    // went Idle and the FireReady wait begun at 265 (to 298) was killed; the original's ran on to 298, its
+    // ResetTarget's Idle cleared the unit's Busy at 298 and three weapons fired at 299 (ours: 300 and 301).
+    AiTarget none;
+    none.type = 1;
+    SetTarget(sim, w, none);
     return;
   }
   PickNewTargetAimSpot(sim, w);
@@ -1463,26 +1857,35 @@ const std::vector<Unit*>& BlipsInRange(Sim& sim, Unit* u, int period) {
   // fakes (ReconGetJamingBlips 0x5c20c0: every blip of the unit in the army's database, the real one too). The
   // list is only as fresh as the weapon that asks needs it (a 20-beat weapon reads what a 10-beat one built), and
   // a blip does not die with its unit: so a weapon can take the blip of a jammer that died since the list was
-  // made. The query collects them in a set sorted by the blips' ADDRESSES (0x5c3a90); here the real blip, made
-  // first, and then the fakes in the order they were made, which is what a heap that only grows gives.
+  // made. The query (0x5c20c0: the unit's blips in the recon database's map, 0x5c2170..0x5c2193) inserts each blip
+  // pointer into a vector kept sorted by the blip's ENTITY ID (0x5c3a90 -> lower_bound 0x5cb710: 0x5cb71f / 0x5cb72c
+  // compare [blip + 0x68], unsigned; 0x5c3ac3 tests the pointer only to refuse a duplicate). (Not by address: probe
+  // PJ3, 2v2_5 8000-11502, the blocks' addresses part from id order in 90 of 112 makings, the lists never do.)
+  // Seen: FAF 3840 pro replay 2v2_5, oracle probe PJ2 (11502): every jammer's blips in
+  // the original's lists of army 2's cruiser 0x2000d2 stand in ascending id order (7 of 7), among them 0x1000d4's
+  // fakes 0x301000bd / 0x301000be (made 11282) BEFORE its real blip 0x301000e5 (8877); ours put the real one first,
+  // so the held fake 0x301000bd kept its place and no new target came (the original's weapons 0 and 3 took the real
+  // blip: SetTarget's aim-spot draws, 0x6d612c -> 0x5e2950).
   u->blipCacheFake.clear();
   {
     std::vector<Unit*> withBlips;
+    std::vector<std::pair<uint32_t, uint32_t>> bl;  // (blip id, fake ref; 0 for the real blip)
     for (Unit* t : u->blipCache) {
       withBlips.push_back(t);
       u->blipCacheBlip.push_back(0);
       u->blipCacheFake.push_back(0);
       if (!(t->intel && t->intel->has[9] && t->intel->on[9])) continue;
-      if (t->blip && (t->recon[a] & kReconInUse) && !(t->recon[a] & 0x20)) {
-        withBlips.push_back(t);
-        u->blipCacheBlip.push_back(1);
-        u->blipCacheFake.push_back(0);
-      }
+      bl.clear();
+      if (t->blip && (t->recon[a] & kReconInUse) && !(t->recon[a] & 0x20)) bl.push_back({t->blip->id, 0u});
       for (const ReconBlip* f : t->fakeBlips) {
         if (f->destroyQueued || !(f->rflags[a] & kReconInUse) || (f->rflags[a] & 0x20)) continue;
+        bl.push_back({f->id, EntityRef(f)});
+      }
+      std::stable_sort(bl.begin(), bl.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+      for (const auto& e : bl) {
         withBlips.push_back(t);
         u->blipCacheBlip.push_back(1);
-        u->blipCacheFake.push_back(EntityRef(f));
+        u->blipCacheFake.push_back(e.second);
       }
     }
     u->blipCache.swap(withBlips);
@@ -1717,18 +2120,41 @@ UnitWeapon* TargetWeapon(Sim& sim, Unit* u, const AiTarget& t) {
   return nullptr;
 }
 
-// LeashOrInvisible 0x5d8ad0 (the leash part): while Attacking, the unit is more than GuardReturnRadius (3D)
-// from its leash point - the guarded unit's position, else u+0x4e8 - when there is one
-bool LeashOrInvisible(Sim& sim, Unit* u) {
+// LeashOrInvisible 0x5d8ad0, for the unit's commanded target d; only while the unit is Attacking (0x5d8adb).
+// The leash: the unit is more than GuardReturnRadius (3D) from its leash point - the guarded unit's position, else
+// u+0x4e8 - when there is one.
+// The invisible part (0x5d8be9..0x5d8c36, read 2026-11-18; it follows when the leash holds or there is none): a unit
+// that is NOT mobile (vt+0x30 at 0x5d8bfa) whose target's entity as held (the CAiTarget's +4) is a recon blip
+// (vt+0x1c gives one) is "invisible" when the blip's record for the unit's army (blip+0x4c4, 0x34 bytes an army, the
+// flags at +4) has none of the bits 0x1f: not on radar, sonar or omni, not in sight, and never seen. The acquire
+// task then reports 5, and a standing attacker's order ends as failed (the listener's event 5).
+// Seen: FAF 3840 pro replay 2v2_2 8297, army 0's point defence 0x2e (xsb2301) on a player's Attack of the blip of
+// army 3's 0x300075, which drives off: the original's order is gone in 8297, with the tank still 49.80 away (range
+// 50); ours kept it a beat longer, until the tank had left the range (50.08).
+bool LeashOrInvisible(Sim& sim, Unit* u, const AiTarget& d) {
   if (!u->unitStates.Has(US("Attacking"))) return false;
   Vec3 leash = u->leashPos;
   if (u->guardedId)
     if (Entity* g = sim.FindEntity(u->guardedId)) leash = g->position;
-  if (BitsZero(leash)) return false;  // (0x5d8b5d..0x5d8b6d: memcmp 0x4f0a50 with the zero vector)
-  float dx = u->position.x - leash.x, dy = u->position.y - leash.y, dz = u->position.z - leash.z;
-  float r = CB(u).guardReturnRadius;
-  // the distance itself, the squares summed z, y, x (0x5d8bad..0x5d8bc6), the root 0x452fc0, against the radius
-  return std::sqrt((dz * dz + dy * dy) + dx * dx) > r;
+  if (!BitsZero(leash)) {  // (0x5d8b5d..0x5d8b6d: memcmp 0x4f0a50 with the zero vector)
+    float dx = u->position.x - leash.x, dy = u->position.y - leash.y, dz = u->position.z - leash.z;
+    float r = CB(u).guardReturnRadius;
+    // the distance itself, the squares summed z, y, x (0x5d8bad..0x5d8bc6), the root 0x452fc0, against the radius
+    if (std::sqrt((dz * dz + dy * dy) + dx * dx) > r) return true;
+  }
+  if (d.type != 1 || IsMobile(u)) return false;
+  const int a = u->army ? u->army->index - 1 : -1;
+  if (a < 0 || a >= 16) return false;
+  if (d.fakeId) {  // a jammer's fake blip: its own record
+    const Entity* f = sim.FindEntity(d.fakeId);
+    if (!f || f->kind != Entity::Kind::Blip) return false;
+    return (static_cast<const ReconBlip*>(f)->rflags[a] & 0x1f) == 0;
+  }
+  if (!d.viaBlip) return false;  // (held as the unit itself: vt+0x1c gives no blip)
+  // (a real blip's record is its unit's Unit::recon; with the unit gone the blip's own is not kept by ours: no answer)
+  const Entity* e = TargetEntity(sim, d);
+  if (!e || e->kind != Entity::Kind::Unit) return false;
+  return (static_cast<const Unit*>(e)->recon[a] & 0x1f) == 0;
 }
 
 void RelinkSuspendedAttackThread(Unit* u);  // (below AttackData)
@@ -1820,7 +2246,7 @@ int AcquireTick(Sim& sim, UnitWeapon* w) {
   int tc = dHas ? TargetStatus(sim, w, d) : 3;
   int code;
   if (!dHas || EntityLost(sim, d)) code = 4;  // (0x5d8fca: EntityLost 0x5e2db0, then HasTarget)
-  else if (LeashOrInvisible(sim, u) || TargetExempt(sim, u, TargetEntity(sim, d))) code = 5;
+  else if (LeashOrInvisible(sim, u, d) || TargetExempt(sim, u, TargetEntity(sim, d))) code = 5;
   else if (w->suppress != 0 || !w->canReach) code = 6;
   else if (tc == 0 && !CanAttackTarget(sim, w, d)) code = 3;
   else if (!cb.canFly && tc != 0) code = tc == 1 ? 7 : 2;
@@ -1867,7 +2293,7 @@ int AcquireTick(Sim& sim, UnitWeapon* w) {
   if (b.targetType == 1) {
     // anti-projectile weapons (TrackToTarget 0x5d8000)
     Projectile* bestP = nullptr;
-    if (CheckSilo(w) && !u->stunned && !u->unitStates.Has(US("Busy"))) {
+    if (CheckSilo(sim, w) && !u->stunned && !u->unitStates.Has(US("Busy"))) {
       float reach = WeaponReach(w), bestD = std::numeric_limits<float>::infinity();
       float wl = WaterLevel(sim);
       // The candidates come from the entity grid (EntitiesAroundPoint 0x722350, mask projectiles: the cells of the
@@ -2001,7 +2427,7 @@ void FireNow(Sim& sim, UnitWeapon* w) {
 // CFireWeaponTask::Execute 0x6d3dc0
 void FireTick(Sim& sim, UnitWeapon* w) {
   Unit* u = w->unit;
-  if (w->fireClock != 0) --w->fireClock;
+  if (w->fireClock != 0) w->fireClock = static_cast<int>(static_cast<uint32_t>(w->fireClock) - 1u);  // (0x6d3dcd: add -1, wraps)
   static const long dbgUnit = getenv("MOHO64_DEBUG_WEAPON") ? atol(getenv("MOHO64_DEBUG_WEAPON")) : -1;
   if (dbgUnit >= 0 && static_cast<long>(u->id) == dbgUnit) {  // why it does or does not fire this tick
     const bool has = HasTarget(sim, w->target);
@@ -2024,13 +2450,21 @@ void FireTick(Sim& sim, UnitWeapon* w) {
   if (!HasTarget(sim, w->target)) return;
   if (!CanAttackTarget(sim, w, w->target)) return;
   if (!CanFire(sim, w)) return;
-  if (!CheckSilo(w)) return;
+  if (!CheckSilo(sim, w)) return;
   if (TargetStatus(sim, w, w->target) != 0) return;
   if (w->bp->cannotAttackGround && w->target.type == 2) return;
   FireNow(sim, w);
-  // the clock restarts after the task's own shot: round(10 / RateOfFire) (0x6d3e8d..0x6d3ec8)
+  // the clock restarts after the task's own shot: round(10 / RateOfFire) (0x6d3e8d..0x6d3ec8: divss, then fld / fistp).
+  // A RateOfFire of 0 gives 10 / 0 = +inf, and fistp of a value out of the int range stores the integer indefinite
+  // 0x80000000: the clock is not 0, Execute's decrement (0x6d3dcd, add -1) wraps it to 0x7fffffff, and the weapon does
+  // not fire again (2^31 beats). Seen: FAF 3839 pro replay Seton's 3, 12581: army 7's strategic bomber 0x7000fe
+  // (ura0304, its first weapon: RateOfFire 0, MaxRadius 64, no projectile) fires once on its ground Attack (probe P5I1:
+  // one Fire 0x6d61f0, shots 1 of AttackGroundTries 3 to 12660); ours had clock 0, fired every beat and reported 8
+  // (tries spent) at 12583, ending the Attack 77 beats early.
   const float rof = RoF(w);
-  w->fireClock = rof > 0 ? static_cast<int>(std::nearbyint(10.0f / rof)) : 0;
+  const float period = 10.0f / rof;
+  w->fireClock = (period >= -2147483648.0f && period < 2147483648.0f) ? static_cast<int>(std::nearbyint(period))
+                                                                      : std::numeric_limits<int>::min();
 }
 
 }  // namespace
@@ -2066,7 +2500,36 @@ void WeaponsStageDebug(Sim& sim) {
 // turns' order; then W2, every unit's threads one after another as before, the acquire threads W1 ran left out.
 static bool AcquireOnPool(const UnitWeapon* w) { return w->bp && w->bp->targetType != 1; }
 static void WeaponsTickParallel(Sim& sim, const std::vector<Unit*>& units) {
-  for (Unit* u : units) (void)CB(u);  // (a unit's combat data, made at its first read: before the pool reads it)
+  // (a unit's combat data, made at its first read: before the pool reads it.) It was made by a walk of every unit
+  // of the stage (50k: 0.9 ms a beat, and after the first beat no unit lacked it; 2026-11-20). u->combat is written by
+  // CB alone and never reset, and CB of a unit that has it reads only; every unit of the lists was in the last walk's
+  // units or has been added since (Sim::combatPendingW_: AddUnitToLists, left on removal). So the units without combat
+  // data are the pending ones without it, made in the walk's order (by army, then creation: the stage's order).
+  // MOHO64_CBWALK_CHECK=1 makes the walk of every unit's list beside and compares.
+  {
+    std::vector<Unit*> pend = sim.TakeCombatPendingW();
+    std::vector<Unit*> lack;
+    for (Unit* u : pend)
+      if (!u->combat) lack.push_back(u);
+    std::sort(lack.begin(), lack.end(), [](const Unit* a, const Unit* b) {
+      const uint32_t aa = a->id >> 20, ab = b->id >> 20;
+      return aa != ab ? aa < ab : a->entSeq < b->entSeq;
+    });
+    static const bool check = getenv("MOHO64_CBWALK_CHECK") && strcmp(getenv("MOHO64_CBWALK_CHECK"), "0");
+    if (check) {
+      std::vector<Unit*> ref;
+      for (Unit* u : units)
+        if (!u->combat) ref.push_back(u);
+      if (ref != lack) {
+        Logf(LogLevel::Error, "moho64 MOHO64_CBWALK_CHECK: the units without combat data differ from the walk's at "
+             "beat %u (%zu / %zu)", sim.tick(), lack.size(), ref.size());
+        fprintf(stderr, "moho64 MOHO64_CBWALK_CHECK: the units without combat data differ at beat %u\n", sim.tick());
+        abort();
+      }
+      ++sim.cbWalkChecks;
+    }
+    for (Unit* u : lack) (void)CB(u);
+  }
   sim.EnsureUnitGrid();
   {
     std::optional<wtrap::Phase> trap;  // (MOHO64_PAR_WRITETRAP: the turns)
@@ -2111,6 +2574,7 @@ static void WeaponsTickParallel(Sim& sim, const std::vector<Unit*>& units) {
 
 void WeaponsTickUnits(Sim& sim, const std::vector<Unit*>& units) {
   if (sim.order == SimOrder::kParallel) return WeaponsTickParallel(sim, units);
+  (void)sim.TakeCombatPendingW();  // (the original's order reads its units as it meets them: no walk, no list kept)
   for (size_t i = 0; i < units.size(); ++i) {
     Unit* u = units[i];
     if (u->destroyQueued || u->combatGone) continue;
@@ -2337,7 +2801,16 @@ AimTargetIn AimTargetRead(Sim& sim, AimController* c) {
     // FAF patch 0x128b054: a target the entity stage has not ticked yet this beat (entity+0x174 != the sim's
     // tick; for a recon blip (vf+0x1c) the stamp of its source unit, blip+0x270) is taken one tick of its
     // velocity ahead
-    const bool ticked = tu ? tu->lastPosTick == sim.tick() : te->lastMoveTick == sim.tick();
+    // The stamp is Entity::TaskTick's (0x679cac..0x679cbb: +0x174 = the sim's tick, before the motion tick vt+0x50):
+    // a shell's turn stamps it whether the shell moves or not, so a shell whose turn this beat only handles its impact
+    // (no move) counts as ticked. Seen (oracle probe P5O1): FAF 3839 pro replay setons_2 14297, army 4's anti-missile
+    // beam 0x40002d fires at a Seraphim missile that struck the ground in its 14296 step: the original's turret ends
+    // the beat at yaw -0.60294 / pitch -0.071857 (the missile's point, no lead); ours led it by a beat of its
+    // velocity (pitch -0.1783), came on target for the next missile at 14317 one aim step late and fired at 14318.
+    const bool ticked = tu ? tu->lastPosTick == sim.tick()
+                           : te->kind == Entity::Kind::Projectile
+                                 ? static_cast<const Projectile*>(te)->steppedTick == sim.tick()
+                                 : te->lastMoveTick == sim.tick();
     if (!ticked) tPos = Add(tPos, tVel);
   }
   return {tPos, tVel};
@@ -2466,6 +2939,7 @@ void UnitAimTick(Sim& sim, Unit* u) {
   if (u->aimControllers.empty() && u->rotators.empty() && u->builderArms.empty() && u->sliders.empty() &&
       u->slavers.empty() && u->footPlants.empty() && u->thrusters.empty() && !anims) {
     if (!u->colliders.empty()) CollidersTick(sim, u);
+    if (!u->boneEntityAttaches.empty()) BoneEntityAttachesTick(sim, u);
     return;
   }
   if (!u->skeleton) {
@@ -2502,6 +2976,7 @@ void UnitAimTick(Sim& sim, Unit* u) {
   }
   PoseReset(u);
   UnitAimTickManipulators(sim, u, anims);
+  if (!u->boneEntityAttaches.empty()) BoneEntityAttachesTick(sim, u);  // (bones hung on an entity: last)
 }
 
 // Where each aim controller's muzzle stood in last beat's pose (actor+8: last beat's transform and rotations),
@@ -2834,8 +3309,10 @@ static Quat ThrustArcExe(const Vec3& a, const Vec3& b) {
 // 0x4eb830: from c toward t by at most the angle `rate`. d = conj(c) x t (0x4eb833..0x4eb942); 0x4eb740 caps it (only
 // when rate / 2 is below pi / 2, and only when |d.xyz| is above the sine of rate / 2: then d = (cos, the axis x sin,
 // the sine negated when d.w < 0)); a capped d gives c x d (0x4eb966..0x4eba48, not normalised), an uncapped one t
-// itself (0x4eba55).
-static Quat ThrustRateStepExe(const Quat& c, const Quat& t, float rate) {
+// itself (0x4eba55). *there is the byte the routine writes for its caller (0x4eba38: 0 when it capped the turn,
+// 0x4eba6c: 1 when it gave t). Its callers: the thrust manipulator (0x64aaf4) and the slave manipulator (0x646209).
+static Quat RateStepExe(const Quat& c, const Quat& t, float rate, bool* there = nullptr) {
+  if (there) *there = true;
   const float cx = -0.0f - c.x, cy = -0.0f - c.y, cz = -0.0f - c.z;
   Quat d;
   d.w = ((t.w * c.w - t.x * cx) - t.y * cy) - t.z * cz;
@@ -2851,6 +3328,7 @@ static Quat ThrustRateStepExe(const Quat& c, const Quat& t, float rate) {
   Vec3 n{d.x, d.y, d.z};
   vm::NormalizeExe(n);
   d = {n.x * s, n.y * s, n.z * s, dmath::Cos(half)};
+  if (there) *there = false;
   Quat o;
   o.w = ((c.w * d.w - c.x * d.x) - c.y * d.y) - c.z * d.z;
   o.x = ((c.y * d.z + c.x * d.w) + c.w * d.x) - c.z * d.y;
@@ -2901,7 +3379,7 @@ static void ThrustStep(Unit* u, ThrustManipulator* m) {
   // 0x64aad3: the arc from the bone's forward axis to there; 0x64aaf4: last beat's turn toward it by at most
   // turnSpeed; 0x64ab02: the bone's local rotation x that (CAniPoseBone::Rotate 0x54bc00); kept for the next beat
   const Quat goal = ThrustArcExe(m->fwd, c);
-  const Quat o = ThrustRateStepExe(m->cur, goal, m->turnSpeed);
+  const Quat o = RateStepExe(m->cur, goal, m->turnSpeed);
   PoseRotate(u, m->bone, o);
   m->cur = o;
   static const long dbg = getenv("MOHO64_DEBUG_THRUST") ? atol(getenv("MOHO64_DEBUG_THRUST")) : -2;
@@ -3003,7 +3481,14 @@ void UnitAimTickManipulators(Sim& sim, Unit* u, bool anims) {
       const bool stepped = a->alive && BuilderArmSlotStep(sim, u, a);
       const int call = a->trackCall;  // (its step's tracking callback, after the bones turned: see ArmStep)
       a->trackCall = 0;
-      if (!stepped && a->alive && a->enabled) {  // (no step this beat: the last angles)
+      // (no step this beat: the last angles.) CBuilderArmManipulator::MoveManipulator 0x636590 returns at once, the
+      // bones untouched, when its unit is gone (+0x80), has no builder (unit+0x554, deleted by the kill's KillCleanup)
+      // or is dead (vt+0x28, 0x6365e6..0x6365ed): the pose keeps only what the rest pose and the animations give.
+      // Seen (oracle probe P5N1): FAF 3840 pro replay 6v6_1 9584, army 5's dead uel0105 0x500041 sinking with its
+      // BuildingOpenAnimManip at fraction 1: the original's Turret_Muzzle (bone 12) stands 0.36 above the hull
+      // (649.510376, 62.614807, 626.190063) and SinkDestructionEffects takes its above-the-surface branch (two
+      // Randoms); ours turned the arm's last yaw / pitch onto the bones, the muzzle at 62.27166 under the surface 62.3.
+      if (!stepped && a->alive && a->enabled && !u->dead && u->bpData && u->bpData->hasBuilder) {
         PoseRotate(u, a->yawBone, AxisAngle({0, 1, 0}, a->heading));
         PoseRotate(u, a->pitchBone, AxisAngle({1, 0, 0}, -a->pitch));
       }
@@ -3031,23 +3516,18 @@ void UnitAimTickManipulators(Sim& sim, Unit* u, bool anims) {
     }
     SlaveManipulator* m = static_cast<SlaveManipulator*>(e.p);  // CSlaveManipulator::MoveManipulator 0x646140
     if (!m->alive || !m->enabled || m->destBone < 0 || m->srcBone < 0) continue;
-    if (m->maxRate >= 0.0f) {
-      // (0x4eb830: toward the source's rotation by at most the rate; no script in the game files sets one, and
-      // this is a plain shortest-arc step, not read from the exe)
-      const Quat d = ComposeQ(Conj(m->cur), m->srcLocal);
-      const float w = std::fmin(1.0f, std::fabs(d.w));
-      const float ang = 2.0f * std::acos(w);
-      if (ang <= m->maxRate || ang < 1e-6f) {
-        m->cur = m->srcLocal;
-      } else {
-        const float k = m->maxRate / ang, s = std::sin(ang * 0.5f), sk = std::sin(ang * 0.5f * k);
-        const float sign = d.w < 0 ? -1.0f : 1.0f, f = s > 1e-9f ? sk / s * sign : 0.0f;
-        m->cur = QNorm(ComposeQ(m->cur, Quat{d.x * f, d.y * f, d.z * f, std::cos(ang * 0.5f * k)}));
-      }
-    } else {
-      m->cur = m->srcLocal;
-    }
+    // 0x6461d6: a rate of 0 or more (comiss with 0.0, jb) turns last beat's rotation toward the source's by at most
+    // the rate (0x646209: the same 0x4eb830 as the thrust manipulator's, its result kept unnormalised); a rate below
+    // 0 takes the source's at once. The event (CTaskEvent, the manipulator's +4) is set every move to "there" (the
+    // byte 0x4eb830 writes: 1 unless it capped the turn; 0x646294 EventSetSignaled 0x406d90, which wakes the waiting
+    // threads when it sets it). No script in the game's files sets a rate; mods' may.
+    bool there = true;
+    if (m->maxRate >= 0.0f) m->cur = RateStepExe(m->cur, m->srcLocal, m->maxRate, &there);
+    else m->cur = m->srcLocal;
     PoseRotate(u, m->destBone, m->cur);  // (0x646289: the destination's local rotation x that)
+    const bool was = m->signalled;
+    m->signalled = there;
+    if (!was && there) sim.SignalEvent(m);
   }
   if (!u->colliders.empty()) CollidersTick(sim, u);
 }
@@ -3141,7 +3621,21 @@ int l_CreateAimController(lua_State* L) {
     Vec3 f = Forward(q);
     c->hCenter = dmath::Atan2(f.x, f.z) + (w->bp ? w->bp->headingArcCenter : 0) * kDeg2Rad;
     c->hHalf = (w->bp ? w->bp->headingArcRange : 180) * kDeg2Rad;
-    c->yawVertical = std::fabs(f.y) > 0.707f;
+    // +0xe1 (Track 0x630760 turns the pitch first when yaw and pitch are one bone and this is set): the ctor
+    // 0x63061f..0x63065a takes |2 (z y - x w)| > 0.707 of the skeleton record's +0x24 quaternion, the one made of the
+    // file's rest-pose INVERSE matrix (CAniSkel 0x54a0a0; ours Bone::entRot is its conjugate: e.y e.z = y z,
+    // e.x e.w = -(x w)), not of the bones' local rotations. The two differ in a mesh whose inverse matrices hold a
+    // turn the local rotations do not: Total Mayhem's brnt1bt (every bone's inverse turns 90 degrees about x, so the
+    // flag is set for all), whose dual-manipulator rockets and grenades (yaw and pitch on rl01 / gl01) the original
+    // pitches first. Seen: weapons range m_uefland1 cell 22 and m_uefland2 cell 36, fire 173 R0 b000: the shells'
+    // orientation z +1.47e-5 in ours (yaw first), -1.47e-5 in the original, the y's last digits with it.
+    // (hCenter's ctor value comes from that quaternion too, 0x6305a7..0x630604, but SetFiringArc 0x630cb0 overwrites
+    // it, which FAF's weapon.lua calls for every controller it makes: left as it was.)
+    {
+      const Quat e = u->skeleton->bones()[static_cast<size_t>(yaw)].entRot;
+      const float v = (e.z * e.y + e.x * e.w) * 2.0f;  // ((z y) - (x w)) x 2 of the record's quaternion
+      c->yawVertical = std::fabs(v) > 0.707f;
+    }
   }
   w->onTarget = false;
   if (w->projBp) {
@@ -3233,19 +3727,36 @@ int l_aim_SetPrecedence(lua_State* L) {
 // ---- unit kill clean-up and release ---------------------------------------------------------------
 
 namespace {
-// CAiAttackerImpl::WeaponsOnDestroy 0x5d6d30, then the attacker and its weapons are deleted.
-void DestroyWeapons(Sim& sim, Unit* u) {
-  if (u->combatGone) return;
-  u->combatGone = true;
-  for (UnitWeapon* w : u->weapons)
-    if (w->HasLuaObject()) sim.CallMethod(sim.L(), w, "OnDestroy", 0);
+// The attacker and its weapons are deleted (~CAiAttackerImpl 0x5d6bc0: each weapon's dtor at 0x5d6c60).
+void DeleteWeapons(Sim& sim, Unit* u) {
+  u->weaponsHeld = false;
   for (UnitWeapon* w : u->weapons) {
     w->target = AiTarget{};
     w->UnbindLua();
     DropObjectValues(sim.L(), w);  // (its Set<X> values went with the weapon object)
   }
 }
+
+// CAiAttackerImpl::WeaponsOnDestroy 0x5d6d30, then the attacker and its weapons are deleted: at once after a kill
+// (Unit::KillCleanup 0x6a87a5, then 0x6a87e4); without a kill Unit::OnDestroy 0x6a88f4..0x6a8903 calls it in the
+// destroy queue's drain, and the attacker is deleted only by ~Unit (0x6a6c6b) - after the command queue is cleared
+// (0x6a6c66), so the weapons are still there for the tasks' dtors (EndAttack's Stop): untilPurge.
+void DestroyWeapons(Sim& sim, Unit* u, bool untilPurge = false) {
+  if (u->combatGone) return;
+  u->combatGone = true;
+  for (UnitWeapon* w : u->weapons)
+    if (w->HasLuaObject()) sim.CallMethod(sim.L(), w, "OnDestroy", 0);
+  if (untilPurge) {
+    u->weaponsHeld = true;
+    return;
+  }
+  DeleteWeapons(sim, u);
+}
 }  // namespace
+
+void ReleaseUnitWeapons(Sim& sim, Unit* u) {
+  if (u->weaponsHeld) DeleteWeapons(sim, u);
+}
 
 // Unit::KillCleanup 0x6a8790: the beat after a kill, the unit's weapons and commands go.
 void KillCleanupTick(Sim& sim) {
@@ -3256,11 +3767,19 @@ void KillCleanupTick(Sim& sim) {
     u->killCleanup = false;
     DestroyWeapons(sim, u);
     ForgetUnitCommands(u);
+    u->commandQueueGone = true;  // (the queue object itself is deleted and unit+0x4b4 set to null: l_GetCommandQueue)
     // ... and its builder is deleted (0x6a8834..0x6a884a: unit+0x554): CAiBuilderImpl's dtor 0x59f9c0 clears the
     // rally queue first (BuilderClearFactoryCommandQueue 0x59f5a0: RemoveUnit 0x6e8c20 from the back), so a killed
     // factory's rally orders lose their factory, and an order no unit holds then is deleted at the Sync
     // (CCommandDb::PublishSyncData 0x6e0f50). (Read; the case seen is the destroy without a kill: sim.cpp, ~Unit.)
     ClearFactoryCommandQueue(u);
+    // ... and its silo builder is deleted (0x6a884c..0x6a8862: unit+0x558, vt[0](1) = CAiSiloBuildImpl's dtor 0x5cf640
+    // -> 0x5cedf0), which unlinks its economy request (silo+0x2c) from the army's list and frees it: from the next
+    // share-out on the dead launcher asks for nothing. Seen: FAF 3840 pro replay 2v2_2, army 3's Seraphim launcher
+    // 0x200123 (xsb2108, captured at 8880) killed at 9593 while it builds a missile (12 E and 0.8333 M a beat): the
+    // original's share-out of 9594 no longer has its request; ours kept it until the unit's destruction, granted it 12 E
+    // and 0.8333 M at 9594 that nothing spent, and the army's storage stayed that much lower (economy, 9594).
+    SiloRelease(u);
     // ... and its navigator and steering are deleted (unit+0x54c and +0x550 set to null, 0x6a8804..0x6a8832): the
     // spline and the collision record go with the steering. ResolvePossibleCollision asks a unit with no steering for
     // no spline point (0x597103: [X+0x550] null) and takes its position. Seen: MP2 6877, army 0's Mantis 0xda resolves
@@ -3269,7 +3788,9 @@ void KillCleanupTick(Sim& sim) {
     // drove on.
     UnitMotion& m = u->motion;
     AirNavigatorGone(u);  // (an aircraft's navigator: its status, for the escorts that follow it)
+    LandNavGone(sim, u);  // (a land navigator's path finder leaves the army's queue)
     EndNavigatorObject(u);  // (the navigator's Lua side goes with it)
+    AirSteeringGone(sim, u);  // (the steering's dtor stops an aircraft's motion where it stands)
     m.spline.clear();
     ++m.splineVersion;
     m.splineIdx = 0;
@@ -3308,7 +3829,7 @@ void EndUnitManipulators(Unit* u) {
 }
 
 void ReleaseUnitCombat(Sim& sim, Unit* u) {
-  DestroyWeapons(sim, u);
+  DestroyWeapons(sim, u, true);
   for (AimController* c : u->aimControllers) {
     c->alive = false;
     c->UnbindLua();
@@ -3370,7 +3891,12 @@ bool WithinWeaponRange(Sim& sim, UnitWeapon* w, const AiTarget& t) {
 // CAiTarget (cmd+0x11c) with the centre flag clear (bl = 0, 0x6e8a6a). For a unit target that is its target point:
 // the bone of the command's AI.TargetBones pick, or (no pick) its collision centre (bone -1); a ground target's point.
 Vec3 CommandPosGun(Sim& sim, const UnitCommand& c) {
-  if (!c.targetId) return c.pos;
+  Vec3 p;
+  return CommandPosGunValid(sim, c, &p) ? p : c.pos;
+}
+bool CommandPosGunValid(Sim& sim, const UnitCommand& c, Vec3* out) {
+  *out = c.pos;
+  if (!c.targetId) return true;
   Entity* e = sim.FindEntity(c.targetId);
   if (!e) {
     // A player's order holds the army's recon BLIP (cmd+0x11c), which outlives its unit: with the unit gone,
@@ -3385,9 +3911,11 @@ Vec3 CommandPosGun(Sim& sim, const UnitCommand& c) {
         a.type = 1;
         a.entityId = c.targetBlipRef;
         const Vec3 p = combat::TargetPos(sim, a, false);
-        return std::isnan(p.x) ? c.pos : p;
+        if (std::isnan(p.x)) return false;
+        *out = p;
+        return true;
       }
-    return c.pos;
+    return false;
   }
   AiTarget a;
   a.type = 1;
@@ -3405,19 +3933,80 @@ Vec3 CommandPosGun(Sim& sim, const UnitCommand& c) {
       a.aimBone = TargetBoneOf(e, cb.targetBones[static_cast<size_t>(c.targetPoint)]);
   }
   const Vec3 p = combat::TargetPos(sim, a, false);
-  return std::isnan(p.x) ? c.pos : p;
+  if (std::isnan(p.x)) return false;
+  *out = p;
+  return true;
 }
 
 // The guard task's enemy (GetBestEnemy 0x612af0): the primary weapon's best enemy among the unit's blips
 // within GuardScanRadius of the unit (score = distance; no angle). The blip cache is read as the weapons
 // last built it (not refreshed here).
 float GuardScanRadiusOf(Unit* u) { return CB(u).guardScanRadius; }
-Unit* GuardBestEnemy(Sim& sim, Unit* u) {
+static bool CatCacheCheck() {
+  static const bool on = getenv("MOHO64_CATCACHE_CHECK") && strcmp(getenv("MOHO64_CATCACHE_CHECK"), "0");
+  return on;
+}
+static void CatCacheVerify(Unit* u, const char* name, bool kept) {
+  Sim& sim = *Sim::From(u->luaState());
+  if (BpInCategory(sim, u->blueprint, name) == kept) {
+    ++sim.catCacheChecks;
+    return;
+  }
+  Logf(LogLevel::Error, "moho64 MOHO64_CATCACHE_CHECK: unit %u (%s) %s kept %d, BpInCategory says %d (beat %u)", u->id,
+       u->blueprint ? u->blueprint->id.c_str() : "?", name, kept ? 1 : 0, kept ? 0 : 1, sim.tick());
+  fprintf(stderr, "moho64 MOHO64_CATCACHE_CHECK: unit %u %s kept %d differs from BpInCategory (beat %u)\n", u->id, name,
+          kept ? 1 : 0, sim.tick());
+  abort();
+}
+bool PatrolHelperOf(Unit* u) {
+  const bool r = u->blueprint && CB(u).patrolHelper;
+  if (CatCacheCheck()) CatCacheVerify(u, "PATROLHELPER", r);
+  return r;
+}
+bool CommandOrSacuOf(Unit* u) {
+  const bool r = u->blueprint && (CB(u).command || CB(u).sacuBehavior);
+  if (CatCacheCheck()) {
+    Sim& sim = *Sim::From(u->luaState());
+    const bool ref = BpInCategory(sim, u->blueprint, "COMMAND") || BpInCategory(sim, u->blueprint, "SACU_BEHAVIOR");
+    if (ref != r) CatCacheVerify(u, "COMMAND|SACU_BEHAVIOR", r);
+    else ++sim.catCacheChecks;
+  }
+  return r;
+}
+
+// (the weapons stage does the same for its units, WeaponsTickParallel; the entity pass also has the units made after
+// that stage in the beat: a unit made by a script in the commands or threads stage, given a target there, whose
+// weapon is slaved to its body, read its blueprint's AI.AttackAngle at its first motion turn, on the pool, through Lua.
+// Seen: B1 (16 threads, parallel order) at beat 25919, "a parallel task called the Lua API" from SlavedFaceVector.)
+void MakeCombatData(const std::vector<Unit*>& units) {
+  for (Unit* u : units) (void)CB(u);
+}
+// CUnitGuardTask's GetBestEnemy 0x612af0: the unit's attacker (unit+0x544) is asked for its primary weapon (vt+0x3c,
+// 0x5d6e30) and then FindBestEnemy (vt+0x34, 0x5d7a10) with the unit's blip list (unit+0x5b8, as GetBlipsInRange
+// last built it), GuardScanRadius (bp+0x460) and no angle: the same list, entries and all, that the weapon's own
+// acquire searches. So an entry that is a recon BLIP counts as the blip (its own flags and place), and the blip of a
+// unit that just died lives on: the guard attacks it. Seen: 4v4_setons_2 (FAF 3839) 11951, army 0's interceptor 0xa
+// guarding 0x6000c8: its list of 11944 holds army 7's air units 0x700026 and 0x70017a and their blips, both units
+// shot down at 11950; the original's guard attacks at 11951 (Attacking, speed 15, until 11957), its weapon holding
+// the dead target (oracle probe P11: no blip rebuild from 11944 on); ours passed the entries as units, took none,
+// and the attack came only at 11957 on another unit.
+Unit* GuardBestEnemy(Sim& sim, Unit* u, bool* viaBlip, bool* pastDeath, uint32_t* fakeId) {
+  *viaBlip = false;
+  *pastDeath = false;
+  *fakeId = 0;
   UnitWeapon* w = PrimaryWeapon(u);
   if (!w || !w->bp) return nullptr;
   float r = CB(u).guardScanRadius;
-  Unit* best = FindBestEnemy(sim, w, u->blipCache, r, false);
-  if (best && DistXZ(best->position, u->position) > r) return nullptr;
+  bool bestBlip = false;
+  uint32_t bestFake = 0;
+  Unit* best = FindBestEnemy(sim, w, u->blipCache, r, false, &u->blipCacheBlip, &bestBlip, &u->blipCacheFake, &bestFake);
+  if (!best) return nullptr;
+  const Entity* fake = bestFake ? sim.FindEntity(bestFake) : nullptr;
+  const Vec3 at = fake ? fake->position : bestBlip && best->blip ? best->blip->position : best->position;
+  if (DistXZ(at, u->position) > r) return nullptr;
+  *viaBlip = bestBlip;
+  *pastDeath = bestBlip && best->dead;
+  *fakeId = bestFake;
   return best;
 }
 
@@ -3523,9 +4112,16 @@ void InitAttack(Sim& sim, Unit* u, BuildTask& t, bool coordinated) {
   u->unitStates.Insert(US("Attacking"));
   if (!coordinated) u->navIgnoreFormation = true;
   AiTarget target = CommandTarget(sim, t);
+  // +0x8c (ctor 0x5f2c00..0x5f2c17) is the task's CAiTarget's mobile flag +0x1c, made by 0x5e2860: the target holds an
+  // entity (+4) whose blueprint (+0x6c) is in MOBILE (0x5e2880..0x5e28d4) - any entity, so also a recon blip the order
+  // holds itself (a blip carries its unit's blueprint), its unit dead and gone. Seen (oracle probe P5L1): FAF 3840 pro
+  // replay 4v4_4 10858 / 10860, army 4's 11-unit formation Attack on the blip 0x307000c1 of army 7's dead uel0103: the
+  // original's Update takes the mobile branch (UpdatePos: lastPos = the blip's point, the formation centred there), and
+  // the lost-target branch asks VectorIsWithinAttackRange of that point (8.1 from 0x400059: the order ends at once);
+  // ours took the fixed branch (lastPos = the formation cell, 14.50 away at 10860) and kept 0x400059 attacking.
   if (target.type == 1)
     if (Entity* e = sim.FindEntity(target.entityId))
-      d->trackMobile = e->kind == Entity::Kind::Unit && BpInCategory(sim, e->blueprint, "MOBILE");
+      d->trackMobile = e->blueprint && BpInCategory(sim, e->blueprint, "MOBILE");
   // UpdatePos 0x5f2e90: lastPos = the target's position when the target holds (HasTarget 0x5e2a10); then, only when a
   // component is NaN (0x5657f0: _isnan per component), the unit's own position. The zero vector the ctor starts with
   // is a valid point and stays: a task whose target is already gone keeps lastPos (0, 0, 0), which is never within
@@ -3605,6 +4201,14 @@ void AttackSetPosGoal(Sim& sim, Unit* u, const Vec3& p) {
   AttackSetGoalRect(sim, u, cx, cz, cx + 1, cz + 1);
 }
 // CAiNavigatorLand::SetDestUnit 0x5a4180: a 1x1 goal at (fistp(e.x - 0.5), fistp(e.z - 0.5))
+// The entity the attack task hands the navigator's SetDestUnit: the task target's own (CAiTarget +0x64), which for an
+// order on a jammer's fake blip is the fake, not its unit (see AttackUpdate).
+const Entity* AttackDestEntity(Sim& sim, const AiTarget& target, const Entity* e) {
+  if (target.fakeId)
+    if (const Entity* f = sim.FindEntity(target.fakeId)) return f;
+  return e;
+}
+
 void AttackSetDestUnit(Sim& sim, Unit* u, const Entity* e) {
   {
     static const long dbgGoal = getenv("MOHO64_DEBUG_ATTACKGOAL") ? atol(getenv("MOHO64_DEBUG_ATTACKGOAL")) : -1;
@@ -3665,8 +4269,7 @@ void AttackUpdate(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
         // SetWeaponGoal 0x5f2ce0 around the unit's adjusted place
         const int R = static_cast<int>(fw->bp->maxRadius);
         const int x0 = static_cast<int>(std::nearbyint(ax - R * 0.5f)), z0 = static_cast<int>(std::nearbyint(az - R * 0.5f));
-        if (R < 1) AttackSetPosGoal(sim, u, Vec3{ax, 0, az});
-        else AttackSetGoalRect(sim, u, x0, z0, x0 + R, z0 + R);
+        AttackSetGoalRect(sim, u, x0, z0, x0 + R, z0 + R);  // (no R < 1 case: see below)
       } else if (FormationGoalOfForm(*fc, u, &cell)) {
         AttackSetPosGoal(sim, u, cell);  // (SetPosGoal 0x5f2d90 at its formation cell)
       }
@@ -3729,8 +4332,14 @@ void AttackUpdate(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
              sim.tick(), u->id, w->bp->label.c_str(), R, target.type, e ? static_cast<int>(e->id) : -1, p.x, p.y, p.z, x0,
              z0);
     }
-    if (R < 1) AttackSetPosGoal(sim, u, p);
-    else AttackSetGoalRect(sim, u, x0, z0, x0 + R, z0 + R);
+    // (SetWeaponGoal has no case for a weapon shorter than one cell: R = cvttss2si(MaxRadius) 0x5f2d00 may be 0,
+    // and the navigator's SetGoal (vt+8, 0x5f2d7d) is handed the EMPTY rect (x0, z0)..(x0, z0) at fistp(p): not 1 x 1,
+    // so no free-spot spiral, and no cell is ever in it: the path search ends at the nearest cell it reaches and
+    // the unit stands ProblemGettingToGoal. Seen (weapons range m_cybland2 cell 35, BlackOps brl0110, whose first
+    // weapon is a DummyWeapon of MaxRadius 0.01, R0 appr 3321): the original's recording has ProblemGettingToGoal
+    // from 3323 and the unit heading +0.014 toward (663.5, 673); ours sent a 1 x 1 goal at the target's footprint
+    // cell (662, 674), the spiral moved it to (661, 673) and the unit turned -0.043.)
+    AttackSetGoalRect(sim, u, x0, z0, x0 + R, z0 + R);
   } else if (d.trackMobile && has && e && !e->destroyQueued) {
     // 0x5f32e3..0x5f3325: a mobile target goes to the navigator's SetDestUnit (vt+0xc) whenever HasTarget says so,
     // with the target's own entity (+0x64): for a blip-held target that is the blip, which outlives its unit. No
@@ -3738,7 +4347,11 @@ void AttackUpdate(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
     // destination on the dead unit's blip, and the air SetTarget turns the facing toward it before the task ends.
     // Seen: Experimental2 1310, a Tempest's drones whose target died at 1309 turned toward the dead ship's place;
     // ours took the goal cell of its aim bone (another facing for the hover after the abort).
-    AttackSetDestUnit(sim, u, e);
+    // An order on a jammer's FAKE blip holds the fake (the task's copy of cmd+0x11c, AiTarget::fakeId): the navigator
+    // gets the fake entity, at its offset from the unit. Seen (oracle probe v3840k_44_dest): FAF 3840 pro replay 4v4_4
+    // 6367, army 4's bomber 0x400034 takes its queued Attack on a fake blip of army 7's ship 0x700025: the original's
+    // SetDestUnit (from 0x5f3327) gets blip 0x30700084 at (71.76, 20, 496.69); ours flew at the ship (58.01, 514.42).
+    AttackSetDestUnit(sim, u, AttackDestEntity(sim, target, e));
   } else {
     AttackSetPosGoal(sim, u, has ? TargetPos(sim, target, false) : d.lastPos);  // (0x5f3332: the flag clear too)
   }
@@ -3748,8 +4361,16 @@ void AttackUpdate(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
 // UpdateAttacker 0x5f3450
 void UpdateAttacker(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
   if (u->weapons.empty()) return;
-  if (!(u->desiredTarget.type == target.type && u->desiredTarget.entityId == target.entityId &&
-        (target.type != 2 || u->desiredTarget == target))) {
+  // The test is CAiTarget 0x5e2d40 on the attacker's desired target (vt+0x24) and the task's: both must hold an entity
+  // (the weak link +4) and the two entities' ids (+0x68) must agree; a target without an entity, a GROUND target, is
+  // never the same, so each call gives it to the attacker again (SetDesiredTarget 0x5d75b0: every weapon's target
+  // cleared, 0x5d7625). Seen (probe v3840j_44_mm): 4v4_4 6267, army 1's artillery 0x100058 on a ground Attack it cannot
+  // reach (6266: no ballistic solution, canReach 0): the acquire's code 6 takes a unit (FindBestEnemy, 0x5d94e9), the
+  // attack task's chase is in reach and calls this, and SetDesiredTarget clears it again (0x5d762a), so the beat's aim
+  // has no target and canReach is 1 for the next acquire (code 1, the ground target, engaged): the original solves
+  // only on even beats and stays. Ours found the same target, kept the unit target, failed to solve every beat and
+  // walked off at 6269.
+  if (!(target.type == 1 && u->desiredTarget.type == 1 && u->desiredTarget.entityId == target.entityId)) {
     SetDesiredTarget(sim, u, target);
     t.adata->listening = true;
     u->attackStateSignal = false;
@@ -3965,7 +4586,7 @@ int AttackStep(Sim& sim, Unit* u, BuildTask& t, const AiTarget& target) {
         Vec3 cell;
         if (FormationGoalOfForm(*fc, u, &cell)) AttackSetPosGoal(sim, u, cell);
       } else {
-        AttackSetDestUnit(sim, u, e);
+        AttackSetDestUnit(sim, u, AttackDestEntity(sim, target, e));
       }
       d.lastPos = tp;
       return 1;
@@ -4078,7 +4699,7 @@ void AttackTaskCommandEvent(Sim& sim, Unit* u, BuildTask& t, const UnitCommand& 
 int AttackTaskResult(const BuildTask& t) { return t.adata ? t.adata->result : 0; }
 
 // new CUnitAttackTargetTask(target e) (the guard's and the patrol's child)
-BuildTask* MakeAttackTaskOn(Sim& sim, Unit* u, Entity* e) {
+BuildTask* MakeAttackTaskOn(Sim& sim, Unit* u, Entity* e, bool viaBlip, bool pastDeath, uint32_t fakeId) {
   // both callers (CUnitPatrolTask::TaskTick 0x61c229, CUnitGuardTask::SetEnemy 0x61390f) first build a CAiTarget of
   // the enemy they found (UpdateTarget 0x5d55b0: one target-point draw when it has AI.TargetBones), then make the task
   const int targetPoint = TargetPointDraw(sim, e);
@@ -4088,6 +4709,10 @@ BuildTask* MakeAttackTaskOn(Sim& sim, Unit* u, Entity* e) {
   t->order = "Attack";
   t->goalId = EntityRef(e);
   t->targetPoint = targetPoint;
+  // (the guard's enemy may be a recon blip: GuardBestEnemy; the target as the acquire's auto-attack names it)
+  t->targetViaBlip = viaBlip;
+  t->targetPastDeath = pastDeath;
+  t->targetFakeId = viaBlip ? fakeId : 0;
   t->site = e->position;
   t->child = true;
   InitAttack(sim, u, *t, false);
@@ -4154,6 +4779,24 @@ BuildTask* StartFireAtTask(Sim& sim, Unit* u, const UnitCommand& c) {
   return r;
 }
 
+// The launcher's walk (TaskTick 0x60b380, state 0; order audit D1.1 - D1.3, READ, seen in ours with the scene
+// d1_walk): the task makes no CUnitMoveTask. Too far (0x60b5dc..0x60b675) and too close (0x60b47a..0x60b5ab) alike:
+// the navigator's GetStatus (vt+0x24) not 0 -> wait a beat; else the point goes through Unit::PrepareMove 0x62b780
+// (spacing 0, a zero exclusion rect, the army's UseWholeMap) and the navigator gets the unit's footprint cell there
+// (0x579300, SNavGoal 0x5a2cb0, SetGoal vt+0x08). So the unit is never in the state Moving for this walk. Before,
+// ours walked with a task move (Moving set), to the raw point, and asked motion.hasGoal.
+int FireAtNavStatus(Sim& sim, const Unit* u) {  // (as UnitIsBusy / the scripts' navigator:GetStatus read it)
+  if (u->motion.navDriven) return LandNavStatus(u);
+  if (u->motion.hasGoal) return sim.tick() < u->motion.driveTick ? 1 : 2;
+  return 0;
+}
+void FireAtWalk(Sim& sim, Unit* u, Vec3 p) {
+  static const float none[4] = {0, 0, 0, 0};
+  if (u->motion.bp && u->motion.bp->motionType == kMotionAir) AirPrepareMove(sim, u, &p);
+  else GroundPrepareMove(sim, u, &p, none, 0);
+  AttackSetPosGoal(sim, u, p);
+}
+
 // TaskTick 0x60b380. States: 0 get in range and see to a missile, 1 wait for it, 2 fire, 3 wait for the launch to
 // begin (the unit turns Busy), 4 wait for it to end.
 int TickFireAt(Sim& sim, Unit* u, BuildTask& t) {
@@ -4162,7 +4805,9 @@ int TickFireAt(Sim& sim, Unit* u, BuildTask& t) {
   if (!w || !w->enabled) return kTaskFailed;
   const bool nuke = t.type == CommandType::Nuke;
   const int kind = nuke ? 1 : 0;
-  const bool mobile = u->motion.bp && u->motion.bp->mobile() && !u->immobile;
+  // IUnit::IsMobile 0x6a4a10: the unit has a motion (u+0x4b0), not the Immobile state (READ, not run: order audit
+  // D1.5; before, ours also asked !u->immobile, so a launcher under SetImmobile(true) out of range failed its order)
+  const bool mobile = IsMobile(u);
   const float minR = w->ovMinRadius < 0 ? w->bp->minRadius : w->ovMinRadius;
   const float maxR = w->ovMaxRadius < 0 ? w->bp->maxRadius : w->ovMaxRadius;
   const AiTarget target = CommandTarget(sim, t);
@@ -4172,23 +4817,26 @@ int TickFireAt(Sim& sim, Unit* u, BuildTask& t) {
   for (int guard = 0; guard < 4; ++guard) {
     switch (t.state) {
       case 0:
-        if (minR > d) {  // too close: back off to 1.1 x the minimum range (the spot's PrepareMove: not built)
+        if (minR > d) {  // too close: back off to 1.1 x the minimum range
           if (!mobile) return kTaskFailed;
-          if (!u->motion.hasGoal) {
+          if (FireAtNavStatus(sim, u) == 0) {
             Vec3 away{u->position.x - tp.x, u->position.y - tp.y, u->position.z - tp.z};
             const float len = std::sqrt(away.x * away.x + away.y * away.y + away.z * away.z);
             const float k = len > 0 ? minR * 1.1f / len : 0.0f;
-            TaskMoveToward(sim, u, Vec3{tp.x + away.x * k, tp.y + away.y * k, tp.z + away.z * k});
+            FireAtWalk(sim, u, Vec3{tp.x + away.x * k, tp.y + away.y * k, tp.z + away.z * k});
           }
           return kTaskRunning;
         }
         if (d > maxR) {  // too far: go to the target
           if (!mobile) return kTaskFailed;
-          if (!u->motion.hasGoal) TaskMoveToward(sim, u, tp);
+          if (FireAtNavStatus(sim, u) == 0) FireAtWalk(sim, u, tp);
           return kTaskRunning;
         }
-        if (mobile) TaskStopMoving(u);  // the navigator's AbortMove
-        if (CheckSilo(w)) {
+        // 0x60b684..0x60b696: IsMobile and a navigator -> the navigator's AbortMove (vt+0x10), with no test of a
+        // goal: an idle navigator's AbortMove still brakes the motion (see AbortNavigation; its IgnoreFormation is
+        // not called here). READ, not run: order audit D1.4; before, ours stopped only when a goal was set.
+        if (mobile) MotionStop(u);
+        if (CheckSilo(sim, w)) {
           t.state = 2;
           continue;
         }
@@ -4204,7 +4852,7 @@ int TickFireAt(Sim& sim, Unit* u, BuildTask& t) {
         t.state = 1;
         return kTaskRunning;
       case 1:
-        if (CheckSilo(w)) t.state = 2;
+        if (CheckSilo(sim, w)) t.state = 2;
         t.waitUntil = sim.tick() + 9;  // return 10
         return kTaskRunning;
       case 2:
@@ -4351,7 +4999,15 @@ void EndAttack(Sim& sim, Unit* u, BuildTask& t) {
   // weapons' OnLostTarget run in its Kill. Seen: MP2 7298, army 0's Corsair 0xe0 (dra0202) shot down while its
   // GroundMissile held a target: that weapon's OnLostTarget sets SetSpeedMult(1.0) (DRA0202_Script.lua 66), and the
   // original's falling Corsair has top speed 15 from 7299; ours skipped the Stop for the dead unit and kept 0.67 x 15.
-  if (!u->destroyQueued && !u->combatGone && !u->weapons.empty()) SetDesiredTarget(sim, u, AiTarget{});
+  // A unit destroyed without a kill keeps its attacker until ~Unit deletes it (0x6a6c6b), after the queue is cleared
+  // (0x6a6c66): its Stop runs then, after the weapons' OnDestroy (the drain) and after the unit's Lua OnDestroy emptied
+  // its Trash (weaponsHeld). A weapon with a target gets OnLostTarget from its DeadState: DefaultProjectileWeapon's
+  // sends an unpacking weapon to WeaponPackingState, whose thread finds the unit's animators and aim controllers
+  // destroyed after its WeaponRepackTimeout. Seen (weapons range, a_air2, the bearing case's end at 371: three
+  // aircraft whose AutoInitiateAttackCommand weapon had ordered them to attack): the original logs "Game object has
+  // been destroyed" at weapon.lua(309) twice at 402 (WeaponRepackTimeout 3) and once at 472 (10); ours none.
+  if ((u->weaponsHeld || (!u->destroyQueued && !u->combatGone)) && !u->weapons.empty())
+    SetDesiredTarget(sim, u, AiTarget{});
   if (u->dead || u->destroyQueued) return;
   u->navIgnoreFormation = false;
 }
@@ -4455,7 +5111,7 @@ UnitWeapon* W(lua_State* L) {
 int l_w_CanFire(lua_State* L) {
   UnitWeapon* w = W(L);
   Sim& sim = *S(L);
-  bool ok = HasTarget(sim, w->target) && CanFire(sim, w) && CheckSilo(w);
+  bool ok = HasTarget(sim, w->target) && CanFire(sim, w) && CheckSilo(sim, w);
   if (ok) {
     Vec3 p = TargetPos(sim, w->target, true);
     ok = !IsNaN(p) && SolutionStatus(w, p, nullptr) == 0;
@@ -4596,10 +5252,20 @@ int l_w_SetFireTargetLayerCaps(lua_State* L) {
   w->layerCaps = EnumValue(L, kEnumLayer, luaL_checkstring(L, 2));
   return 0;
 }
+// UnitWeapon:SetTargetEntity 0x6d7f80: when the weapon may take the entity (func_PickTargetPoint 0x6d5590 at
+// 0x6d8052) the binding builds its CAiTarget with CAiTarget::UpdateTarget 0x5d55b0 (0x6d8062), which draws one of
+// the unit's target points (Unit::PickTargetPoint 0x6aaf50: IntRange(#AI.TargetBones)), and hands it to SetTarget
+// 0x6d5f30 (0x6d8075). That pick is never used (SetTarget compares type + entity only, 0x6d31d0, and its
+// PickNewTargetAimSpot draws the aim spot afresh): only the stream moves. Seen: range scene tog_land, tick 404, a
+// weapon with AboveWaterTargetsOnly given a target by its unit's script: the original drew Unit::PickTargetPoint+0x44
+// and then Unit::PickTargetPointAboveWater+0x16a (labrec_wtr_tog_land draws 20658-20659); ours only the second.
 int l_w_SetTargetEntity(lua_State* L) {
   UnitWeapon* w = W(L);
   Unit* t = CheckObject<Unit>(L, 2);
-  if (Targetable(*S(L), w, t)) SetTarget(*S(L), w, EntityTarget(t));
+  if (Targetable(*S(L), w, t)) {
+    TargetPointDraw(*S(L), t);
+    SetTarget(*S(L), w, EntityTarget(t));
+  }
   return 0;
 }
 int l_w_SetTargetGround(lua_State* L) {
@@ -4755,9 +5421,9 @@ void SliderStep(Unit* u, SlideManipulator* m) {
 
 namespace {
 
-// func_NormalizeAngle 0x62fb50
+// func_NormalizeAngle 0x62fb50 (the remainder by the double of the float 2 pi, 0xe4f780: see vm::WrapPi)
 float WrapAngle(float a) {
-  float r = static_cast<float>(std::fmod(static_cast<double>(a), 6.283185307179586));
+  float r = static_cast<float>(std::fmod(static_cast<double>(a), static_cast<double>(6.28318548f)));
   if (r < -3.14159265f) r += 6.28318531f;
   else if (r > 3.14159265f) r -= 6.28318531f;
   return r;
@@ -5016,10 +5682,13 @@ int l_arm_SetPrecedence(lua_State* L) {
   lua_settop(L, 1);
   return 1;
 }
+// IAniManipulator:Destroy (0x63bf40, one binding for every manipulator class): GetIAniManipulatorOpt (0x63ceb0) answers
+// null for a destroyed one and the call does nothing, so a second Destroy (a TrashBag holding a manipulator that a
+// script destroyed already: trashbag.lua asks for an idempotent Destroy) raises nothing.
 int l_arm_Destroy(lua_State* L) {
-  BuilderArm* a = CheckArm(L);
-  a->alive = false;
-  a->UnbindLua();
+  ScriptObject* o = GetObject(L, 1);
+  if (auto* a = dynamic_cast<BuilderArm*>(o)) a->alive = false;
+  if (o) o->UnbindLua();
   return 0;
 }
 }  // namespace
@@ -5138,10 +5807,10 @@ int l_rot_Disable(lua_State* L) {
   lua_settop(L, 1);
   return 1;
 }
-int l_rot_Destroy(lua_State* L) {
-  RotateManipulator* r = CheckRot(L);
-  r->alive = false;
-  r->UnbindLua();
+int l_rot_Destroy(lua_State* L) {  // (idempotent as IAniManipulator:Destroy 0x63bf40: see l_arm_Destroy)
+  ScriptObject* o = GetObject(L, 1);
+  if (auto* r = dynamic_cast<RotateManipulator*>(o)) r->alive = false;
+  if (o) o->UnbindLua();
   return 0;
 }
 
@@ -5230,8 +5899,19 @@ int l_coll_Enable(lua_State* L) {
   lua_settop(L, 1);
   return 1;
 }
+// CCollisionManipulator:Disable 0x638380: the manipulator is switched off (+0x84 = 0, 0x63848e) AND every watched
+// bone's state bit is cleared (0x638497..0x6384aa: word +6 &= ~1 for each watch entry; the one bit is "at the base"
+// for the plain check and "under the terrain" for the terrain check), so the next Enable reports every bone that
+// stands at the base anew. Enable 0x638250 only sets +0x84. Ours kept the bits across Disable / Enable. Seen (oracle
+// probe P7, 2026-11-20): FAF 3840 pro replay 2v2_3, army 3's Monkeylord 0x300085 sets out at 14436 (FAF's walker
+// enables its detector with the walk): the original calls OnAnimCollision for THREE feet in that beat, Left_Footfall_02
+// at (453.22, 286.96), Right_Footfall_01 and Right_Footfall_03, and the first kills army 2's Rhino 0x200133 standing
+// 0.8 away (ExperimentalFootfall, 1500); ours called the two right feet only, the left one having stood at the base
+// since its last step at 14397, and the Rhino lived.
 int l_coll_Disable(lua_State* L) {
-  CheckCollider(L)->enabled = false;
+  CollisionManipulator* c = CheckCollider(L);
+  c->enabled = false;
+  for (auto& w : c->watch) w.atBase = w.under = false;
   lua_settop(L, 1);
   return 1;
 }
@@ -5467,6 +6147,7 @@ int l_thrust_Destroy(lua_State* L) {
 }  // namespace
 
 void RegisterCombatBindings(lua_State* L) {
+  SetMethod(L, "Entity", "AttachBoneToEntityBone", l_AttachBoneToEntityBone);
   SetGlobal(L, "CreateAimController", l_CreateAimController);
   SetGlobal(L, "CreateRotator", l_CreateRotator);
   SetGlobal(L, "CreateBuilderArmController", l_CreateBuilderArmController);
@@ -5590,12 +6271,20 @@ void PurgeShooters(Sim& sim, Entity* e) {
                     e->shooters.end());
 }
 
-// CUnitMotion::CalcMoveCommon 0x6c1e9b (a unit without a spline point this tick): the first weapon that has a
-// target and is SlavedToBody (CAiAttackerImpl::HasSlavedTarget 0x5d72b0) makes the unit turn its body. With an arc
-// below 180 the turn starts when the target is more than SlavedToBodyArcRange degrees off the bow and stops inside
-// half of it (motion+0x91); in between the unit keeps facing where it faces. *dir = the direction to face.
-// False: no such weapon, the formation's facing applies.
-bool SlavedFaceVector(Sim& sim, Unit* u, Vec3* dir) {
+// CUnitMotion::CalcMoveCommon 0x6c1e69..0x6c20de, its first part, once a beat and before the move (with a spline point
+// or without): the first weapon that has a target and is SlavedToBody (CAiAttackerImpl::HasSlavedTarget 0x5d72b0) makes
+// the unit turn its body. With an arc below 180 the turn starts when the target is more than SlavedToBodyArcRange
+// degrees off the bow and stops inside half of it (motion+0x91); in between the unit keeps facing where it faces.
+// *T = the face POINT (esp+0x10): the target's place, or the unit's place plus its hull's forward axis; what the move
+// turns toward is that point less the transform's place where the move has put it (TurnInfo 0x6990e0).
+// False: no such weapon (the face point stays the zero vector 0xf3d21c), the formation's facing applies.
+// The latch is judged here only, from the place the unit has before it moves (vt+0x14) and the committed hull (u+0xa4,
+// 0x6c1f67): ours asked again in the hover's point turn after the unit had moved onto its point, and the angle to a
+// target two units away moved by six degrees with that. Seen (oracle probe P15, FAF 3840 pro replay 4v4_5 eonnacia):
+// army 1's Aeon hover tank 0x10009a (ual0201, arc 10) drives its last point at 7892 with the target 4.4 degrees off the
+// bow: the original's latch stays 0 (probe: 0 at 7893 and 7894), it coasts at 7893 without a turn and turns 11.5 degrees
+// at 7894 when the target is 17 degrees off; ours latched at 7892 (10.3 degrees from the moved place) and turned at 7893.
+bool SlavedFacePoint(Sim& sim, Unit* u, Vec3* T) {
   UnitMotion& m = u->motion;
   UnitWeapon* w = nullptr;
   for (UnitWeapon* x : u->weapons)
@@ -5618,34 +6307,10 @@ bool SlavedFaceVector(Sim& sim, Unit* u, Vec3* dir) {
   // following the turret of a turning battleship one beat late.)
   Vec3 tp = TargetPosBeatStart(sim, w->target);
   if (IsNaN(tp)) return false;
-  if (const float aa = CB(u).attackAngle; aa > 0) {
-    // AI.AttackAngle (ubp+0x4d0; 0x6c2350): the unit shows the target its side. The direction to the target is
-    // turned about the up axis by the angle, away from the side the target is on, so the target ends up
-    // AttackAngle degrees off the bow (a Battlecruiser's broadside: 60).
-    Vec3 n = Norm(Vec3{tp.x - u->position.x, tp.y - u->position.y, tp.z - u->position.z});
-    const Quat& q = u->orientation;
-    const float fx = (q.w * q.y + q.z * q.x) * 2.0f, fz = 1.0f - (q.y * q.y + q.x * q.x) * 2.0f;
-    const float ang = (n.z * fx - fz * n.x > 0.0f) ? aa * 0.017453292f : aa * -0.017453292f;
-    // 0x6c2483: the turn is a quaternion about the up axis (0x570750: the half angle's cosine, the axis times its
-    // sine) and the direction is turned by it through its matrix (0x452d40). A plain sine and cosine of the whole
-    // angle land a float step beside that, which the rounding below turns into a millionth of a radian.
-    const float hs = dmath::Sin(ang * 0.5f), hc = dmath::Cos(ang * 0.5f);
-    // 0x6c24b5: what the motion is handed is a POINT, the unit's place + that unit vector, and TurnInfo 0x6990e0
-    // takes the place off again. Beside a coordinate of a few hundred a unit vector keeps only its first five
-    // digits, so the direction the hull turns to is up to 1e-5 rad off the exact one, and the 0.9999 test that
-    // starts the next turn falls a beat earlier or later with it.
-    const Vec3 r = RotateM(Quat{0.0f * hs, 1.0f * hs, 0.0f * hs, hc}, n);
-    const Vec3 T{r.x + u->position.x, r.y + u->position.y, r.z + u->position.z};
-    *dir = Vec3{T.x - u->position.x, T.y - u->position.y, T.z - u->position.z};
-    static const long dbgAa = getenv("MOHO64_DEBUG_SLAVED") ? atol(getenv("MOHO64_DEBUG_SLAVED")) : -1;
-    if (dbgAa >= 0 && static_cast<long>(u->id) == dbgAa) {
-      const Entity* te = TargetEntity(sim, w->target);
-      Logf(LogLevel::Info,
-           "attack angle %u unit %u target %u bone %d held %d: point %.9g %.9g %.9g | n %.9g %.9g %.9g | side %.9g ang "
-           "%.9g | r %.9g %.9g %.9g | dir %.9g %.9g %.9g | q %.9g %.9g",
-           sim.tick(), u->id, te ? te->id : 0, w->target.aimBone, te && te->shapeHeld ? 1 : 0, tp.x, tp.y, tp.z, n.x,
-           n.y, n.z, n.z * fx - fz * n.x, ang, r.x, r.y, r.z, dir->x, dir->y, dir->z, q.y, q.w);
-    }
+  if (CB(u).attackAngle > 0) {
+    // AI.AttackAngle (ubp+0x4d0 > 0, 0x6c1efa..0x6c1f0d): the face point is the target's (0x6c1ff6), the latch is not
+    // touched; the turn by the angle is made in the no-point branch only (SlavedAttackAnglePoint)
+    *T = tp;
     return true;
   }
   const float arc = w->bp->slavedToBodyArcRange;
@@ -5663,10 +6328,46 @@ bool SlavedFaceVector(Sim& sim, Unit* u, Vec3* dir) {
     Logf(LogLevel::Info, "slaved %u unit %u arc %.3f rel %.5f deg turning %d -> %d target %.4f %.4f heading %.4f deg",
          sim.tick(), u->id, arc, rel * 57.29578f, was ? 1 : 0, m.slavedTurning ? 1 : 0, tp.x, tp.z,
          UnitHeading(u) * 57.29578f);
-  if (m.slavedTurning || (m.bp && m.bp->motionType == kMotionHover && m.pointNow))
-    *dir = Vec3{tp.x - u->position.x, tp.y - u->position.y, tp.z - u->position.z};
-  else
-    *dir = Forward(u->orientation);
+  // (0x6c1fd9..0x6c1fec: latched, or a hover unit (MotionType 7) handed a point: the target; else 0x6c2029..0x6c20d6:
+  // the place plus the forward axis of the committed hull u+0xa4, as a point)
+  if (m.slavedTurning || (m.bp && m.bp->motionType == kMotionHover && m.pointNow)) {
+    *T = tp;
+  } else {
+    const Vec3 f = Forward(u->orientation);
+    *T = Vec3{f.x + u->position.x, f.y + u->position.y, f.z + u->position.z};
+  }
+  return true;
+}
+
+// CalcMoveCommon's no-point branch with AI.AttackAngle > 0 (0x6c2332..0x6c24d5): the unit shows the target its side.
+// The direction to the face point T is turned about the up axis by the angle, away from the side the target is on, so
+// the target ends up AttackAngle degrees off the bow (a Battlecruiser's broadside: 60). T becomes the place plus the
+// turned direction. False (T unchanged): no attack angle.
+bool SlavedAttackAnglePoint(Sim& sim, Unit* u, Vec3* T) {
+  const float aa = CB(u).attackAngle;
+  if (!(aa > 0)) return false;
+  const Vec3 tp = *T;
+  Vec3 n = Norm(Vec3{tp.x - u->position.x, tp.y - u->position.y, tp.z - u->position.z});
+  const Quat& q = u->orientation;
+  const float fx = (q.w * q.y + q.z * q.x) * 2.0f, fz = 1.0f - (q.y * q.y + q.x * q.x) * 2.0f;
+  const float ang = (n.z * fx - fz * n.x > 0.0f) ? aa * 0.017453292f : aa * -0.017453292f;
+  // 0x6c2483: the turn is a quaternion about the up axis (0x570750: the half angle's cosine, the axis times its
+  // sine) and the direction is turned by it through its matrix (0x452d40). A plain sine and cosine of the whole
+  // angle land a float step beside that, which the rounding below turns into a millionth of a radian.
+  const float hs = dmath::Sin(ang * 0.5f), hc = dmath::Cos(ang * 0.5f);
+  // 0x6c24b5: what the motion is handed is a POINT, the unit's place + that unit vector, and TurnInfo 0x6990e0
+  // takes the place off again. Beside a coordinate of a few hundred a unit vector keeps only its first five
+  // digits, so the direction the hull turns to is up to 1e-5 rad off the exact one, and the 0.9999 test that
+  // starts the next turn falls a beat earlier or later with it.
+  const Vec3 r = RotateM(Quat{0.0f * hs, 1.0f * hs, 0.0f * hs, hc}, n);
+  *T = Vec3{r.x + u->position.x, r.y + u->position.y, r.z + u->position.z};
+  static const long dbgAa = getenv("MOHO64_DEBUG_SLAVED") ? atol(getenv("MOHO64_DEBUG_SLAVED")) : -1;
+  if (dbgAa >= 0 && static_cast<long>(u->id) == dbgAa)
+    Logf(LogLevel::Info,
+         "attack angle %u unit %u: point %.9g %.9g %.9g | n %.9g %.9g %.9g | side %.9g ang %.9g | r %.9g %.9g %.9g | "
+         "T %.9g %.9g %.9g | q %.9g %.9g",
+         sim.tick(), u->id, tp.x, tp.y, tp.z, n.x, n.y, n.z, n.z * fx - fz * n.x, ang, r.x, r.y, r.z, T->x, T->y, T->z,
+         q.y, q.w);
   return true;
 }
 

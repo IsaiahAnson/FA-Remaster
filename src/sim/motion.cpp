@@ -1501,14 +1501,38 @@ void SteeringClearWaypoints(Sim& sim, Unit* u) {
   }
 }
 
+// CAiSteeringImpl::UpdatePath 0x5d3680 makes the steering's spline object (st+0x80) before anything else when it has
+// none (0x5d3691..0x5d36c2: operator new 0x278, the CAiPathSpline ctor 0x5b2550), and only then asks for the unit
+// (dead, vt+0x28; vt+0x34; destroy queued, vt+0x2c) and, for modes other than 3 / 4, for the target (the no-target
+// vector, 0x5d36fb..0x5d370a): a call that makes no batch still leaves an empty spline object behind, and a
+// SetWaypoints(0, 0) after it (which brakes only when st+0x80 is set, 0x5d2ae3) makes a brake spline. Ours made the
+// object only with a batch.
+static void NewEmptySpline(UnitMotion& m) {
+  m.spline.clear();
+  ++m.splineVersion;
+  m.splineIdx = 0;
+  m.hasSpline = true;
+  m.splineMode = 0;
+}
+
 void UpdatePath(Sim& sim, Unit* u, const Vec3& tgt, bool fresh, int mode) {
   UnitMotion& m = u->motion;
   m.colType = 0;
   m.colUnit = 0;
   m.colTick = 0xffffffffu;
+  const bool had = m.hasSpline;
+  if (!had) NewEmptySpline(m);
   if (u->dead || u->destroyQueued || !m.bp) return;
   if (mode == 3 || mode == 4) BrakeSpline(sim, u, mode);
-  else Generate(sim, u, tgt, mode, fresh);
+  else Generate(sim, u, tgt, mode, fresh || !had);  // (a new object continues nothing, as before)
+}
+
+void UpdatePathNoTarget(Unit* u) {
+  UnitMotion& m = u->motion;
+  m.colType = 0;  // (the record reset 0x596560 at 0x5d368c)
+  m.colUnit = 0;
+  m.colTick = 0xffffffffu;
+  if (!m.hasSpline) NewEmptySpline(m);
 }
 
 bool AtPosition(const Unit* u, const Vec3& q) {
@@ -1625,21 +1649,33 @@ static bool RotateTowardExe(float th, float cx, float cz, float wx, float wz, fl
 // CalcMoveCommon's no-spline branch (formations.md 12): an idle unit of a form formation turns on the
 // spot to the formation's forward vector (Unit::GetFormationVector), TurnInfo 0x6990e0 / RotateToward
 // 0x6992c0, in the negated-z frame. Returns true when it turned.
-bool ArrivalTurn(Sim& sim, Unit* u) {
+// slaved / T: the face point CalcMoveCommon made before the move (SlavedFacePoint).
+bool ArrivalTurn(Sim& sim, Unit* u, bool slaved, Vec3 T) {
   UnitMotion& m = u->motion;
   // a weapon slaved to the body comes first (0x6c1e9b); only without one the formation's forward (0x6c25ca)
   Vec3 fv{};
-  if (!SlavedFaceVector(sim, u, &fv)) {
+  // (0x6c2325: the face point against the zero vector, memcmp 0x4f0a50)
+  if (slaved && !vm::BitsZero(T)) {
+    // AI.AttackAngle (0x6c2332..0x6c24d5), then TurnInfo 0x6990e0 takes the place off the point (0x6c24e8)
+    SlavedAttackAnglePoint(sim, u, &T);
+    fv = Vec3{T.x - u->position.x, T.y - u->position.y, T.z - u->position.z};
+  } else {
     if (LandNavActive(u)) return false;  // the navigator is not idle (0x6c25d4)
+    // Unit::GetFormationVector 0x6a8c20 (0x6c25f2): zero in states 8 / 0x1e (TransportLoading, Refueling) or without a
+    // formation (+0x580), else the formation's forward (vt+0x4c / vt+0x48; an air unit with a land leader: the leader's).
+    // It does not ask the unit's target: ours skipped the formation's forward while the unit had a desired target.
+    // Seen: FAF 3840 pro replay 1v1_1, 10774, army 0's hover 0x60 in a FormAggressiveMove formation (its desired target
+    // set), pushed off its path with its navigator idle: the original turns 18 degrees a beat toward the formation's
+    // forward (93.4 degrees) from 10775 until its navigator takes a goal again at 10781; ours stood at -36.4 degrees.
     if (u->form && FormationIsForm(*u->form) && !u->unitStates.Has(US("TransportLoading")) &&
-        !u->unitStates.Has(US("Refueling")) && !combat::HasTarget(sim, u->desiredTarget))
+        !u->unitStates.Has(US("Refueling")))
       fv = FormationVector(sim, u);
     // (both tests are memcmps with the zero vector, 0x6c25fe and 0x6c2631: a -0.0 part is not zero)
     if (vm::BitsZero(fv)) fv = m.faceDir;  // (0x6c2607: the motion's own facing)
     if (vm::BitsZero(fv)) return false;
     // T = pos + fv (0x6c2620), and TurnInfo takes the place off again: the vector as the float sum left it
-    const Vec3 T{u->position.x + fv.x, u->position.y + fv.y, u->position.z + fv.z};
-    fv = Vec3{T.x - u->position.x, T.y - u->position.y, T.z - u->position.z};
+    const Vec3 Tf{u->position.x + fv.x, u->position.y + fv.y, u->position.z + fv.z};
+    fv = Vec3{Tf.x - u->position.x, Tf.y - u->position.y, Tf.z - u->position.z};
   }
   if (fv.x == 0 && fv.y == 0 && fv.z == 0) return false;
   const MotionBlueprint& b = *m.bp;
@@ -1680,11 +1716,15 @@ bool ArrivalTurn(Sim& sim, Unit* u) {
 // toward a face point: its slaved weapon's target when it has one (0x6c1fe2: with a point it faces the target
 // whatever the arc says), else the point plus the point's direction. So a hover tank drives backwards or sideways
 // with its gun on the enemy. There is no 0.9999 test here. Sets the hull (m.bx / m.bz and the orientation).
-void HoverPointTurn(Sim& sim, Unit* u, float dirX, float dirZ) {
+void HoverPointTurn(Sim& sim, Unit* u, float dirX, float dirZ, bool slaved, const Vec3& T) {
   UnitMotion& m = u->motion;
   const MotionBlueprint& b = *m.bp;
   Vec3 fv{};
-  if (!SlavedFaceVector(sim, u, &fv)) {
+  // (0x6c21d9: the face point made before the move, against the zero vector; TurnInfo 0x6990e0 at 0x6c222a takes off
+  // the transform's place, which 0x6c21bb has just set to the point's. No AI.AttackAngle turn on this path.)
+  if (slaved && !vm::BitsZero(T)) {
+    fv = Vec3{T.x - u->position.x, 0, T.z - u->position.z};
+  } else {
     // 0x6c21eb: without a slaved target the face POINT is the point's place plus its direction (addss), and
     // TurnInfo 0x6990e0 takes the place off again (0x699143: T - the transform's position, which 0x6c21bb has just
     // set to the point's): the direction as the float sum left it, a unit vector beside a coordinate of a few
@@ -1969,13 +2009,39 @@ void MotionTick(Sim& sim, Unit* u) {
   // ballistic state included. Seen: MP1 17803, army 6's unfinished sub 0x60004c let go by the Tempest's external
   // factory with DetachAll(bone) falls (state 2, the Air layer) but stays where it was; ours dropped it onto the water
   // in the same beat.
-  if (m.ballistic && u->beingBuilt) {
+  // The test is the first thing MotionTick does and covers every unit being built, ballistic or not: 0x6b9d26
+  // IsBeingBuilt -> a unit not on the Sub layer (u+0x120 != 4, 0x6b9d2e) returns at once (0x6ba1ca); one on the Sub
+  // layer gets the
+  // vertical event 1 (m+0x80 = 1 and OnMotionVertEventChange, 0x6b9d3b..0x6b9d69) and returns. So no SnapToGround for
+  // the CUnitMotion ctor's m+0x90 while the unit is built: a land unit an engineer starts stays at the height of its
+  // site (COORDS_ToWorldPos, the centre's ground), its corners are not averaged. Ours ran the land calc and snapped it
+  // in its first beat. Seen: FAF 3840 pro replay 6v6_2, 11583: army 2's Galactic Colossus 0x200010 started at (199.5,
+  // 447.5) on a slope by a factory's flattened pad: the original's stands at the site's 63.3945 while it is built,
+  // ours at the corners' mean, 63.3926.
+  if (u->beingBuilt) {
+    if (u->layer == "Sub") SetVertEvent(sim, u, 1);
+    m.lastMove = {};
     m.noMoveTo = true;
     return;
   }
   if (m.ballistic) {  // dropped from a transport: falls (also when dead)
     LandBallisticTick(sim, u);
     return;
+  }
+  // A dead unit takes the layer test too: MotionTick has no IsDead test before UpdateCurrentLayer 0x6c35c0 (0x6b9f64,
+  // and Unit::UpdateTerrainType 0x6a9b50 at 0x6b9f6f), only the held test (0x6b9f10..0x6b9f27: vt+0x3c(1) Immobile,
+  // u+0x29c stunned) and the last move |m+0x38|^2 > 1e-6 (0x6b9f2d..0x6b9f60); 0x6c35c0 asks nothing of the unit's
+  // death (vt+0x1c only). A dead unit keeps the velocity it died with, so it takes the layer of the place where it
+  // stopped. Seen (FAF 3840 pro replay 6v6_4): army 2's 0x20008b, killed at 12856 by beams as it drove into the water
+  // (463.13, 528.58), is on the Water layer at 12857 in the original (max speed 3.6 from 12858); ours stayed Land.
+  // (ProcessSurfaceCollisionFromLastMove 0x6b9e2c, before it in MotionTick, has no IsDead test either: not modelled
+  // here for a dead unit.)
+  if (m.bp && m.bp->mobile() && m.bp->motionType != kMotionAir && u->dead && !m.ballistic && !u->immobile &&
+      !u->unitStates.Has(US("Immobile")) && !u->stunned &&
+      (m.vel.x * m.vel.x + m.vel.y * m.vel.y) + m.vel.z * m.vel.z > 1e-6f) {
+    const Vec3 at = u->position;
+    UpdateLayer(sim, u);
+    UpdateTerrainType(sim, u, at.x, at.z);
   }
   if (m.bp && m.bp->motionType == kMotionHover && u->dead && HoverRuns(u)) {  // dead hovers still wobble
     Vec3 s0 = u->position;
@@ -1985,6 +2051,23 @@ void MotionTick(Sim& sim, Unit* u) {
   }
   if (!m.bp || !m.bp->mobile() || u->dead) {
     m.lastMove = {};
+    // A dead unit that is not held (MotionTick 0x6b9f77: no IsDead test before the dispatch) in a layer other than
+    // Land / Seabed takes CalcMoveWater 0x6c3480: IsDead (vt+0x28, 0x6c3491) skips only CalcMoveCommon (no move, bl =
+    // 0); HandleDivingAndSurfacing 0x6c3220 still runs (0x6c34ab) and, while it dives or surfaces (al, 0x6c3523) or the
+    // dive pitch is still there (|m+0x68|^2 > 1e-6, 0x6c3527..0x6c355a), SnapToWater 0x6c1cb0 sets it at its new depth
+    // and tilt (0x6c355c); then ProcessCommonMotionState (0x6c3598). Seen: m_sernav2 (weapons range) 5430, the scene
+    // kills BlackOps' bss0306 submarines (units 3 and 4) while they surface (MovingUp): the original's go on rising
+    // 0.06 to 0.1 a beat and pitching (y 15.08 -> 16.07 by 5441), ours stopped where they died, and the streams parted
+    // at 5446.
+    if (m.bp && m.bp->mobile() && u->dead && m.bp->motionType != kMotionHover && u->layer != "Land" &&
+        u->layer != "Seabed" && !u->immobile && !u->unitStates.Has(US("Immobile")) && !u->stunned) {
+      const Vec3 s0 = u->position;
+      m.committedOri = u->orientation;  // (CalcRollHack reads the committed transform, as below)
+      const bool diving = HandleDivingAndSurfacing(sim, u);
+      const Vec3& C = m.diveTilt;
+      if (diving || ((C.x * C.x + C.y * C.y) + C.z * C.z) > 9.99999997e-07f) SnapUnit(sim, u);
+      m.lastMove = {u->position.x - s0.x, u->position.y - s0.y, u->position.z - s0.z};
+    }
     if (m.bp && m.bp->mobile() && u->dead) ProcessCommonMotionState(sim, u, false);  // (CalcMoveLand 0x6c3212)
     // MotionTick 0x6b9d10 has no IsDead test: a dead unit takes the held test like a live one (0x6b9eb5 / 0x6b9f10:
     // vt+0x3c(1) Immobile, u+0x29c stunned) and, held, ends on 0x6ba00d without MoveTo (no blend frame) or on
@@ -2065,15 +2148,13 @@ void MotionTick(Sim& sim, Unit* u) {
     // on beats without a point, so a latch set while standing survived a whole move. (Seen: an Atlantis that had
     // started a turn at beat 134, then moved off, stopped at 344 with its target inside the arc but outside half
     // of it: the original stood, ours went on turning.) What the direction is used for stays where it was.
-    {
-      Vec3 slavedDir{};
-      SlavedFaceVector(sim, u, &slavedDir);
-    }
+    Vec3 faceT{};
+    const bool faceSlaved = SlavedFacePoint(sim, u, &faceT);
     if (held) {
       m.pointNow = false;
       const Quat q0 = u->orientation;
       const float bx0 = m.bx, bz0 = m.bz, fx0 = m.fx, fz0 = m.fz;
-      const bool turned = ArrivalTurn(sim, u);
+      const bool turned = ArrivalTurn(sim, u, faceSlaved, faceT);
       common = turned || !(kStopSq > (m.vel.y * m.vel.y + m.vel.z * m.vel.z) + m.vel.x * m.vel.x);  // (0x6c27a8..)
       Coast(u, turned);
       u->position = start;
@@ -2125,7 +2206,7 @@ void MotionTick(Sim& sim, Unit* u) {
       m.fz = q.fz;
       if (b.motionType == kMotionHover) {
         // (a hover unit's hull turns toward its weapon's target or the point's direction: HoverPointTurn)
-        HoverPointTurn(sim, u, brakePoint ? m.brakeDir.x : q.fx, brakePoint ? m.brakeDir.z : q.fz);
+        HoverPointTurn(sim, u, brakePoint ? m.brakeDir.x : q.fx, brakePoint ? m.brakeDir.z : q.fz, faceSlaved, faceT);
       } else {
         if (brakePoint) u->orientation = LookQuat(m.brakeDir.x, m.brakeDir.y, m.brakeDir.z);
         else u->orientation = LookQuat(q.bx, 0.0f, q.bz);
@@ -2150,7 +2231,7 @@ void MotionTick(Sim& sim, Unit* u) {
       // re-ordered every other beat turned 9 degrees in the one beat it had no spline, and one pushed aside by a
       // passing tank turned after its target on the third beat of the push. The formation's forward vector is only
       // taken while the navigator is idle, which ArrivalTurn tests itself.)
-      bool turned = ArrivalTurn(sim, u);  // (also while it coasts to a stop)
+      bool turned = ArrivalTurn(sim, u, faceSlaved, faceT);  // (also while it coasts to a stop)
       common = turned || !(kStopSq > (m.vel.y * m.vel.y + m.vel.z * m.vel.z) + m.vel.x * m.vel.x);  // (0x6c27a8..)
       moved = Coast(u, turned);
       if (turned) {

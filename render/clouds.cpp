@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -127,6 +128,15 @@ float StormBlanket(float2 xz) {
   coverOut.GetDimensions(w, h);
   if (id.x >= w || id.y >= h) return;
   float2 q = coverAt.xy + ((id.xy + 0.5) / float2(w, h) - 0.5) / cloudSize.z;
+  // [cloudmix2] (Chris, 2026-11-09: Mixed "a bit more different") the clouds gathered in groups some few hundred units
+  // across with clearer sky between: the cover thicker in some wide patches and thinner in others (on average about
+  // the same), so that their shadows at the game's camera come in groups, in a fair sky too
+  float patch = 1;
+  [branch] if (coverAt.w > 0) {
+    float2 pp = (q + skyClouds.yz) * 0.0013;
+    float pn = CloudNoise(float3(pp * 1.3 + 31.7, skyClouds.w * 0.2 + 11.3));
+    patch = lerp(1.0, 1.8 * smoothstep(0.22, 0.72, pn), saturate(coverAt.w) * 0.6);
+  }
   // [sunlight] (drifting cloud shadows, sunlight.h) the heaps of many sizes, as many as the flat layer's drifting shadows
   // have (view.h, CloudShadow: about the cover's share of the land under them), full in their middles, thinning over their
   // last few units (the broken field varies less than the field: CloudFrom's thresholds would leave few clouds)
@@ -141,6 +151,18 @@ float StormBlanket(float2 xz) {
       float2 again = float2(p.x * 0.28 + p.y * 0.96, p.y * 0.28 - p.x * 0.96);
       float mixed = CloudNoise(float3(p * 0.45 + 17.3, t * 0.45 + 17.3)) * 0.36 + CloudNoise(float3(turned * 2.1 + 7.1, t + 7.1)) * 0.46 +
                     CloudNoise(float3(again * 4.7 + 3.3, t * 1.2 + 3.3)) * 0.12 + CloudNoise(float3(turned.yx * 11.3 + 1.7, t * 1.5 + 1.7)) * 0.06;
+      // [cloudwide] (the map scan of 2026-11-11: "the cloud puffs are all one size") above 1 (Clouds::mix up to 2):
+      // nearly half of the Mixed field's weight lies on one size, heaps some 120 units across, so that is the size of
+      // most clouds in a fair sky. Here the weight is spread: wide masses of 550 units, a size between of 250 that the
+      // field did not have, the 120 heaps, and little of the two finest; the same share of the sky covered.
+      float wide = saturate(coverAt.w - 1);
+      [branch] if (wide > 0) {
+        float2 third = float2(p.x * 0.96 - p.y * 0.28, p.x * 0.28 + p.y * 0.96);
+        float varied = CloudNoise(float3(p * 0.45 + 17.3, t * 0.45 + 17.3)) * 0.40 + CloudNoise(float3(third * 1.0 + 12.9, t * 0.7 + 12.9)) * 0.27 +
+                       CloudNoise(float3(turned * 2.1 + 7.1, t + 7.1)) * 0.23 + CloudNoise(float3(again * 4.7 + 3.3, t * 1.2 + 3.3)) * 0.07 +
+                       CloudNoise(float3(turned.yx * 11.3 + 1.7, t * 1.5 + 1.7)) * 0.03;
+        mixed = lerp(mixed, varied, wide);
+      }
       field = lerp(field, mixed, saturate(coverAt.w));
     }
     float cover = saturate((field - lerp(0.63, 0.37, skyClouds.x)) * 6 + 0.6);
@@ -158,10 +180,10 @@ float StormBlanket(float2 xz) {
                      smoothstep(0.55, 0.78, CloudNoise(float3(tu * 0.11 + 41.7, skyClouds.w * 0.3 + 9.1)));
       cover = max(cover * (1 - cloudLight.w), cloudLight.w * max(max(max(cell, upwind), StormDeckCover(q)), StormBlanket(q)));
     }
-    coverOut[id.xy] = cover;
+    coverOut[id.xy] = saturate(cover * patch);  // [cloudmix2]
     return;
   }
-  coverOut[id.xy] = CloudFrom(CloudField(q));
+  coverOut[id.xy] = saturate(CloudFrom(CloudField(q)) * patch);  // [cloudmix2]
 }
 
 RWTexture2D<float> shadowOut : register(u2);
@@ -198,11 +220,16 @@ float4 CloudShape(float3 p, float3 wind, float mix, float bigAtLeast = 0) {
   float2 warp = (region.gb - 0.5) * 0.5;
   float2 xz = float2(q.x * 0.82 - q.z * 0.57, q.x * 0.57 + q.z * 0.82) / 1.2 + warp;  // (the heaps 1.2 times larger)
   float4 s = shapeNoise.SampleLevel(samplerLinear, float3(xz.x, q.y / 1.2, xz.y), 0);
-  float big = max(smoothstep(0.2, 0.6, region.r) * saturate(0.35 + skyClouds.x) * mix, bigAtLeast);
+  // ([cloudmix2] Chris, 2026-11-09: Mixed "a bit more different" from Even, by day in fair weather too and as shadows at
+  // the game's camera: the big heaps in wider patches and in a fair sky as well (was 0.2..0.6 of the region, at 0.35 +
+  // the sky's cover), and the shapes denser in some patches and thinner in others, so that the shadows on the ground
+  // gather in groups with clear ground between)
+  float big = max(smoothstep(0.12, 0.5, region.r) * saturate(0.7 + skyClouds.x) * mix, bigAtLeast);
   [branch] if (big > 0.01) {
     float2 bz = float2(q.x * 0.57 + q.z * 0.82, q.z * 0.57 - q.x * 0.82) / 3.0 + warp * 0.5 + 0.37;  // (three times)
     s = lerp(s, shapeNoise.SampleLevel(samplerLinear, float3(bz.x, q.y / 3.0 + 0.19, bz.y), 0), saturate(big));
   }
+  s.x = saturate(s.x * lerp(1.0, 0.7 + 0.6 * region.b, saturate(mix) * 0.8));  // [cloudmix2] (denser and thinner patches)
   return s;
 }
 
@@ -347,20 +374,40 @@ float Cloud(float3 p, float h, bool frayed) {
 #endif
   int2 full = min(int2((id.xy + 0.5) * float2(fullWidth, fullHeight) / cloudSize.xy), int2(fullWidth, fullHeight) - 2);
   float nearest = min(min(DepthAt(full), DepthAt(full + int2(1, 0))), min(DepthAt(full + int2(0, 1)), DepthAt(full + int2(1, 1))));
-  [branch] if (nearest <= 0 && d.y > 0.012) {
+  // [cloudkeep] (the review of 2026-11-09, light 4) what this direction showed the frame before: where something covers
+  // the sky now, that is kept as it was (it was blended toward "no cloud" there, 15 % a frame: behind every aircraft,
+  // ridge and tree that moved on, the clouds had to grow back from thin, pale sky), and a covered place that holds
+  // nothing yet is marched once all the same, so that what is kept there is always a cloud that was seen
+  float4 last = 0;
+  bool held = false;
+  [branch] if (cloudSize.w > 0) {
+    float4 clip = mul(lastViewProj, float4(d, 0));
+    if (clip.w > 1e-4) {
+      float2 lastUv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+      if (all(lastUv >= 0) && all(lastUv <= 1)) {
+        last = lastClouds.SampleLevel(samplerLinearClamp, lastUv, 0);
+        held = true;
+      }
+    }
+  }
+  const bool open = nearest <= 0;
+  [branch] if ((open || !held) && d.y > 0.012) {
     float bottom = max(cloudRight.w, cameraPosition.y + 40), thick = cloudUp.w;
     float t0 = (bottom - cameraPosition.y) / d.y, t1 = (bottom + thick - cameraPosition.y) / d.y;
     t1 = min(t1, t0 + 5000);  // (low toward the horizon: a long way through it)
     int steps = int(cloudLook.y);
     float dt = (t1 - t0) / steps;
-    float3 body = skyBody.w > 0.5 ? skyMoon.xyz : skyBody.xyz;
+    float3 body = skyMoon.w > 0.5 ? skyMoon.xyz : skyBody.xyz;  // (the body their light is from: SkyLight::cloudMoon)
     float c = dot(d, body);
     float phase = lerp(Phase(c, -0.15), Phase(c, 0.65), 0.5);  // (light that goes on forward: bright edges toward the sun)
     float3 around = skyZenith.rgb * 0.75 + skyHorizon.rgb * 0.45;
     float lightStep = thick * 0.1;
     float3 light = 0;
     float through = 1;
-    float t = t0 + dt * cloudAhead.w;
+    // [cloudkeep] (light 13) each pixel starts its steps at its own place within the first (interleaved gradient noise
+    // on top of the frame's step): one start for the whole picture made bands of the too few steps toward the horizon,
+    // all alike, which only the frames before hid; what a turn newly uncovered showed one frame's bands
+    float t = t0 + dt * frac(cloudAhead.w + frac(52.9829189 * frac(dot(float2(id.xy), float2(0.06711056, 0.00583715)))));
     const bool flashing = boltLight.r + boltLight.g + boltLight.b > 0;
     for (int k = 0; k < steps && through > 0.01; ++k, t += dt) {
       float3 p = cameraPosition + d * t;
@@ -391,14 +438,8 @@ float Cloud(float3 p, float h, bool frayed) {
     result = float4(light * fade, lerp(1, through, fade));
   }
   // built up over frames: what this direction showed the frame before (the clouds are far: the camera's
-  // turn moves them, its going hardly)
-  [branch] if (cloudSize.w > 0) {
-    float4 clip = mul(lastViewProj, float4(d, 0));
-    if (clip.w > 1e-4) {
-      float2 lastUv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
-      if (all(lastUv >= 0) && all(lastUv <= 1)) result = lerp(result, lastClouds.SampleLevel(samplerLinearClamp, lastUv, 0), cloudSize.w);
-    }
-  }
+  // turn moves them, its going hardly); under what covers the sky above the horizon, that alone
+  if (held) result = open || d.y <= 0.012 ? lerp(result, last, cloudSize.w) : last;
   cloudsOut[id.xy] = result;
 }
 )hlsl";
@@ -601,10 +642,10 @@ void Clouds::Build(const View& view, const Camera& camera, const SkyLight& sky, 
       zoomedNow_ = false;
     }
   }
-  k.ahead[3] = std::fmod(static_cast<float>(frame_) * 0.6180339887f, 1.0f);
+  k.ahead[3] = std::fmod(static_cast<float>(frame_ % 610) * 0.6180339887f, 1.0f);  // (as the air's: the float keeps its fraction)
   k.size[0] = static_cast<float>(width_);
   k.size[1] = static_cast<float>(height_);
-  k.size[3] = haveLast_ ? std::clamp(zoomedNow_ ? zoom.history : keep, 0.0f, 0.97f) : 0.0f;
+  k.size[3] = haveLast_ ? std::clamp(std::pow(std::clamp(zoomedNow_ ? zoom.history : keep, 0.0f, 1.0f), frameShare), 0.0f, 0.97f) : 0.0f;  // [cloudkeep]
   k.lastViewProj = lastViewProj_;
   {  // ([stormcells] section 99: in a storm two thirds of the sun on the clouds: the thin edges at the gaps glared white)
     const float sunOn = 1 - 0.35f * std::clamp(storm, 0.0f, 1.0f);

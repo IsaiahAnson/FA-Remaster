@@ -236,9 +236,11 @@ Projectile* Sim::CreateProjectile(lua_State* L, const BlueprintInfo& bp, Army* a
   p->expireTick = tick_ + static_cast<uint32_t>(std::max(0.0f, std::nearbyint(Uniform(*this, b.lifetime, b.lifetimeRange) * 10)));
   p->launcher = launcher && launcher->kind == Entity::Kind::Projectile ? static_cast<Projectile*>(launcher)->launcher
                                                                         : launcher;
+  p->ownedSlot = static_cast<uint32_t>(owned_.size());
   owned_.push_back(std::move(owned));
   RegisterEntity(p);
   projectiles.push_back(p);
+  LinkThird(p, true);  // (Projectile::Projectile 0x69b9d3: on the dirty-entity list from its making)
   ++projectilesMade;
   lua_settop(L, top);
   CallMethod(L, p, "OnPreCreate", 0);
@@ -281,8 +283,30 @@ Projectile* Sim::CreateProjectile(lua_State* L, const BlueprintInfo& bp, Army* a
     if (b.meshScaleVelRange != 0 || b.meshScaleVel != 0) p->scaleVel = {sv, sv, sv};
     p->drawSize = {sc, sc, sc};
   }
-  if (p->trackTarget && !HasTarget(*this, target)) {
+  // The ctor's two Destroy paths (a tracking shell with no target, 0x69bc08; one made in the water that is
+  // DestroyOnWater, 0x69bd1c) call Entity::Destroy 0x679af0 and then pop the entity's own motion task (entity+0x34,
+  // the task StandardInit 0x678477 put on its thread) off that thread (0x69bc0f..0x69bc3a / 0x69bd23..0x69bd45: thread
+  // = [entity+0x40], top = thread+0x10, thread+0x10 = top+0x10, top+0x10 = top+0xc = 0, deleted only if owned +0x14):
+  // the shell never runs a MotionTick, unlike one a script destroys later, which takes its step until the beat's
+  // destroy queue (ProjectilesTick). Seen: m_uefnav2 (weapons range) 176, BattlePack's wel0416 fires its first
+  // DragoniteMissiles (DestroyOnWater, ZigZag) from a muzzle 1.8 below the water: the original makes no zig-zag draws
+  // for it at 176; ours stepped it (UpdateTracking: three FRand), the first draw apart.
+  // (0x69bb61 asks CAiTarget::HasTarget 0x5e2a10, as UpdateTracking does each step: for a target held through its recon
+  // blip the CAiTarget's entity is the blip, so the target lasts while the blip does, after its unit is gone; ours'
+  // combat HasTarget asks the unit. UpdateTracking below already takes the blip; the ctor did not. Seen (oracle probe
+  // P16, FAF 3840 pro replay 6v6_4): army 1's Seraphim torpedoes (sanheavycavitationtorpedo01) on the blip 0x3040004e
+  // of urb1103 0x400043 (dead 9954, gone after) split at 9960-9965 into sanheavycavitationtorpedo04 children with
+  // that target: the original's twelve live and step (three zig-zag FRand each at 9969 for the first three); ours
+  // destroyed each in its ctor, and beat 9969 was nine draws short.)
+  bool hasTarget = HasTarget(*this, target);
+  if (!hasTarget && target.type == 1 && target.viaBlip && !target.fakeId && target.blipId &&
+      !(target.entityId && FindEntity(target.entityId))) {
+    const Entity* b = FindEntity(target.blipId);
+    hasTarget = b && !b->destroyQueued && b->kind == Entity::Kind::Blip;  // (as UpdateTracking's BlipOfTarget)
+  }
+  if (p->trackTarget && !hasTarget) {
     QueueDestroy(p);
+    p->noMotionTask = true;
     return p;
   }
   // The layer test runs only for a shell that tracks from birth (0x69bb52: +0x2aa clear jumps to 0x69bbe9, past it);
@@ -313,6 +337,7 @@ Projectile* Sim::CreateProjectile(lua_State* L, const BlueprintInfo& bp, Army* a
   CallMethod(L, p, "OnLayerChange", 2);
   if (inWater && p->destroyOnWater) {
     QueueDestroy(p);
+    p->noMotionTask = true;  // (0x69bd23: its motion task popped, as above)
     return p;
   }
   lua_pushboolean(L, inWater);
@@ -341,6 +366,27 @@ const Entity* BlipOfTarget(Sim& sim, const AiTarget& t) {
 }
 
 // UpdateTracking 0x69c8f0
+// UpdateTracking's zig-zag draw (0x69cc56..0x69cd71): with MaxZigZag Z > 0 and ZigZagFrequency F > 0 (the script's
+// override +0x36c / +0x370 when not below 0, else the blueprint's +0x24c / +0x250), once the beat has reached +0x354:
+// three FRand(-Z, Z) (0x69ccf7, 0x69cd16, 0x69cd35) into the offset +0x358..+0x360, the next beat at tick + F x 10.
+static void ZigZagDraw(Sim& sim, Projectile* p, float Z, float F) {
+  if (!(Z > 0 && F > 0) || sim.tick() < p->nextZigZag) return;
+  float ox = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
+  float oy = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
+  float oz = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
+  p->zigOffset = {ox, oy, oz};
+  static const bool dbgProj = getenv("MOHO64_DEBUG_PROJ") != nullptr;  // (read once)
+  if (dbgProj) {
+    const Entity* e0 = p->target.entityId ? sim.FindEntity(p->target.entityId) : nullptr;
+    const Unit* tu = e0 && e0->kind == Entity::Kind::Unit ? static_cast<const Unit*>(e0) : nullptr;
+    Logf(LogLevel::Info, "pdbg %u %u zigzag (launcher %u, target unit %d%s, dead %d destroy queued %d)", sim.tick(),
+         p->id, p->launcher ? p->launcher->id : 0u, tu ? static_cast<int>(tu->id) : -1,
+         p->target.viaBlip ? " via its blip" : "", tu ? static_cast<int>(tu->dead) : -1,
+         tu ? static_cast<int>(tu->destroyQueued) : -1);
+  }
+  p->nextZigZag = sim.tick() + static_cast<uint32_t>(std::floor(F * 10));
+}
+
 void UpdateTracking(Sim& sim, Projectile* p, Quat& q, Vec3& v) {
   Vec3 pos = p->position;
   // CAiTarget::HasTarget 0x5e2a10: a unit target is gone when the unit is dead, a recon blip target (a shell of a
@@ -392,7 +438,19 @@ void UpdateTracking(Sim& sim, Projectile* p, Quat& q, Vec3& v) {
     if (!IsNaN(t)) p->lastTargetPos = t;
   }
   Vec3 aim = p->lastTargetPos;
-  if (IsNaN(aim)) return;
+  // An invalid aim point (a NaN target place: SetNewTargetGround with the place of a gone target) still gets its
+  // zig-zag draws: nothing between the target test (0x69c901) and the draws (0x69ccf7..0x69cd35) asks whether the
+  // point is valid. (What the original then does with the NaN point, the turn and the step, is not modelled: ours
+  // stops there as before.) Seen: FAF 3840 pro replay 6v6_3, 8100: a Cybran Loa tactical missile split by an
+  // anti-missile; FAF's SplitComponent.OnSplit gives its three children (cifmissiletacticalsplit01) the mother's
+  // GetCurrentTargetPosition (NaN: its target gone) and its ZigZagThread turns their tracking on (MaxZigZag 10): the
+  // original makes nine FRand (three per child, 0x51b5c6) at their first step in that beat; ours none.
+  if (IsNaN(aim)) {
+    const ProjBp& b0 = GetProjBp(sim, sim.L(), *p->blueprint);
+    ZigZagDraw(sim, p, p->ovMaxZigZag >= 0 ? p->ovMaxZigZag : b0.maxZigZag,
+               p->ovZigZagFreq >= 0 ? p->ovZigZagFreq : b0.zigZagFrequency);
+    return;
+  }
   Entity* te = TargetEntity(sim, p->target);
   if (p->leadTarget && p->maxSpeed > 0 && te && has) {
     // (a shell that has taken its step already: its velocity of the beat's start goes with its place of the
@@ -438,22 +496,7 @@ void UpdateTracking(Sim& sim, Projectile* p, Quat& q, Vec3& v) {
   float Z = p->ovMaxZigZag >= 0 ? p->ovMaxZigZag : b.maxZigZag;
   float F = p->ovZigZagFreq >= 0 ? p->ovZigZagFreq : b.zigZagFrequency;
   if (Z > 0 && F > 0) {
-    if (sim.tick() >= p->nextZigZag) {
-      float ox = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
-      float oy = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
-      float oz = static_cast<float>(sim.EFRand(p, Sim::RandPurpose::kZigZag, -Z, Z));
-      p->zigOffset = {ox, oy, oz};
-      static const bool dbgProj = getenv("MOHO64_DEBUG_PROJ") != nullptr;  // (read once)
-      if (dbgProj) {
-        const Entity* e0 = p->target.entityId ? sim.FindEntity(p->target.entityId) : nullptr;
-        const Unit* tu = e0 && e0->kind == Entity::Kind::Unit ? static_cast<const Unit*>(e0) : nullptr;
-        Logf(LogLevel::Info, "pdbg %u %u zigzag (launcher %u, target unit %d%s, dead %d destroy queued %d)", sim.tick(),
-             p->id, p->launcher ? p->launcher->id : 0u, tu ? static_cast<int>(tu->id) : -1,
-             p->target.viaBlip ? " via its blip" : "", tu ? static_cast<int>(tu->dead) : -1,
-             tu ? static_cast<int>(tu->destroyQueued) : -1);
-      }
-      p->nextZigZag = sim.tick() + static_cast<uint32_t>(std::floor(F * 10));
-    }
+    ZigZagDraw(sim, p, Z, F);
     const Vec3 e = Sub(aim, pos);
     float s = std::min(std::sqrt((e.x * e.x + e.z * e.z) + e.y * e.y) / Z, 1.0f);  // (0x69cd8c..0x69cda6)
     Vec3 n = Norm(d);
@@ -615,7 +658,8 @@ void CheckCollision(Sim& sim, Projectile* p, Vec3 p0, Vec3 p1) {
         sim.CallMethod(L, p, "OnExitWater", 0);
       }
     }
-    if (p->destroyQueued) return;
+    // (no return when a crossing's script destroyed the shell: CheckCollision 0x69d1d0..0x69d9ef never reads the
+    // destroyed flag +0x1b9 that Entity::Destroy 0x679af0 sets at 0x679b0f; see MotionTick)
   }
   if (p->collideEntity) {
     Entity* target = TargetEntity(sim, p->target);
@@ -721,7 +765,8 @@ void CheckCollision(Sim& sim, Projectile* p, Vec3 p0, Vec3 p1) {
           if (CallMethodBool(sim, L, e, "OnCollisionCheck", 1) == 1) {
             record(d, hit, ImpactTypeOf(sim, e, p0), EntityRef(e));
           }
-          if (p->destroyQueued) return;
+          // (a shell that a candidate's OnCollisionCheck destroyed, or that was destroyed before its step, asks the
+          // remaining candidates too: nothing in CheckCollision reads +0x1b9; see MotionTick)
         }
       }
     } else {
@@ -861,7 +906,15 @@ void MotionTick(Sim& sim, Projectile* p) {
     if (p->velocityAlign) q = TurnToward(q, v, p->turnRate * 0.00174532924f);  // 0x69c11e
   } else {
     UpdateTracking(sim, p, q, v);
-    if (p->destroyQueued) return;
+    // A shell whose Destroy is queued goes on with its step: Projectile::MotionTick 0x69bdd0..0x69c86b,
+    // UpdateTracking 0x69c8f0..0x69d1c1 and CheckCollision 0x69d1d0..0x69d9ef never read the destroyed flag +0x1b9
+    // (set by Entity::Destroy 0x679af0 at 0x679b0f), so after the tracking call (0x69bf7d) it moves, sets its
+    // pending transform (0x69c4fd) and sweeps (0x69c503), and its candidates' OnCollisionCheck run. Seen
+    // (m_aeocmd1, beat 4962): FAF's Flare.KillThread (defaultantiprojectile.lua) kills a redirected Loa missile in
+    // the Lua stage (debris + OnSplit's 3 children); in its step of that beat the dead missile meets the Aeon flare
+    // shell (AIMFlareProjectile.OnCollisionCheck: Damage 200) and OnDamage splits it again: the original's
+    // recording has 3 more shell ctors right after that missile's 3 zig-zag draws (0x69b175.. after 0x51b5c6),
+    // ours returned here and made none.
     v = Add(v, Mul(Forward(q), p->accel * 0.1f));
   }
   if (p->maxSpeed != 0) {  // LimitLengthTo 0x5d1e70 (0x69c183): scaled unless L^2 >= |v|^2 (a NaN scales too)
@@ -896,7 +949,7 @@ void MotionTick(Sim& sim, Projectile* p) {
   p->velocity = v;
   p->warpedInStep = false;
   CheckCollision(sim, p, p0, p1);
-  if (p->destroyQueued) return;
+  // (nor here: 0x69c508 goes on to the lifetime test and the transform with the flag as it is; see above)
   if (sim.tick() >= p->expireTick && p->hitFraction < 0) {
     p->hitFraction = 1;
     p->hitPos = p1;
@@ -941,7 +994,19 @@ void MotionTick(Sim& sim, Projectile* p) {
     float f = p->hitFraction >= 0 ? std::clamp(p->hitFraction, 0.0f, 1.0f) : 0.0f;
     // (0x69c7ec: func_QuatLERP 0x4eba80 of the committed and the pending orientation; seen: a torpedo's turn at its
     // hit on the sea floor one ulp off with the textbook form)
-    p->orientation = NlerpExe(qStart, q, f);
+    // Those are the entity's transforms as they stand after the sweep (ecx = +0x9c, eax = +0x150 at 0x69c7d2..0x69c7ec),
+    // not the step's own: a script that warped the shell inside the sweep (Entity::Warp 0x679210: pending, then
+    // AdvanceCoords twice) left both at the warped orientation, so the hit keeps it; only the place is the hit's
+    // (+0x31c, 0x69c821; SetPendingTransform 0x678e90 at 0x69c85a). Seen: FAF 3840 pro replay 2v2_4 13522, the shell
+    // 270532702 that army 2's dead uea0103 0x200051 hangs on is warped to the plane's orientation in its step, which
+    // also hits: the original's wreck has that orientation at 13523, ours the shell's orientation of before the warp.
+    if (p->warpedInStep) {
+      p->warpedInStep = false;
+      p->prevPos = p->position;  // (the committed place is the warped one too)
+      p->orientation = NlerpExe(p->orientation, p->orientation, f);
+    } else {
+      p->orientation = NlerpExe(qStart, q, f);
+    }
     p->position = p->hitPos;
     if (p->bouncePending) p->hitPos = {};
   } else if (p->warpedInStep) {
@@ -979,9 +1044,12 @@ void ProjectilesTick(Sim& sim) {
 }
 
 void ProjectileStep(Sim& sim, Projectile* p) {
-  if (!p->HasLuaObject() || p->steppedTick == sim.tick()) return;
+  if (!p->HasLuaObject() || p->noMotionTask || p->steppedTick == sim.tick()) return;
   wtrap::Turn trapTurn(p);  // (MOHO64_PAR_WRITETRAP: the shell's own pages writable for its step)
   p->steppedTick = sim.tick();
+  // (Projectile::MotionTick 0x69bf35..0x69bf5b: every step moves the shell to the newest end of the dirty-entity list,
+  // so its AdvanceCoords comes in the order of the steps; GridAdvanceCoords)
+  sim.LinkThird(p, true);
   PurgeShooters(sim, p);
   sim.HoldShape(p);
   p->heldVel = EntityVelocity(p);
@@ -1082,11 +1150,9 @@ int l_weapon_CreateProjectile(lua_State* L) {
   if (!w->bp) InitUnitWeapon(L, w);
   Unit* u = w->unit;
   if (!w->projBp) {
-    static std::atomic<bool> logged{false};  // (once a process)
-    if (!logged.exchange(true)) {
-      Logf(LogLevel::Debug, "moho64: %s:%s:CreateProjectile: no projectile blueprint (instahit not implemented)",
-           u->blueprint ? u->blueprint->id.c_str() : "?", w->label.c_str());
-    }
+    // (a tripwire, core/log.h: every case counted as a warning, the log names each weapon once)
+    LogTripwire(std::string("moho64 tripwire: ") + (u->blueprint ? u->blueprint->id : "?") + ":" + w->label +
+                ":CreateProjectile: the weapon has no projectile blueprint (an instant hit is not carried out)");
     lua_pushnil(L);
     return 1;
   }
@@ -1159,6 +1225,7 @@ int l_weapon_CreateProjectile(lua_State* L) {
   if (dbgProj)
     Logf(LogLevel::Info, "wproj %u unit %u   made %u %s destroy queued %d", sim.tick(), u->id, p ? p->id : 0,
          w->projBp->id.c_str(), p ? static_cast<int>(p->destroyQueued) : -1);
+  if (p) p->muzzleBone = bone;  // (for hosts that draw; the simulation does not read it)
   if (!p || p->destroyQueued) return PushProj(L, p);
   if (w->bp->muzzleVelocity != 0) {
     Vec3 tp = TargetPos(sim, w->target, false);
@@ -1192,9 +1259,18 @@ int Self(lua_State* L) {
   return 1;
 }
 
+// cfunc_ProjectileGetLauncherL 0x6a1430: the weak pointer projectile+0x278; nil only when it is empty (0x6a14b8..
+// 0x6a14c5), else the entity's script object (entity+0x20, 0x6a14cd): no test of whether Destroy() was called on it.
+// The pointer empties when the launcher's object is deleted, at the end of the beat (EntityDb::Purge), which is when
+// ours unbinds the script object (Sim::ProcessDestroyQueue). So a shell made in the beat its launcher was destroyed,
+// after the Destroy(), still has its launcher for the rest of that beat. Seen (weapons range, scene uefair, R0 rout,
+// 3296): the range destroys the strategic bomber uea0304 and its targets at the end of a case; the bomber's weapon
+// thread runs later in the same beat and drops its second bomb. FAF's CalculateBallisticAcceleration begins with
+// projectile:GetLauncher() and returns the default 4.9 without one: the original's bomb lands on its target after 24
+// beats (the computed fall, 200 h / t^2 = 6.27), ours fell with 4.9 for 28 beats and 4.1 further on.
 int l_GetLauncher(lua_State* L) {
   Projectile* p = P(L);
-  if (p->launcher && !p->launcher->destroyQueued && p->launcher->HasLuaObject()) PushObject(L, p->launcher);
+  if (p->launcher && p->launcher->HasLuaObject()) PushObject(L, p->launcher);
   else lua_pushnil(L);
   return 1;
 }
@@ -1242,6 +1318,18 @@ int l_GetCurrentTargetPosition(lua_State* L) {
       PushVec(L, BlipPointUnitGone(*S(L), blip));  // (0x6a1797: GetTargetPosGun, centre flag clear)
       return 1;
     }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    PushVec(L, Vec3{nan, nan, nan});
+    return 1;
+  }
+  // A target that is a jammer's FAKE blip: the CAiTarget's entity is the fake itself, and once the fake is gone its weak
+  // link is empty, so cfunc_ProjectileGetCurrentTargetPositionL 0x6a1700 -> GetTargetPosGun 0x5e2a90 (0x5e2ac5..0x5e2aca:
+  // no entity -> 0x5e2ba3) gives the invalid vector (NaN, 0x10a99a4, as Moho::Invalid<>), not the last target position.
+  // Seen (oracle probe P17, FAF 3840 pro replay 2v2_5): army 2's Cybran torpedo 270532828 (cantorpedonanite02) on a fake
+  // of army 1's 0x1000a2, the fake gone at 10587: its MovementThread's VDist2 is NaN, "> 8" fails and the thread sets
+  // MaxZigZag and ZigZagFrequency to 0 before the shell's step (probe: Z 0 F 0 at its 10587 entry, no zig-zag draws);
+  // ours gave the last target place 34.6 away, the torpedo zig-zagged (three FRand) and the stream parted at 1056521.
+  if (p->target.type == 1 && p->target.fakeId && !S(L)->FindEntity(p->target.fakeId)) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     PushVec(L, Vec3{nan, nan, nan});
     return 1;

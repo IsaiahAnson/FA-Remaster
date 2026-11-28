@@ -1,6 +1,7 @@
 #include "ribbons.h"
 
 #include "effect_files.h"
+#include "fx_mirror.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,6 +10,7 @@
 
 #include "bp_reader.h"
 #include "core/vfs.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -21,6 +23,7 @@ const char kShader[] = R"hlsl(
 cbuffer RibbonSet : register(b1) {
   float4 options;  // x: how the colour leaves (0 alpha, 1 darkening, 2 adding, 3 premultiplied),
                    // y: brightness of what glows in the modern look, z: 1 = a trail (it ends where its age does), 2 = a trail drawn as a tracer,
+                   //    3 = [contrailvapour] a contrail drawn as vapour
                    // w: 1 = adds its colour as it is, whatever its alpha (the original's beams)
 };
 Texture2D bandTexture : register(t0);
@@ -50,10 +53,25 @@ VOut VS(VIn i) {
 }
 float4 PS(VOut i) : SV_Target {
   if (options.z > 0.5 && (i.rampUv.x <= 0 || i.rampUv.x >= 1)) discard;
+#if FX_MIRROR
+  // [fxmirror] its mirror image in the water (Ribbons::DrawMirror): what of it stands above the water and is not hidden
+  // by something solid on the way from the water to it (fx_mirror.h); the card tests no depth for it
+  float shows = MirrorShows(i.world);
+  if (shows <= 0) discard;
+#endif
   float4 c = bandTexture.Sample(samplerLinear, i.uv) * rampTexture.Sample(samplerLinearClamp, i.rampUv) * i.color;
   if (options.x > 0.5 && options.x < 1.5) return float4(saturate(c.rgb), 1);
+  [branch] if (look > 0.5 && options.z > 2.5) {
+    // [contrailvapour] vapour, not light: how much of it there is from what the files' adding white gave (its colour by
+    // its alpha; the vertex's alpha: what a band widened to a pixel lacks in width); its colour a thin cloud's in the
+    // hour's light: the sun's or the moon's where the clouds let it through, and the sky's from every side
+    float vapour = saturate(max(c.r, max(c.g, c.b)) * c.a * 0.85);
+    float3 sky = skyZenith.w > 0.5 ? SkyAmbient(float3(0, 1, 0)) : pow(max(shadowFill, 0), 2.2) * 1.3;
+    float3 light = pow(max(sunColor, 0), 2.2) * (lightMultiplier * modern.x) * (0.75 * CloudShadow(i.world)) + sky * modern.y;
+    c = float4(0.8 * light, vapour);
+  } else
   if (look > 0.5) c.rgb = pow(max(c.rgb, 0), 2.2) * (options.x > 1.5 && options.x < 2.5 ? options.y * (falling.w > 0 ? falling.w : 1) : 1);
-  if (look > 0.5 && options.z > 1.5) {
+  if (look > 0.5 && options.z > 1.5 && options.z < 2.5) {
     // a tracer: its own brightness in the colours of something hot, by how old that part of the
     // trail is: white at the shell, yellow, orange, a dull red where it ends
     float age = saturate(i.rampUv.x);
@@ -74,6 +92,10 @@ float4 PS(VOut i) : SV_Target {
     c.rgb = options.x > 1.5 && options.x < 2.5 ? c.rgb * (1 - lost) : lerp(c.rgb, MistColor(), lost);
   }
   if (options.w > 0.5) c.a = 1;  // (the device's adding blend weighs by alpha)
+#if FX_MIRROR
+  if (options.x > 1.5) c.rgb *= shows;  // (what adds its light, or carries its alpha in its colour)
+  if (options.x < 0.5 || options.x > 2.5) c.a *= shows;
+#endif
   return c;
 }
 )hlsl";
@@ -125,6 +147,7 @@ bool Ribbons::Init(std::string* error) {
   bd.stride = sizeof(Vertex);
   bd.dynamic = true;
   buffer_ = device_->CreateBuffer(bd);
+  mirrorTried_ = mirrorMade_ = false;  // [fxmirror] (the mirrored ones made again when wanted: the samples may differ)
   plain_.ok = true;
   plain_.texture = plain_.ramp = textures_->White();
   // a soft-edged band of the game's own, where there is one
@@ -144,8 +167,9 @@ bool Ribbons::Glows(const std::string& blueprint, std::string* rampPath, Vec3* c
   // (what adds its light glows; so does a premultiplied beam, which covers what is behind it and adds its own
   // light over it: a mod's beam made so that red over grass stays red keeps its light on the ground)
   if (!kind->ok || (kind->blend != 2 && !(kind->blend == 3 && !kind->trail))) return false;
+  if (kind->vapour && contrailVapour) return false;  // [contrailvapour] (vapour lights nothing)
   rampPath->clear();
-  if (kind->trail && kind->hot && tracers) {  // (a tracer glows warm, whatever its white ramp says)
+  if (kind->trail && Hot(*kind)) {  // (a tracer glows warm, whatever its white ramp says)
     *color = Vec3{1.0f, 0.62f, 0.28f};
     return true;
   }
@@ -197,6 +221,11 @@ const Ribbons::Kind* Ribbons::ReadKind(const std::string& path, const std::strin
       std::string ramp = kind->rampPath;
       for (char& c : ramp) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
       kind->hot = kind->blend == 2 && ramp.find("ramp_white") != std::string::npos;
+      std::string name = file;  // [contrailvapour]
+      for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      kind->vapour = name.find("contrail") != std::string::npos;
+      kind->energy = name.find("seraphim_") != std::string::npos || name.find("aeon_") != std::string::npos ||
+                     name.find("torpedo") != std::string::npos;  // [tracerkinds]
     }
     kind->halfWidth = Number(v["Size"], 0.1f);
     kind->life = std::max(0.05f, Number(v["TrailLength"], 1) * kTick);
@@ -360,7 +389,112 @@ void Ribbons::Band(Batch* batch, const View& view, Vec3 a, Vec3 b, float halfA, 
   for (const Vertex& v : {a0, a1, b1, a0, b1, b0}) batch->vertices.push_back(v);
 }
 
+// [fxmirror] The mirrored variants (DrawMirror; fx_mirror.h), the first time they are wanted: the same shader built
+// with FX_MIRROR, into the mirrored picture (one sample a pixel, no depth: the shader asks what hides it). Alpha, adding,
+// premultiplied (what darkens is not mirrored); what covers writes its alpha, what adds leaves it.
+bool Ribbons::MirrorReady() {
+  if (mirrorTried_) return mirrorMade_;
+  mirrorTried_ = true;
+  std::string error;
+  const std::string source = "#define FX_MIRROR 1\n#define FX_MIRROR_SAMPLES " + std::to_string(gSceneSamples) + "\n" + kViewShaderBlock +
+                             kFxMirrorShaderBlock + kShader;
+  gfx::PipelineDesc pd;
+  pd.vertexSource = pd.pixelSource = source;
+  pd.attrs = {{"POSITION", 0, gfx::AttrType::Float3, 0},
+              {"TEXCOORD", 0, gfx::AttrType::Float2, 12},
+              {"TEXCOORD", 1, gfx::AttrType::Float2, 20},
+              {"COLOR", 0, gfx::AttrType::UByte4N, 28}};
+  pd.stride = sizeof(Vertex);
+  pd.cull = gfx::Cull::None;
+  pd.depthTest = pd.depthWrite = false;
+  pd.depthTarget = false;
+  pd.colorFormat = kFxMirrorFormat;
+  pd.samples = 1;
+  const struct {
+    const char* name;
+    gfx::Blend blend;
+    bool alpha;
+  } kinds[3] = {{"bands, mirrored in the water, alpha", gfx::Blend::Alpha, true},
+                {"bands, mirrored in the water, adding", gfx::Blend::Additive, false},
+                {"bands, mirrored in the water, premultiplied", gfx::Blend::Premultiplied, true}};
+  mirrorMade_ = true;
+  for (int i = 0; i < 3; ++i) {
+    pd.name = kinds[i].name;
+    pd.blend = kinds[i].blend;
+    pd.alphaWrite = kinds[i].alpha;
+    mirrorPipelines_[i] = device_->CreatePipeline(pd, &error);
+    if (!mirrorPipelines_[i]) mirrorMade_ = false;
+  }
+  if (!mirrorBuffer_) {
+    gfx::BufferDesc bd;
+    bd.stride = sizeof(Vertex);
+    bd.dynamic = true;
+    mirrorBuffer_ = device_->CreateBuffer(bd);
+  }
+  if (!mirrorMade_) fprintf(stderr, "render: beams and trails cannot be mirrored in the water (%s)\n", error.c_str());
+  return mirrorMade_;
+}
+
+// [fxmirror] This frame's beams and all trails as the water mirrors them, into the mirrored picture's pass, before Draw
+// (which draws and forgets the beams): the bands laid again for the mirrored eye, which they face.
+void Ribbons::DrawMirror(const View& mirrored, const FxMirror& mirror) {
+  if ((beams_.empty() && trails_.empty()) || !MirrorReady()) return;
+  const int bands = drawnBands;
+  Lay(mirrored);
+  drawnBands = bands;
+  all_.clear();
+  for (const Batch& b : batches_)
+    if (b.kind->blend != 1) all_.insert(all_.end(), b.vertices.begin(), b.vertices.end());
+  if (all_.empty()) return;
+  device_->UpdateBuffer(mirrorBuffer_, all_.data(), static_cast<uint32_t>(all_.size() * sizeof(Vertex)));
+  uint32_t first = 0;
+  for (const Batch& b : batches_) {
+    if (b.vertices.empty() || b.kind->blend == 1) continue;
+    const bool vapour = Vapour(*b.kind);  // [contrailvapour] (it covers: the alpha pipeline)
+    const int blend = vapour ? 0 : b.kind->blend;
+    device_->SetPipeline(mirrorPipelines_[blend == 0 ? 0 : blend == 2 ? 1 : 2]);
+    device_->SetConstants(0, &mirrored.constants, sizeof mirrored.constants);
+    mirror.Bind();
+    const float options[4] = {static_cast<float>(blend), glow, vapour ? 3.0f : b.kind->trail ? (Hot(*b.kind) ? 2.0f : 1.0f) : 0.0f,
+                              !b.kind->trail && b.kind->blend == 2 ? 1.0f : 0.0f};
+    device_->SetConstants(1, options, sizeof options);
+    device_->SetTexture(0, b.kind->texture);
+    device_->SetTexture(1, b.kind->ramp);
+    device_->SetVertexBuffer(mirrorBuffer_);
+    device_->Draw(static_cast<uint32_t>(b.vertices.size()), first);
+    first += static_cast<uint32_t>(b.vertices.size());
+  }
+}
+
 void Ribbons::Draw(const View& view) {
+  Lay(view);
+  beams_.clear();
+
+  all_.clear();
+  for (const Batch& b : batches_) all_.insert(all_.end(), b.vertices.begin(), b.vertices.end());
+  if (all_.empty()) return;
+  device_->UpdateBuffer(buffer_, all_.data(), static_cast<uint32_t>(all_.size() * sizeof(Vertex)));
+  uint32_t first = 0;
+  for (const Batch& b : batches_) {
+    if (b.vertices.empty()) continue;
+    const bool vapour = Vapour(*b.kind);  // [contrailvapour] (it covers: the alpha pipeline)
+    const int blend = vapour ? 0 : b.kind->blend;
+    device_->SetPipeline(b.kind->trail ? trailPipelines_[blend] : pipelines_[blend]);
+    device_->SetConstants(0, &view.constants, sizeof view.constants);
+    const float options[4] = {static_cast<float>(blend), glow, vapour ? 3.0f : b.kind->trail ? (Hot(*b.kind) ? 2.0f : 1.0f) : 0.0f,
+                              !b.kind->trail && b.kind->blend == 2 ? 1.0f : 0.0f};
+    device_->SetConstants(1, options, sizeof options);
+    device_->SetTexture(0, b.kind->texture);
+    device_->SetTexture(1, b.kind->ramp);
+    device_->SetVertexBuffer(buffer_);
+    device_->Draw(static_cast<uint32_t>(b.vertices.size()), first);
+    first += static_cast<uint32_t>(b.vertices.size());
+  }
+}
+
+// This frame's beams and all trails laid as bands facing `view`'s eye, batch by batch (Draw; [fxmirror] and DrawMirror,
+// for the mirrored eye: the beams stay until Draw forgets them).
+void Ribbons::Lay(const View& view) {
   for (Batch& b : batches_) b.vertices.clear();
   drawnBands = 0;
   const float now = static_cast<float>(now_);
@@ -382,7 +516,6 @@ void Ribbons::Draw(const View& view) {
     Band(BatchFor(&k), view, beam.start, beam.end, beam.halfWidth, beam.halfWidth, uvA, uvB, noRamp, noRamp, colorA, colorB);
     ++drawnBands;
   }
-  beams_.clear();
   for (const Trail& t : trails_) {
     const Kind& k = *t.kind;
     Batch* batch = BatchFor(&k);
@@ -407,34 +540,26 @@ void Ribbons::Draw(const View& view) {
       // (a tracer: wider at the shell, thinner toward its end, and nowhere under a pixel's width,
       // or from far up it is a line that flickers in and out)
       auto half = [&](Vec3 p, float age) {
-        if (!tracers || !k.hot) return k.halfWidth;
+        if (Vapour(k)) {  // [contrailvapour] it spreads as it ages; never thinner than a pixel and a half
+          const float pixel = 2 * std::tan(view.fovY * 0.5f) / static_cast<float>(std::max(view.height, 1)) * Length(p - view.eye) * pixelScale;
+          return std::max(k.halfWidth * (1 + std::clamp(age, 0.0f, 1.0f)), 0.75f * pixel);
+        }
+        if (!Hot(k)) return k.halfWidth;
         const float pixel = 2 * std::tan(view.fovY * 0.5f) / static_cast<float>(std::max(view.height, 1)) * Length(p - view.eye) * pixelScale;  // (photofix)
         // (and a head: over the first twentieth of its length it swells to a bright bead at the shell)
         const float t = std::clamp(age, 0.0f, 1.0f);
         return std::max(k.halfWidth, 0.6f * pixel) * (1.7f - 1.2f * t + 2.6f * std::exp(-t * 45.0f));
       };
-      Band(batch, view, a, b, half(a, ageA), half(b, ageB), uvA, uvB, rampA, rampB, 0xffffffffu, 0xffffffffu);
+      // ([contrailvapour] what the band is wider than the vapour is, it shows the less: the same vapour over more pixels)
+      auto thin = [&](float drawn, float age) {
+        if (!Vapour(k)) return 0xffffffffu;
+        const float share = std::clamp(k.halfWidth * (1 + std::clamp(age, 0.0f, 1.0f)) / std::max(drawn, 1e-6f), 0.0f, 1.0f);
+        return static_cast<uint32_t>(share * 255.0f + 0.5f) << 24 | 0x00ffffffu;
+      };
+      const float halfA = half(a, ageA), halfB = half(b, ageB);
+      Band(batch, view, a, b, halfA, halfB, uvA, uvB, rampA, rampB, thin(halfA, ageA), thin(halfB, ageB));
     }
     if (count > 1) ++drawnBands;
-  }
-
-  all_.clear();
-  for (const Batch& b : batches_) all_.insert(all_.end(), b.vertices.begin(), b.vertices.end());
-  if (all_.empty()) return;
-  device_->UpdateBuffer(buffer_, all_.data(), static_cast<uint32_t>(all_.size() * sizeof(Vertex)));
-  uint32_t first = 0;
-  for (const Batch& b : batches_) {
-    if (b.vertices.empty()) continue;
-    device_->SetPipeline(b.kind->trail ? trailPipelines_[b.kind->blend] : pipelines_[b.kind->blend]);
-    device_->SetConstants(0, &view.constants, sizeof view.constants);
-    const float options[4] = {static_cast<float>(b.kind->blend), glow, b.kind->trail ? (tracers && b.kind->hot ? 2.0f : 1.0f) : 0.0f,
-                              !b.kind->trail && b.kind->blend == 2 ? 1.0f : 0.0f};
-    device_->SetConstants(1, options, sizeof options);
-    device_->SetTexture(0, b.kind->texture);
-    device_->SetTexture(1, b.kind->ramp);
-    device_->SetVertexBuffer(buffer_);
-    device_->Draw(static_cast<uint32_t>(b.vertices.size()), first);
-    first += static_cast<uint32_t>(b.vertices.size());
   }
 }
 

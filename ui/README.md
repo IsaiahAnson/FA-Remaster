@@ -4,6 +4,29 @@ Everything for the game's interface lives in this folder: the front end (main me
 options, replays) and the in-game interface (economy bar, construction, orders, minimap, score).
 It is built on its own and does not change the simulation.
 
+## A map of this folder (2026-11-15)
+
+The sections below "Build and run" grew as a diary, a line per piece as it landed. This map is the short way in:
+where each part lives and where its long description is. (Added by the Opus lead on account B; the diary itself is
+left as it is: rewriting it is a choice for the Fable lead.)
+
+| Part | Where | What it is | More |
+|---|---|---|---|
+| The program | `app/main.cpp` | options, the log (with the machine's block, `app/machine_info.cpp`), the files mounted, the front end, the loop | "Build and run"; `docs/ui-switches.md` (every `MOHO64UI_*` switch) |
+| A game | `app/game_session.*` | starting a skirmish or a replay; the simulation beside the interface; the replay file written as it runs | "Build and run" (sessions, replays) |
+| The window and the picture | `app/window*.cpp`, `app/run_window.cpp`, `app/backdrop.*`, `app/menu_flight.*` | Windows' window or SDL3's; the world's picture from `render/`; the menu's live flight | `docs/ui-window.md`, `docs/ui-menuflight.md`, `docs/ui-dualscreen.md` |
+| The control toolkit | `maui/` | the engine side the game's scripts call: controls, LazyVar layout, text, input, focus, the world view, the map preview | "What the interface is"; "Status" |
+| Drawing | `draw/` | the software path, textures, movies (pl_mpeg), the recorder | "Status" (Movies) |
+| The scripts' functions | `user/` | the user state's bindings: key maps and console commands (`keymap.cpp`), units and orders (`user_units.cpp`), preferences, the lobby, range rings, the replay timeline, the re-test panel, the menu's notices | "Build and run" |
+| The report bundle | `user/events.*`, `app/machine_info.cpp`, `user/report.cpp` | the last 400 interface events; the machine's block at each log's head; `remaster_report [note]`, one zip with the logs, the masked crash dump, the replay, the preferences | "Build and run" (the three entries of 2026-11-14 / 15) |
+| Sound | `sound/` | XACT banks, the mixer, Windows' and SDL3's output | "Build and run" (sound) |
+| Our scripts | `data/lua/`, `data/hook/` | our own Lua (photo mode, follow camera, palette, timeline, re-test panel, the Options' memory strip) and our hooks into the game's scripts | `docs/ui-options-layout.md` (the Options) |
+| Multiplayer | `net/` | LAN lobby and lockstep: FROZEN (Chris, 2026-11-09: no multiplayer goal) | `docs/ui-net-game.md`, `docs/ui-net-udp.md` |
+| Tests | `tests/` | one Lua script per feature, run by the lab's suite (`_scratch/ui/suite`, not in the repository) | `docs/ui-retest-list.md`; the lab's `suite.sh` |
+| Other systems | — | Linux (headless and SDL3 + Vulkan, run in WSL2) | `docs/ui-platforms.md` |
+| Measures | — | frame times, the photo key, the menu's flight, card memory | `docs/ui-benchmarks.md` |
+| Questions to and from other layers | — | the renderer's and the engine's answers, ours | `docs/ui-answers.md`, `ui/REQUESTS.md` |
+
 ## What "the interface" is in this game
 
 The original's interface is written in Lua (`/lua/ui`, `/lua/lazyvar.lua`, `/lua/maui/*`). Those
@@ -61,9 +84,165 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
          [--replay-out <prefix>]
          [--no-sound] [--fullscreen] [--backdrop | --no-backdrop]
          [--day-weather | --day <hour>] [--day-length <seconds>] [--weather <kind>] [--no-weather]
-         [--maps <folder>] [--remasters <folder>] [--own <folder>]
+         [--maps <folder>] [--remasters <folder>] [--own <folder>] [--shader-cache <folder>]
+         [--retest <list.md>]
          [-- <the game's own arguments>]
 ```
+- The re-test panel (ours; Chris's pick of 2026-11-09, "What's new: try it"), only in a program started with
+  `--retest <list.md>`: without the option nothing of it exists (no key action, no console command,
+  `moho64ui_RetestList()` is nil). The list is the Markdown file the engine chat writes for a test session: every
+  `## heading` a group, every row of a table under it an item, the columns taken by their names (`What` or `Item`;
+  `How to see it` or `How`, in a two-column table the other column; an optional `Where` naming the screens: menu,
+  lobby, game, replay, options, score; other columns left out; tables without a what-column skipped). It is read at
+  the start and again when the file changes, and never written. A small window of the game's own kind (Ctrl-Shift-R
+  at first, the key action "Re-test list"; the console's `remaster_retest`) shows the items of the screen the player
+  is on, or of another by its drop-down, each with Pass / Fail / Skip and a note line, and the count on top. Every
+  verdict is written at once to `<list>.verdicts.md` beside the list (a temporary file, then a rename), a table
+  `| Verdict | What | Note | When | Build |` under the list's headings; it is read back at the next start, and a
+  verdict whose row has left the list stays in it. The window is open at a first start, comes back over each screen
+  that is made (the menu, a game, the menu again) if it was open, and keeps its place and its drop-down's choice in
+  the profile (`user/retest.h`, `data/lua/retest.lua`, `data/hook/lua/keymap`; `tests/retest.lua` with
+  `tests/retest_list.md`).
+- The log and the menu's notice line (ours; Chris's pick of 2026-11-09). A run with a window always writes a log:
+  the one `--log` names, else `logs/moho64ui_<date>_<time>.log` beside the preferences (the engine's
+  `LogOpenDefault`: its first line the build, the newest ten kept, each with its crash dump). A fault leaves a small
+  memory dump beside the log and, with a window, one message naming both files (`CrashSetReport`). When something
+  failed or fell back (a game that did not load, a game or replay that could not be started over, the preferences
+  restored from their backup, no sound device, the world's picture not opened), the main menu says so in a box in
+  its top left corner with the log's name, until it is clicked or the menu is left (`user/notices.h`,
+  `data/hook/lua/ui/menus/main.lua`; `moho64ui_Notices()`, `moho64ui_NoticesSeen()`; `tests/notices.lua`). The
+  build's commit is the engine's build stamp too (`build_ui.py`: `-DMOHO64_BUILD_STAMP`).
+  Since 2026-11-14 the log also holds the renderer's lines, the card's start-up report among them ("render: card:
+  ..."; its request 79: `WorldPicture::SetLogSink`, set in `main.cpp` before any picture is made; nothing of the
+  renderer goes to stdout or stderr any more; `render::LogFlush` at the program's end), and the interface's last
+  events: a ring of the last 400 mouse presses (with the control pressed), key-map actions run by a key, console
+  commands, orders handed to the simulation and games begun, each written into the log as it happens (a repeat
+  again at 2, 4, 8 times: a crashed run's log holds what came before the fault; 2026-11-17), and as one block by the
+  console command `remaster_events [n]` and once at the program's orderly end (the last 200; `user/events.h`, `moho64ui_Events()`,
+  `tests/events.lua`; the report bundle's first part, Chris's "logs extremely detailed" of 2026-11-14).
+- The machine's block at the log's head (ours; the report bundle's second part, 2026-11-15): right after the log
+  opens, lines "moho64ui: the machine: ..." name our build's commit, the system and its build number, the
+  processor (cores, threads), the memory, every graphics adapter with its memory and driver version (NVIDIA's own
+  number beside it), and every screen with its true size, refresh and scale; once the files are mounted, two lines
+  "moho64ui: the game: ..." name whose game files (FAF's with its version, or the original's) and every mod found
+  under /mods with its name and version. No user or computer name, no path
+  (`app/machine_info.cpp`; on Linux the system, processor and memory, the card in the renderer's lines; the lab's
+  suite/machine_block.sh checks it, the names' absence included).
+- The report (ours; the report bundle's third part, 2026-11-15; corrected at the Fable lead's check, 2026-11-17): the
+  console's `remaster_report [a note]` writes one zip into the folder "reports" beside the preferences and says where:
+  README.txt (what is inside, when, our build, the note), this run's log so far, the log of the run before, the
+  newest crash's dump (and its log when that is not the run before), the game's replay as far as it is written, and the
+  preferences. The run before is found both ways a log is named: the default `moho64ui_<date>_<time>.log` (the earlier
+  logs beside it, a crash's dump beside its log), and a launcher's `--log game.log` (the launcher's `game_prev.log`,
+  the dump `game.log.dmp`; an older crash's dump comes dated, its log gone). In the text files the user's own folder
+  is written `<user folder>`; in a dump the user's name in paths, the values of environment variables and the user's
+  and PC's names are overwritten with `_`, every length kept (Chris's "Yes, masked"). The folder is matched in UTF-8,
+  in small letters, in the system code page's bytes and in UTF-16 at any byte, so a name with letters outside ASCII is
+  hidden too. Nothing is sent anywhere (`user/report.cpp`, its own small zip writer on zlib's deflate;
+  `moho64ui_Report([note])`; `tests/report.lua`; the lab's suite/report.sh reads the zips, with a made-up user folder
+  and both ways of naming). A report by hand ("Report a Problem": `data/lua/report.lua`) also holds `screenshot.jpg`,
+  the game's window as it was when the player asked, taken before the question's box comes up
+  (`moho64ui_ReportPicture`; the JPEG is written by `JpegOf` in `user/report.cpp`; `tests/report_picture.lua`, in a
+  live window).
+- The main menu's two small lines and the first start's box (ours; Chris's ideas of 2026-11-27, numbers 4 and 1; the
+  detail in docs/ui-answers.md): bottom right "FA Remastered, build of <date>  -  What's new" with a box of the three
+  newest entries of a list kept by hand (`data/lua/whatsnew.lua`, `moho64ui_Build()`, `build_ui.py`'s `kBuildDate`;
+  `tests/whatsnew.lua`); once per profile a box that RECOMMENDS lower settings where the renderer's suggestion for the
+  card is lower than what is set, and changes nothing without "Use recommended" (`data/lua/firstadvice.lua`;
+  `tests/firstadvice.lua`). On the main menu Escape goes to the menu's own handler, past the popups' stack: a box of
+  ours names its Escape in `data/hook/lua/ui/uimain.lua` while it is up.
+- The settings as a file (ours; Chris's ideas of 2026-11-27, number 9; the detail in docs/ui-answers.md): Options >
+  Interface, "Save Settings" and "Load Settings": the options as plain `name = value` lines in a text file on the
+  Desktop, loaded into the Options dialog to be applied by its own OK; a file is read as data, an unknown name or a
+  value the option cannot take is left out and counted (`data/lua/settingsfile.lua`, `moho64ui_SettingsFile`;
+  `tests/settingsfile.lua`).
+- The installed copy (ours; Chris, 2026-11-27; the detail in docs/ui-answers.md): started with no `--init` beside a
+  file `install.cfg`, the program takes the player's own FAF init file (`<faf>/bin/init_faf.lua`), answers that
+  file's LOCAL_APPDATA with a folder of ours (so that it empties no cache of the original game's), opens a window and
+  finds our art beside itself (`app/main.cpp`, `installed`; `tests/installed.lua`).
+- The mods manager's note on shared units (ours; Chris's ideas of 2026-11-27, number 8): which mod's version of a
+  unit is used where two mods define it, from the fix mod's own `duplicates.lua` (`data/lua/modduplicates.lua`,
+  `data/hook/lua/ui/lobby/ModsManager.lua`; `tests/modduplicates.lua`).
+- The automatic crash report (ours; the first step of Chris's debugger: 2026-11-15, "something that auto activates the
+  second the app runs and is a background thing that can be disabled in settings but if a crash occurs it post the
+  details on desktop and the user can send it over"; 2026-11-18, "Yes, on the Desktop"): when the main menu is made
+  and a kept earlier run crashed (its dump is there) without a report yet, the report above is written by itself onto
+  the player's Desktop (the "reports" folder when there is none) and the menu's notice line says so, with the zip's
+  name and where the option is. Once for a crash (`reports/auto_reported.txt` remembers the dump); never with the
+  option Crash Reports off (Options > Interface, on by default; the menu's hook reads the profile's value). Nothing is
+  sent anywhere. No crash handler does any of it: the next start is a whole program. The same for a run that DID
+  NOT CLOSE IN ORDER (a freeze the player ended, a forced close, the PC going off: no dump exists): a log says at its
+  head that it will end with the line "moho64ui: closed in order", the program writes that line when `main` is left
+  (by any return), and a log with the first and without the second is of such a run; the log goes to its disk every
+  second and at every event (`StartLogKeeper`), so it holds what came before. Every report's README begins with each
+  log AT A GLANCE: the fault's lines, the machine and the game's files, the last things done in the interface, the
+  last errors and warnings, the last long frames (`user/report.cpp`
+  `AutoCrashReport`, `moho64ui_AutoCrashReport()`, `data/hook/lua/ui/menus/main.lua`; `MOHO64UI_REPORT_FOLDER=<folder>`
+  stands in for the Desktop in tests; `tests/auto_report.lua`, the lab's suite/report.sh: a crash, the start after it,
+  the start after that, the option off and on, the launchers' log names).
+- The Options' graphics-memory strip (ours; Chris's wish of 2026-11-14, a "small vram calculator spot"; ui/REQUESTS 57;
+  its numbers' rule decided with the renderer at the Fable check, 2026-11-17): a small panel under the Options dialog
+  on its Video and Remastered tabs. Its first line: what a large late game needs with the settings as chosen in the
+  dialog, before Apply (`WorldPicture::EstimateCardMemory` without its part "made_ahead"), "of the card's X GB"
+  (`CardMemory`'s total; without a picture the system's list), with a bar; then the largest parts, what is made ahead
+  while there is room (it never takes a card over, so it is not in the sum), the parts not counted yet (never shown
+  as free), and over the card the settings that give the most back, each one step lower. Under the card but over what
+  the system gives the program right now, one line says other programs hold the rest. It changes no setting
+  (`data/lua/memory_strip.lua`, `user/card_memory.cpp`: `moho64ui_CardMemoryEstimate`, `moho64ui_CardMemoryNow`;
+  `MOHO64UI_CARD_IMITATION=<MB>` imitates a smaller card for tests; `tests/memory_strip.lua`). Centred under the
+  dialog, as Chris asked on its picture (2026-11-14). It also carries THE RECOMMENDATION (Chris, 2026-11-17: "it
+  should recommend settings and if users want to use it but max is default"): where the dialog's choice is not what
+  the renderer suggests for the card (`moho64ui_SuggestedPreset`), a line says what is recommended and the button
+  "Use recommended" puts the Remastered Preset, Texture Detail and Shadow Fidelity into the dialog; nothing is ever
+  set by itself (`docs/ui-options-layout.md` 8).
+- Wreck Poses (ours as an option, 2026-11-17; the renderer's `SetWreckPoses`, the engine's batch 173): a wreck keeps
+  the pose its unit died in, as in the original (on, the default), or lies at rest (off); the Remastered tab's Units
+  & Readability, `remaster_wreck_poses` (`docs/ui-options-layout.md` 8).
+- Land Mirrored in Water (ours as an option, 2026-11-17; the renderer's `SetStrongWaterMirror`): without ray tracing
+  the water mirrors land and rocks strongly (on, the default: Chris's "Yes, default on"), or as before (off); the
+  Remastered tab's Water, `remaster_land_mirror` (`docs/ui-options-layout.md` 8).
+- The Options' sliders show their effect while they are dragged (ours; Chris's pick of 2026-11-09): Unit Glow at
+  Night, Haze & Mist and Sharpen send their look at every step of a drag (the game's dialog calls an option's
+  `update` there), so with the menu's flight or a game behind the dialog a look is judged at once. When the dialog
+  closes each is given the profile's kept value: the new one after OK, the one before after Cancel, also for a
+  slider on a tab the player has left (`data/hook/lua/options/options.lua` Preview / RemasterEndPreview, the
+  dialog's hook; `tests/options_preview.lua`).
+- From the score screen into the replay (ours; Chris's pick of 2026-11-09): a click on a moment's marker on the
+  post-game graphs asks, and on Yes the game is left for its own replay, opened at that moment: a bookmark with the
+  moment's words is put beside the replay's own and the replay runs ahead to ten seconds before it
+  (`moho64ui_WatchMoment(tick, name)`, `GameSession::AskWatchMoment`, the host's session request 3; the hook
+  `data/hook/lua/ui/dialogs/hotstats.lua`; `tests/postgame.lua` with `/postgame_watch 1`). A replay that cannot be
+  opened brings the menu up with the reason in its notice line.
+- Watch after Defeat (ours; Chris's pick of 2026-11-09; the lobby's option `RemasterWatchAfterDefeat`, On unless
+  chosen): when the player's army is defeated and the game goes on, the view goes free over the whole map by itself
+  once the simulation has taken the player's seat off his army (FAF's ToObserver), where observing is allowed (every
+  single-player game), and a line says so; a click on an army's name in the score list still shows that army. Off:
+  the original's way, nothing changes until the player clicks a name (`data/hook/lua/ui/game/gameresult.lua`;
+  `tests/watch_defeat.lua`, both ways). The defeat's Score button stays through that change (2026-11-11): FAF's
+  `tabs.lua` clears its mode texts whenever the focus army changes before the game is over, which took the button
+  away a moment after the defeat had put it up; the one change the hook makes itself is not passed on to that
+  handler (`tests/draw.lua` case together, `tests/watch_defeat.lua`).
+- A transport's Unload and Ferry buttons give their orders (2026-11-11). Both buttons, and their keys, gave NO order until then: the table an order mode's click is issued from (`IssueOrder`, `user/user_units.cpp`) had neither `Transport` (the button's name for the order to unload: the command type TransportUnloadUnits, `UnitCommandCapToCommandType` 0x821f50) nor `Ferry`. Found by the first test that pressed them (`tests/orders_air.lua`, written with `orders_work.lua` and `orders_missiles.lua` for the eight orders no test gave: reclaim, sacrifice, overcharge, unload, ferry, nuke, tactical missile, teleport; `tests/orders_sim.lua` makes their units in the simulation). The other six worked. Both are orders for a place: a unit under the cursor is not their target (INFERRED).
+- A lost graphics device (a driver reset, the card taken away for a moment): every picture is made anew and the game
+  goes on (`GameSession::ServeDevice`, the renderer's request 71 B). While that takes its seconds the player reads a
+  small panel in the middle of a dark screen, "Restoring the picture ..." and under it "The graphics device was
+  lost. The game itself goes on." (2026-11-11, ui request 52 to the renderer, Chris's yes: the window's title said
+  it, and full screen has no title). The interface draws the panel as it draws its own notes, at the window's height
+  (`GiveRecoveryNotice` in `app/game_session.cpp`), and hands it to the renderer before the pictures let go
+  (`WorldPicture::SetRecoveryNotice`), which presents it as soon as the new device exists. `moho64ui_DeviceState()`
+  tells the tests its size and when it was on the screen; `MOHO64UI_NOTICE_CAPTURE=<file.png>` saves that frame
+  (`tests/device_lost.lua`; in a live window: the lab's `suite/live/live_run.sh`).
+- Escape on the main menu asks "Are you sure you'd like to exit?" and the question stays (2026-11-11; the original:
+  Chris's picture of that day). The key map's action "escape" calls `uimain.EscapeHandler`, which the menu gave its
+  `ButtonExit`; the question is an input-modal dialog whose Escape means No, and ours handed it the very key press
+  that had opened it, so it was gone within the frame. A control that a key's own action makes and gives the
+  keyboard no longer gets that key down (`KeyEvent`, `maui/input.cpp`; INFERRED how the original keeps it away;
+  `tests/menu_exit.lua`).
+- Cloud Layout has a third choice, Varied (2026-11-11, the renderer's request 75, Chris's decision): clouds of more
+  sizes in a fairer sky, `World::clouds.mix` 2; Mixed stays the default and as it was (`LookSettings::cloudLayout`).
+- A mod of the interface alone (a "UI mod", `ui_only = true`) that the player switched on takes effect in a game, as in the original: the choice is the preference `active_mods`, and a new session's `/lua/SessionInit.lua` adds `mods.GetUiMods()` to `__active_mods`, whose hooks are read after the game's own files. Under test since 2026-11-12 (`tests/uimod.lua` with the test's own mod `tests/uimod/remaster_test_uimod`: found, switched on, a skirmish launched from the lobby, its hook ran in the game's interface, and it is no mod of the simulation). `--mods-folder <folder>` mounts more mod folders at `/mods`, as `--maps` does maps (`--mods` is the older file of mod uids).
+- The start of a run names the test and trial switches set in its environment, one log line (`MOHO64UI_*`,
+  `MOHO64_*`; none set: no line), so that a log says what a run really had.
 - Linux and Mac (2026-10-16, Chris: "download what you need"): the same program, its window,
   keys, mouse, pointer, sound and clipboard through the system's SDL3 (`apt install libsdl3-dev`,
   `brew install sdl3`; `app/window_sdl.cpp`, `sound/device_sdl.cpp`), its text from the game's own
@@ -112,7 +291,7 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   the beat's sounds are decided on the beats' thread too (what to play, which running sounds start, stop or follow
   their units: read from the simulation; the window's thread only plays them), its sync still goes to the scripts
   before the next beat begins (given while it ran, the scripts' handlers waited on it: 3.7 -> 66.9 ms a beat late;
-  `MOHO64UI_SYNC_AFTER=1` measures that order), and a beat may start up to a whole beat early (was 80 ms; the
+  measured with a switch that is gone since, docs/ui-switches.md), and a beat may start up to a whole beat early (was 80 ms; the
   picture keeps six beats).
   `MOHO64UI_SHOW_ONLY_DURING_BEATS=1`: frames during a beat
   only show the picture; `MOHO64UI_BEATS_HERE=1`: the beats on the main thread, as at first.
@@ -164,7 +343,7 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   has the focus. A search line near the top (`ui/data/lua/palette.lua`, of the game's own controls); typing filters,
   as it is typed, the console's commands and variables (`moho64ui_ConsoleNames()`: the original's 435 and ours, a
   variable's value beside it), every key action of the game's key map (the key it is bound to now beside it) and every
-  option of the Options dialog (its tab and value): the whole name, its beginning or a word's beginning first, then
+  option of the Options dialog (its tab, its section and value; a section's name finds its options): the whole name, its beginning or a word's beginning first, then
   the query's words at words' beginnings, anywhere, without separators, the words' first letters; of equal ones the
   key actions, the options, the console's names. At most 12 rows; Up / Down, Enter, Tab completes a console name,
   Escape or a click outside closes, its own key too (`keymap.cpp` KeyMapKeyDown lets that one key through its search
@@ -215,8 +394,12 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   and travel in the game's options as `RemasterDayStart`, `RemasterDayLength`, `RemasterWeather`.
   Unless chosen otherwise a game has the map's own light, as the original (Chris's choice). The
   weather is ONE choice, so kinds that exclude each other (rain and snow) cannot be had together.
-  The program's own looks are options of each player instead (Chris, 2026-10-15), in the Video
-  tab of the game's Options menu (`ui/data/hook/lua/options/options.lua`, a hook file):
+  The program's own looks are options of each player instead (Chris, 2026-10-15), in the
+  Remastered tab of the game's Options menu, after Video (`ui/data/hook/lua/options/options.lua`, a
+  hook file; since 2026-11-08 their own tab, in eight sections under the game's header rows, a
+  "Go to Section" drop-down first, the tab buttons narrowed for five by
+  `ui/data/hook/lua/ui/dialogs/options.lua`; Video is the game's own again with a "Show" button to
+  the tab; docs/ui-options-layout.md):
   Remastered Effects (on / the original's), Effects Quality (full, three quarters, half), Shell
   Tracers (on / the original's plain line), Rich Ground on Remastered Maps, Tracks in Snow. They
   send console commands (`remaster_effects`, `remaster_effects_quality`, `remaster_tracers`,
@@ -271,7 +454,12 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   Subtle by default, Full = the look of 2026-10-28), Unit Glow at Night (`remaster_unit_glow`, a slider 0..100,
   75 by default; 100 = the glow before the big test), Sharpen (`remaster_sharpen`, a slider, 50), Remastered
   Gateway (`remaster_gateway`), Ghost Look (`remaster_ghost_look`), Guide over Grass (`remaster_guide`), Cloak
-  Look (`remaster_cloak_look`) and Stealth Veil (`remaster_stealth_veil`).
+  Look (`remaster_cloak_look`) and Stealth Veil (`remaster_stealth_veil`). Haze & Mist (`remaster_haze_mist`, a slider
+  0..200, 100 = as made, 0 = clear air; the renderer's `World::hazeMist`, 2026-11-09): the clear weather's haze and
+  mist, a taste setting no preset level sets; the menu's flight follows it.
+  Effects Mirrored in Water (`remaster_water_mirror`, the renderer's `World::waterFxMirror`, 2026-11-10): the water
+  mirrors blasts, fire, beams, tracers, trails and shield shells; on from the Medium preset up, Off = none of them.
+  Warp-in in Faction Colours (`remaster_warpin_colours`, `World::warpInColours`): on from Low up, Off = the earlier warp-in.
   The Remastered Preset (`remaster_preset`; Chris, 2026-10-17) sets the new looks together, as the game's
   Fidelity Presets set its own: Off (the original game's look whole), Low, Medium, High, Ultra (Ray Tracing
   where the card can), Custom (by default: each as it is). Each look can still be changed after. The levels
@@ -299,11 +487,11 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   scene's samples, from the next picture made; `GetAntiAliasingOptions` gives 2 and 4), Level Of
   Detail (model detail 0.5 / 0.75 / 1), and Fidelity Presets sets them together as in the
   original. A player who has never chosen starts at the highest (the hook raises these items'
-  defaults); `LookSettings` keeps them, the picture follows. "Look" in the same tab
+  defaults); `LookSettings` keeps them, the picture follows. "Look" in the Remastered tab
   (`remaster_look`: Remastered / Original; Chris's rule that every new look is a player's option,
   the original's way included): the renderer's whole look at once (World::look: lighting, sky,
   water, ground shading, unit shaders, glow, the build look), from the next frame; the effects,
-  tracers, day, weather, map edge and rich ground keep their own options. "Graphics API" in the same tab
+  tracers, day, weather, map edge and rich ground keep their own options. "Graphics API" in that tab
   (`remaster_graphics_api`, Chris, 2026-10-15): Direct3D 12 by default, or Vulkan
   (WorldPicture::SetVulkan before Open; the game's picture, the menu's and its background), from
   the next map loaded. Bloom Render and Bloom Intensity (`ren_bloom`, `ren_BloomBlurKernelScale`)
@@ -330,17 +518,22 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   place (kept in the preferences as `Windows.Main.Previous.width` / `height`, the original's keys;
   1024x768 at first). The lobby's "Windowed mode" checkbox works through the same command.
   "Secondary Adapter" (`SC_SecondaryAdapter <windowed>`, 0x8d37c0, which FAF's options.lua sends
-  whenever the primary's choice changes; the list as the original's 0x8d26d0) lists only "Disabled":
-  the original's second head (a second full-screen window with FAF's multihead.lua second world
-  view, camera "CameraHead2") is not built, as it needs a second picture of the renderer's; with
-  `MOHO64UI_SECOND_HEAD=1` (tests) it lists the other screens, and a choice kept in the profile is
-  only logged at the start. Tests: `ui/tests/screens.lua` (the lists, no window;
+  whenever the primary's choice changes; the list as the original's 0x8d26d0) lists "Disabled" and,
+  where the renderer's second window can show it (its picture in a window, not `--gdi`), the other
+  screens (`MOHO64UI_SECOND_HEAD=1` forces the list, for tests). A screen chosen there opens the
+  original's second head at the next start, beside a full-screen primary: a second full-screen
+  window with FAF's multihead.lua world view of the camera "CameraHead2", drawn by the renderer's
+  second window (docs/ui-dualscreen.md; `MOHO64UI_SECOND_WINDOW=WxH` makes it a framed window for
+  tests). Tests: `ui/tests/dualhead.lua`, `ui/tests/screens.lua` (the lists, no window;
   `MOHO64UI_SCREENS=2560x1440@240,1920x1080@60` makes up screens) and `ui/tests/screens_window.lua`
   (a live window moved from screen to screen, then started on the one kept).
-  Map Edge (`RemasterMapEdge`): "No Machinery" (the land and sea go on past the map's edge,
-  greyed out where units cannot go, no haze; the default, Chris's choice of 2026-10-14) or
-  "Machinery" (the original's frame of machinery round the map). `--map-edge frame|beyond` is
-  the same for a game given with `--session`.
+  Map Edge (`RemasterMapEdge`): "No Machinery" (`beyond`: the land goes on past the map's edge,
+  greyed out where units cannot go, no haze; the default, Chris's choice of 2026-10-14; since
+  2026-11-10 it is the land sculpted for the map on maps that bring one, today Seton's Clutch
+  Remastered, `World::mapSurround`, and the map laid out again mirrored on the others),
+  "Machinery" (`frame`: the original's frame of machinery round the map) or "Mirrored Map"
+  (`mirror`: the map laid out again mirrored on every map, the look before 2026-11-10).
+  `--map-edge frame|beyond|mirror` is the same for a game given with `--session`.
 - `--day-weather`, `--day <hour>`, `--day-length <seconds>` (0: the hour stands), `--weather
   <kind>` (changing, cold, dry, none, clear, cloudy, overcast, rain, storm, fog, snow),
   `--no-weather`: the same for a game whose configuration does not say (a recorded one given with
@@ -521,7 +714,8 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   and `uimain.StartFrontEndUI()` run without script errors, also with mods' hooks active.
 - Step 2, first part: the control tree exists without drawing. Frame, Group, Bitmap, Text, Border,
   ItemList, Scrollbar, Edit and Histogram are built as far as scripts can see them (state, layout,
-  callbacks that need no input). Movie: see "Movies" below. Mesh and the map preview are plain controls (they
+  callbacks that need no input). (Since then ItemList, Scrollbar and Edit draw and take input. The Histogram still
+  draws nothing: no script of the game as FAF ships it makes one, so its drawing was never read; 2026-11-12.) Movie: see "Movies" below. Mesh and the map preview are plain controls (they
   lay out; their own methods are still stubs). The main menu script builds
   its whole screen: 67 controls (logo, borders, the eight menu buttons with their labels) with
   rectangles from the real texture sizes; controls that ask for frame updates get `OnFrame`. Without
@@ -559,7 +753,8 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   parts that do not depend on the player's settings, 1.6 over the whole lobby screen. That
   confirms how combo boxes, sliders, tabs, scrollbars and the edit field draw. The item list's
   drawing is now read from the original (the highlighted row's band is the font's height, one
-  pixel less than the row).
+  pixel less than the row). (Since 2026-11-08 the options dialog's tab bar differs by design: five
+  tabs of 145 instead of four of 178, our Remastered tab.)
 - Mouse input (`maui/input.*`): an event goes to the control holding the input capture, or to the
   control under the cursor (highest Depth among those not hidden, with hit testing on, containing
   the point), as the original's event table through the script's `HandleEvent`, and up to the
@@ -857,7 +1052,13 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   window plays through Windows' sound session (WASAPI, shared mode: the system asks for sound
   every hundredth of a second and about two such pieces are under way at most); `--no-sound`
   leaves the device closed, and runs without a window mix only when a test asks
-  (`ui/tests/sound.lua`). Checked without ears: the mixer's output equals the game's sound data
+  (`ui/tests/sound.lua`). The session follows Windows' default output (ours): when its device is
+  taken away (a headset pulled) or another becomes the default, the default output is opened anew;
+  while there is none it is tried again every second, and the mixer runs on by the clock, as it
+  does in a live window with `--no-sound` or with no device to be had, so sounds end when they
+  would and scripts that wait for them go on (`ui/tests/sound_device.lua`: the loss is made up by
+  the host, `SetDeviceTestLoss`; a real headset pulled and a changed default are NOT tested; the
+  old wave output and SDL's device do not come back by this). Checked without ears: the mixer's output equals the game's sound data
   resampled, to one step of 32,767; and with `MOHO64UI_SOUND_CAPTURE=<file>` set, what the
   system's output plays is recorded beside the run, to be searched for holes and jumps (the
   first device, the old wave output with small buffers, had 187 holes of silence in 7.5 s,
@@ -980,7 +1181,9 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   first picture (false for a missing or broken file, or with /nomovie); Play runs it by real time
   (the interface's frame steps), Stop pauses where it is (OnStopped on the next step) and Play runs on
   from there; at the end OnFinished, or a silent restart when it loops; Play without a movie calls
-  OnFinished on the next step. Drawn stretched over the control while it plays, in its alpha (a stopped
+  OnFinished on the next step. The frame steps are switched off before OnFinished / OnStopped run
+  (0x79f1e7, 0x79f226, 0x79f281), so a handler that plays the movie again keeps them (a film looped
+  or chained by its own handler). Drawn stretched over the control while it plays, in its alpha (a stopped
   one keeps its paused picture, a finished one is not drawn). GetNumFrames from the Sofdec header
   (its first private-stream-2 packet: the frames at +0xae). The game's movies carry no sound: the
   scripts play cues beside them (/lua/maui/movie.lua: PlaySound / PlayVoice, prepared, then started
@@ -1039,7 +1242,18 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   rectangle as its clip, so nothing tests the quad for being empty, and the interface's pass draws
   without culling): FAF's score graph lays the shares' bands behind its lines out so. The host's
   test function `moho64ui_PixelAt(x, y)` draws the head and gives a pixel's colour
-  (`ui/tests/controls.lua`).
+  (`ui/tests/controls.lua`). `ShareTextures` (FA exe 0x77fcf0) takes the other bitmap's textures and
+  with them BitmapWidth and BitmapHeight (the first texture's size; a solid colour's is 2 x 2), not
+  its frame pattern: a bitmap that had none draws nothing until a script gives it one, as the
+  original's (`ui/tests/bitmap.lua`).
+- A control destroyed earlier in the frame is still there until the frame's end, and scripts may go
+  on using it as in the original (FA exe 0x786ef0, 0x7867b0, 0x786ad0, 0x79cc10; nothing there tests
+  "dead" but drawing and the frame steps): destroyed again (`OnDestroy` again), made a parent (the
+  late child is deleted with it at the frame's end, with no `OnDestroy`, as the original's
+  destructor 0x786d00 does), moved by `SetParent` (a destroyed control moved under another parent
+  leaves the dead list and stays; one moved under a destroyed parent goes with it), given the
+  keyboard focus or the input capture (nobody has them once it is deleted: the original's weak
+  pointers). No pointer to a deleted control is left behind (`ui/tests/dead_controls.lua`).
 - Hit testing by a picture's transparency and the render passes, as the original's (FA exe, read
   2026-10-19; `ui/tests/hittest_passes.lua`, the front end and a game). A bitmap with
   `UseAlphaHitTest(true)` is hit only where its texture's pixel at the mouse (in the control's own
@@ -1186,7 +1400,14 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   one gives white and a line in the log, where the original raises "Unknown color".
 - `SetFocusArmy(n)` (0x842ee0; the replay's army list, NoteGameOver's -1): checked as the original's
   (ValidateFocusArmyRequest 0x896670, with FAF's stricter rule): free in a replay, with cheats, for
-  one's own army or once the game is over; else refused. The engine applies it at its next Sync
+  one's own army or once the game is over; and where observing is allowed (`SessionIsObservingAllowed`
+  0x8980c0: a replay, else the BOOLEAN of the scenario's `Options.AllowObservers`, which FAF's lobby
+  sets in every single-player game) once the player's command source commands no army; else refused.
+  That last case is watching on after a defeat (Chris, 2026-11-09: "do what the original does"): FAF's
+  sim takes a defeated player's source off every army (`ToObserver`, unless an allied human still
+  plays), nothing changes the view by itself (the engine's answer to ui 58, read in the exe), and a
+  click on a name in the score list, or `SetFocusArmy(-1)`, then shows that army, or all of them;
+  ui/tests/watch_defeat.lua (three armies, each for itself). The engine applies it at its next Sync
   (Sim::RequestFocusArmy, engine request 29: the sim's focus first, then the scripts'
   NoteFocusArmyChanged); the interface takes it from that beat's copy: the selection emptied,
   GetFocusArmy / IsObserver, the picture's focus (its fog; none for an observer) and allies.
@@ -1388,11 +1609,17 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   gets exactly one frame before the game, so its scripts run in every test
   (`ui/tests/loading.lua`: WorldIsLoading from the launch call, SetupUI and StartGameUI in the front
   end's state the frame after, the pointer hidden by FAF's StartLoadingDialog).
-- 494 of the 531 engine functions are built (2026-10-16; about 100 of them, the world view's, the
-  cameras' and the units', as a first version); the other 37 are logged stubs, most of them with no
-  caller in the game's scripts (multiplayer's, the path debugger, saving games, a few math and
-  world-mesh functions). (`--list-bindings` counts them; run it with `--session` so that the in-game
-  ones and those the script core adds with a game's blueprints are registered.)
+- 507 of the 531 engine functions are built (counted 2026-11-11 in a running game by the lab's
+  `suite/bindings_count.sh`, a job of the suite: a function that was built and is a stub again is red; it was 494 on
+  2026-10-16). The other 24 are logged stubs: `AITarget`, `AddBlinkyBox`, `CMauiMesh:SetMesh` / `SetOrientation`,
+  the path debugger's two, `CPrefetchSet:Reset` / `Update`, `PrefetchSession`, four `CUIWorldMesh:GetInterpolated*`,
+  `CUIWorldView:GetScreenPos`, `CreateUnitAtMouse`, `EngineStartFrontEndUI`, `EngineStartSplashScreens`,
+  `GetResourceSharing`, `InternalSaveGame`, `LaunchGPGNet`, `PointVector`, `RenderOverlayIntel`,
+  `RenderOverlayMilitary`, `UserUnit:GetFootPrintSize`. Of these FAF's own interface scripts call only the prefetch
+  functions (a hint to load ahead: nothing is lost), the splash screen's and `InternalSaveGame` (saved games: not
+  built; Chris, 2026-11-09: by the replay route, after the factions); the lab's `suite/stub_report.py` lists the
+  callers. (`--list-bindings` counts them; run it with `--session` so that the in-game ones and those the script
+  core adds with a game's blueprints are registered.)
 
 ## Asking the engine track
 

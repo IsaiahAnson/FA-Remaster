@@ -82,7 +82,7 @@ def first_divergence(run, live):
     return None
 
 
-BUILD_LINE = re.compile(r'moho64: build (\S+)')
+BUILD_LINE = re.compile(r'moho64: build ([^\s,]+)')  # (core/build_stamp.h: "<commit>[+changes], built ..., x86-64-v2")
 
 
 def exe_commit(log_text=''):

@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <strings.h>
+#include <unordered_map>
 
 #include "core/log.h"
 #include "core/trace.h"
@@ -161,6 +162,11 @@ void SetPosition(EffectEvent& ev, const Entity* e, int bone) {
   ev.position[0] = p.x;
   ev.position[1] = p.y;
   ev.position[2] = p.z;
+  ev.hasOrientation = true;
+  ev.orientation[0] = q.x;
+  ev.orientation[1] = q.y;
+  ev.orientation[2] = q.z;
+  ev.orientation[3] = q.w;
 }
 void SetPosition2(EffectEvent& ev, const Entity* e, int bone) {  // a beam's other end
   Vec3 p;
@@ -255,6 +261,10 @@ struct ThingLists {
   std::vector<EngineThing*> ending;                // its destroyed list (+0x10)
   std::map<std::pair<uint32_t, uint64_t>, EngineThing*> decals;  // the decal buffer's expiry queue (+0xcc0)
   std::vector<EngineThing*> manips;                // manipulators with a unit
+  // the same by their entity's handle (EffectsEndOfBeat: only the purged entities' manipulators are looked at), and
+  // the creation number up to which the manipulators were last looked at
+  std::unordered_map<uint32_t, std::vector<EngineThing*>> manipsByEntity;
+  uint64_t manipsSeenSeq = 0;
   std::vector<EngineThing*> freed;                 // unbound this beat: deleted at its end
   uint64_t nextSeq = 0;
   // FindEffect's answers by the name's text, the last one per slot (l_Factory: the blueprints never change in a
@@ -290,10 +300,57 @@ void FreeThing(Sim& sim, ThingLists& tl, EngineThing* t) {
   tl.freed.push_back(t);
 }
 
+// Moho::ENTSCR_ResolveBoneIndex 0x692580 (read), as the effect functions call it with "nil allowed" (al = 1 at each
+// call: CreateAttachedEmitter 0x67035c, CreateEmitterAtBone 0x670e0c, CreateBeamEmitterOnEntity 0x65688d,
+// CreateBeamEntityToEntity 0x656a15 / 0x656a7d, AttachBeamEntityToEntity 0x656d65 / 0x656dcd, CreateBeamToEntityBone
+// 0x6709ef / 0x670a57, CreateAttachedBeam 0x670738, CreateTrail 0x67053c, CreateSplatOnBone 0x66f35f,
+// CreateLightParticle 0x66fb83, CreateLightParticleIntel 0x66ff44, AttachBeamToEntity 0x6570d7), after the entity and
+// before the army and the blueprint: a number (lua type 3) truncated (0xa89cc0) must lie in [-2, bone count)
+// (0x6925dd..0x6925f6, else the error at 0x69260b, 0xe28ba0); a string is looked up by name (Entity::ResolveBoneIndex
+// 0x678cc0) and one the entity does not have is the error 'Invalid bone name "%s".' (0x692667, 0xe28bec); nil is -1;
+// anything else 'Invalid bone identifier; must be a string, integer, or nil' (0x6926aa, 0xe27dbc). (BoneOf below keeps
+// the host's copy free of errors; this is the script's side.) Only a unit is held to it here: its skeleton is the
+// original's; another entity's (a shell's, a prop's) is not known to be. Seen: m_cybnav1 (weapons range) 5076,
+// Antares' gmrs402: FAF's Unit.OnStopBeingBuilt -> CreateIdleEffects -> CreateAttachedEmitter(self, 'URS0202', ...)
+// (unit.lua 2399 / 3773): the original's log has 'Invalid bone name "URS0202".' there, so IntelComponent.
+// OnStopBeingBuilt (unit.lua 2402) never runs and the ship's cloak and stealth fields stay off; ours went on, turned
+// its cloak field on, and the target army (no fog: everything in sight but what a cloak field hides) lost its blip
+// of the ship: the new launcher beside it found no target at 5097 (probe P2: the original's GetBlipsInRange list
+// [0x10]) and the streams parted there.
+void CheckScriptBone(lua_State* L, const Entity* e, int arg) {
+  if (!e || e->kind != Entity::Kind::Unit || !e->skeleton) return;
+  const int t = lua_type(L, arg);
+  if (t == LUA_TNUMBER) {
+    const int b = static_cast<int>(lua_tonumber(L, arg));
+    const int n = e->skeleton->Count();
+    if (b < -2 || b >= n)
+      luaL_error(L, "Invalid bone index of %d; must be bettern %d (inclusive) and %d (exclusive)", b, -2, n);
+  } else if (lua_isstring(L, arg)) {
+    const char* name = lua_tostring(L, arg);
+    if (e->skeleton->Find(name) < 0) luaL_error(L, "Invalid bone name \"%s\".", name);
+  } else if (t != LUA_TNIL && t != LUA_TNONE) {
+    luaL_error(L, "Invalid bone identifier; must be a string, integer, or nil");
+  }
+}
+// The entity / bone pairs of a factory's arguments, checked in order ('e' 'b', then 'E' 'B')
+void CheckScriptBones(lua_State* L, const char* args) {
+  if (!args) return;
+  const Entity* e1 = nullptr;
+  const Entity* e2 = nullptr;
+  int arg = 1;
+  for (const char* c = args; *c; ++c, ++arg) {
+    if (*c == 'e') e1 = ToObject<Entity>(L, arg);
+    else if (*c == 'E') e2 = ToObject<Entity>(L, arg);
+    else if (*c == 'b') CheckScriptBone(L, e1, arg);
+    else if (*c == 'B') CheckScriptBone(L, e2, arg);
+  }
+}
+
 int l_Factory(lua_State* L) {
   const Factory& f = kFactories[static_cast<size_t>(lua_tonumber(L, lua_upvalueindex(1)))];
   Sim* sim = Sim::From(L);
   ThingLists& tl = Lists(*sim);
+  CheckScriptBones(L, f.args);
   // The blueprint first: without it the original makes nothing. An emitter's or trail's manager Create* logs a warning
   // and returns null, and the function returns no value, nil (CreateEmitterAtEntity 0x65e731 / cfunc 0x66f860; the
   // other emitters 0x65e2ac, 0x65e416, 0x65e5a6, 0x65e8c6; CreateTrail 0x672176). A beam function raises "Unknown
@@ -369,6 +426,7 @@ int l_Factory(lua_State* L) {
     if (Entity* e = ToObject<Entity>(L, 1)) {
       t->entity = EntityRef(e);
       tl.manips.push_back(t.get());
+      tl.manipsByEntity[t->entity].push_back(t.get());
     }
   }
   // An effect or decal whose caller drops it (a call made as a statement, e.g. FAF's tread marks, CreateSplatOnBone
@@ -387,6 +445,14 @@ int l_Factory(lua_State* L) {
   return dropped ? 0 : 1;
 }
 int l_LightParticle(lua_State* L) {
+  // cfunc_CreateLightParticleL 0x66fae0 (and the Intel one 0x66fea0) takes its entity with SCR_FromLua_Entity 0x5a8020
+  // (0x66fb55) before anything else: "Expected a game object", "Game object has been destroyed" (0xe098a0, 0x5a805b)
+  // or the wrong class are script errors. Seen (weapons range, m_aeoland1, the cases' ends): ADFTractorClaw's
+  // TractorThread is a bare ForkThread that outlives the destroyed shooter; once its target is gone too it calls
+  // CreateLightParticle(unit, ...) (adftractorclaw.lua 244): the original logs the error there (380, 602, 823 ...,
+  // 19 in the scene) and the thread ends; ours made the flash of a destroyed unit and went on.
+  (void)CheckObject<Entity>(L, 1);
+  CheckScriptBones(L, "eb");  // (ENTSCR_ResolveBoneIndex 0x66fb83 / 0x66ff44)
   if (Collecting(L)) RecordCreate(L, lua_toboolean(L, lua_upvalueindex(1)) ? kLightParticleIntel : kLightParticle);
   return 0;
 }
@@ -394,6 +460,7 @@ int l_LightParticle(lua_State* L) {
 int l_AttachBeamToEntity(lua_State* L) {
   auto* t = dynamic_cast<EngineThing*>(GetObject(L, 1));
   Entity* e = ToObject<Entity>(L, 2);
+  CheckScriptBone(L, e, 3);  // (ENTSCR_ResolveBoneIndex 0x6570d7)
   if (t && t->effectId && Collecting(L)) {
     EffectEvent& ev = RecordCall(L, t->effectId, "AttachBeamToEntity");
     ev.bone = BoneOf(L, e, 3);
@@ -814,16 +881,65 @@ void EffectsTick(Sim& sim) {
 // - then Sim::Sync's EntityDb::Purge deletes the destroyed entities, and with a unit its actor's manipulators
 //   (~Unit 0x6a714c -> ~CAniActor 0x63a930).
 // The deleted objects' Lua tables lose their object (IsDestroyed true) as each is deleted.
+// The manipulators whose entity is gone are found without asking every one (in 50k: 0.7 ms a beat, a FindEntity and
+// the object's line for each). A manipulator is made only on an entity a script holds (ToObject: registered, its Lua
+// object bound), and FindEntity of a handle turns null in one place only, the destroy drain
+// (Sim::ProcessDestroyQueue, which lists the handle: Sim::TakePurgedHandles); handles are never given twice. So of the
+// manipulators the last walk left (their entity found then), the ones whose entity is gone now are exactly those of
+// the handles purged since; the ones made since are asked themselves. They are freed in creation order (seq), the
+// order of tl.manips, as the walk of every one did. MOHO64_FXMANIP_CHECK=1 makes the old walk as well and stops on a
+// difference.
+static bool FxManipCheck() {
+  static const bool on = getenv("MOHO64_FXMANIP_CHECK") && strcmp(getenv("MOHO64_FXMANIP_CHECK"), "0");
+  return on;
+}
+static uint64_t g_fxManipChecks = 0, g_fxManipFreed = 0;
+struct FxManipCheckReport {
+  ~FxManipCheckReport() {
+    if (FxManipCheck())
+      fprintf(stderr, "moho64 MOHO64_FXMANIP_CHECK: %llu ends of beat compared with the walk of every manipulator: all equal (%llu manipulators freed by it)\n",
+              static_cast<unsigned long long>(g_fxManipChecks), static_cast<unsigned long long>(g_fxManipFreed));
+  }
+} g_fxManipCheckReport;
+
 void EffectsEndOfBeat(Sim& sim) {
   MOHO_ZONE("effects: end of beat");
+  std::vector<uint32_t> purged = sim.TakePurgedHandles();
   if (!sim.effectsState) return;
   ThingLists& tl = Lists(sim);
   for (size_t i = 0; i < tl.ending.size(); ++i) FreeThing(sim, tl, tl.ending[i]);
   tl.ending.clear();
   const uint32_t now = sim.tick();
   while (!tl.decals.empty() && tl.decals.begin()->first.first <= now) FreeThing(sim, tl, tl.decals.begin()->second);
-  for (EngineThing* t : tl.manips)
-    if (!t->freed && !sim.FindEntity(t->entity)) FreeThing(sim, tl, t);
+  {
+    std::vector<EngineThing*> gone;
+    for (uint32_t h : purged) {
+      auto it = tl.manipsByEntity.find(h);
+      if (it == tl.manipsByEntity.end()) continue;
+      for (EngineThing* t : it->second)
+        if (!t->freed && !sim.FindEntity(t->entity)) gone.push_back(t);
+    }
+    for (auto it = tl.manips.rbegin(); it != tl.manips.rend() && (*it)->seq > tl.manipsSeenSeq; ++it)
+      if (!(*it)->freed && !sim.FindEntity((*it)->entity)) gone.push_back(*it);
+    std::sort(gone.begin(), gone.end(), [](const EngineThing* a, const EngineThing* b) { return a->seq < b->seq; });
+    gone.erase(std::unique(gone.begin(), gone.end()), gone.end());
+    tl.manipsSeenSeq = tl.nextSeq;
+    if (FxManipCheck()) {
+      std::vector<EngineThing*> ref;
+      for (EngineThing* t : tl.manips)
+        if (!t->freed && !sim.FindEntity(t->entity)) ref.push_back(t);
+      if (ref != gone) {
+        Logf(LogLevel::Error, "moho64 MOHO64_FXMANIP_CHECK: %zu manipulators found gone, the walk finds %zu (beat %u)",
+             gone.size(), ref.size(), now);
+        fprintf(stderr, "moho64 MOHO64_FXMANIP_CHECK: %zu manipulators found gone, the walk finds %zu (beat %u)\n",
+                gone.size(), ref.size(), now);
+        abort();
+      }
+      ++g_fxManipChecks;
+      g_fxManipFreed += gone.size();
+    }
+    for (EngineThing* t : gone) FreeThing(sim, tl, t);
+  }
   if (tl.freed.empty()) return;
   bool effects = false, manips = false;
   for (EngineThing* t : tl.freed) {
@@ -832,7 +948,17 @@ void EffectsEndOfBeat(Sim& sim) {
   }
   auto gone = [](const EngineThing* t) { return t->freed; };
   if (effects) tl.effects.erase(std::remove_if(tl.effects.begin(), tl.effects.end(), gone), tl.effects.end());
-  if (manips) tl.manips.erase(std::remove_if(tl.manips.begin(), tl.manips.end(), gone), tl.manips.end());
+  if (manips) {
+    tl.manips.erase(std::remove_if(tl.manips.begin(), tl.manips.end(), gone), tl.manips.end());
+    for (EngineThing* t : tl.freed) {
+      if (!t->entity || t->fx != FxKind::None) continue;
+      auto it = tl.manipsByEntity.find(t->entity);
+      if (it == tl.manipsByEntity.end()) continue;
+      auto& v = it->second;
+      v.erase(std::remove(v.begin(), v.end(), t), v.end());
+      if (v.empty()) tl.manipsByEntity.erase(it);
+    }
+  }
   for (EngineThing* t : tl.freed) tl.things.erase(t->self);
   tl.freed.clear();
 }

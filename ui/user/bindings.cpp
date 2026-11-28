@@ -185,10 +185,12 @@ std::map<std::string, BindingCost>& BindingCosts() {
   static std::map<std::string, BindingCost> costs;  // (a map: the records stay where they are)
   return costs;
 }
-bool Profiling() {  // (MOHO64UI_BEAT_LOG too: its waits are logged with the function that waited; MOHO64UI_LONG_FRAMES: a
-                    // long frame names the functions that ran long in it)
+bool Profiling() {  // (MOHO64UI_BEAT_LOG too: its waits are logged with the function that waited; MOHO64UI_LONG_FRAMES set
+                    // to a threshold, or a live window with it unset: a long frame names the functions that ran long in
+                    // it. The cost was measured before the window's default took it on, 2026-11-27: user_state.h,
+                    // LongFrameDetail)
   static const bool on = std::getenv("MOHO64UI_BINDING_PROFILE") != nullptr || std::getenv("MOHO64UI_BEAT_LOG") != nullptr ||
-                         std::getenv("MOHO64UI_LONG_FRAMES") != nullptr;
+                         LongFrameDetail();
   return on;
 }
 int TimedBinding(lua_State* L) {

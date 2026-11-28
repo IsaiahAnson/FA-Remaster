@@ -17,6 +17,7 @@
 #include "sim/sim_view.h"
 #include "sim/units.h"  // [byunit] (a shell's launcher)
 #include "sim/terrain.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -436,6 +437,8 @@ void SimFrames::Beat(const moho::Sim& sim) {
     f.bone2 = v.bone2;
     std::memcpy(f.position, v.position, sizeof f.position);
     f.hasPosition2 = v.hasPosition2;
+    f.hasOrientation = v.hasOrientation;  // [fxturn]
+    std::memcpy(f.orientation, v.orientation, sizeof f.orientation);
     std::memcpy(f.position2, v.position2, sizeof f.position2);
     f.numbers = std::move(v.numbers);
     f.text = std::move(v.text);
@@ -594,7 +597,6 @@ void SimFrames::Beat(const moho::Sim& sim) {
       sightNew_ = true;
       sightJobNew_ = false;  // [sightoff]
       sightWasOn_ = false;
-      sightBeat_ = 0;
     }
   }
   for (const moho::UnitView& v : e.views) {
@@ -609,6 +611,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     u.maxHealth = v.maxHealth;
     u.fractionComplete = v.fractionComplete;
     u.dead = v.dead;
+    u.layer = static_cast<uint32_t>(v.layer);  // (the same bits: a dying aircraft's or ship's debris, a submerged hull's wear)
     u.beingBuilt = v.beingBuilt;
     u.workProgress = v.workProgress;
     u.paused = v.paused;
@@ -692,11 +695,21 @@ void SimFrames::Beat(const moho::Sim& sim) {
     std::memcpy(p.position, v.position, sizeof p.position);
     std::memcpy(p.orientation, v.orientation, sizeof p.orientation);
     std::memcpy(p.velocity, v.velocity, sizeof p.velocity);
+    std::memcpy(p.previous, v.previous, sizeof p.previous);  // [shellstart]
+    p.hasPrevious = v.stepped;
     // its age: since it was first seen here
     auto since = shellSince_.find(v.id);
     const uint32_t first = since != shellSince_.end() ? since->second : sim.tick();
     shellSinceNext_[v.id] = first;
     p.age = static_cast<float>(sim.tick() - first) * 0.1f;
+    if (since == shellSince_.end() && getenv("MOHO64_DEBUG_SHELLSTART")) {  // (checks: where a shell is when it is first listed)
+      const auto f = firedBy.find(v.id);
+      const float speed = std::sqrt(v.velocity[0] * v.velocity[0] + v.velocity[1] * v.velocity[1] + v.velocity[2] * v.velocity[2]);
+      if (f != firedBy.end() && f->second) {
+        const float dx = v.position[0] - f->second->position.x, dy = v.position[1] - f->second->position.y, dz = v.position[2] - f->second->position.z;
+        printf("render: shell start: beat %u: %s first listed %.2f from its launcher's place (%.2f level), speed %.1f (%.2f a beat)\n", sim.tick(), v.blueprint.c_str(), std::sqrt(dx * dx + dy * dy + dz * dz), std::sqrt(dx * dx + dz * dz), speed, speed * 0.1f);
+      }
+    }
     {  // [byunit]
       uint32_t by = 0;
       if (auto known = shellBy_.find(v.id); known != shellBy_.end()) by = known->second;
@@ -746,8 +759,41 @@ void SimFrames::Beat(const moho::Sim& sim) {
     e.props.insert(e.props.begin(), std::make_move_iterator(e.heldProps.begin()), std::make_move_iterator(e.heldProps.end()));
     e.heldProps.clear();
   }
+  // [wrecksseen] which armies have seen each wreck, as the engine keeps it (moho::PropsSeen, render REQUESTS 77; empty
+  // while Sim::collectPropsSeen is not set, and without fog of war): every wreck has an entry in the beat of its
+  // making, with the armies that see it then (none: 0), and one more each beat its set grows, with its whole set. A
+  // prop made with no entry is no wreck: seen by everyone, as FramePropEvent::seenBy is at first.
+  std::vector<moho::PropSeenView> seenList;
+  moho::PropsSeen(const_cast<moho::Sim&>(sim), &seenList);
+  std::unordered_map<uint32_t, uint32_t> seenOf;
+  seenOf.reserve(seenList.size());
+  for (const moho::PropSeenView& v : seenList) seenOf[v.id] = v.armies;
+  const bool wrecksTold = getenv("MOHO64_DEBUG_WRECKS") != nullptr;  // (checks)
+  // [wreckpose] the poses TryCopyPose handed out in this beat (a unit's wreck, made in this beat: the pose its unit died
+  // in; empty while Sim::collectCopiedPoses is not set), each to go with its prop's making below
+  std::vector<moho::CopiedPose> copied;
+  moho::CopiedPoses(const_cast<moho::Sim&>(sim), &copied);
+  std::unordered_map<uint32_t, size_t> copiedOf;
+  for (size_t i = 0; i < copied.size(); ++i) copiedOf[copied[i].entityId] = i;  // (the last one given, should there be two)
+  auto givePose = [](FramePropEvent* f, const moho::CopiedPose& c) {
+    f->posed = true;
+    f->poseOwnPlace = c.withUnitTransform;
+    std::memcpy(f->posePosition, c.position, sizeof f->posePosition);
+    std::memcpy(f->poseOrientation, c.orientation, sizeof f->poseOrientation);
+    f->pose.clear();
+    f->pose.reserve(c.bones.size());
+    for (const moho::BonePose& b : c.bones) {
+      if (b.bone < 0) continue;
+      FrameBone bone;
+      bone.bone = static_cast<uint32_t>(b.bone);
+      std::memcpy(bone.position, b.position, sizeof bone.position);
+      std::memcpy(bone.orientation, b.orientation, sizeof bone.orientation);
+      f->pose.push_back(bone);
+    }
+    std::sort(f->pose.begin(), f->pose.end(), [](const FrameBone& a, const FrameBone& b) { return a.bone < b.bone; });
+  };
   std::vector<FramePropEvent> propEvents;
-  propEvents.reserve(e.props.size());
+  propEvents.reserve(e.props.size() + seenList.size());
   for (moho::PropEvent& v : e.props) {
     FramePropEvent f;
     f.kind = v.kind == moho::PropEvent::Create ? FramePropEvent::Create : v.kind == moho::PropEvent::Change ? FramePropEvent::Change : FramePropEvent::Destroy;
@@ -759,7 +805,61 @@ void SimFrames::Beat(const moho::Sim& sim) {
     std::memcpy(f.position, v.position, sizeof f.position);
     std::memcpy(f.orientation, v.orientation, sizeof f.orientation);
     for (int k = 0; k < 3; ++k) f.scale[k] = v.scale[k] * v.drawScale;
+    // [wrecksseen] (a wreck's making: who sees it in this beat)
+    if (f.mapIndex < 0 && f.kind == FramePropEvent::Create) {
+      if (auto seen = seenOf.find(f.id); seen != seenOf.end()) {
+        f.seenBy = seen->second;
+        seenOf.erase(seen);
+        if (wrecksTold) printf("render: wrecks: beat %u: %u made at %.0f, %.0f (%s), seen by armies %#x\n", sim.tick(), f.id, f.position[0], f.position[2], f.blueprint.c_str(), f.seenBy);
+      }
+    }
+    // [wreckpose] (made in this beat and given its pose in it)
+    if (f.mapIndex < 0 && f.kind == FramePropEvent::Create) {
+      if (auto given = copiedOf.find(f.id); given != copiedOf.end()) {
+        givePose(&f, copied[given->second]);
+        if (wrecksTold) {
+          const float dx = f.posePosition[0] - f.position[0], dy = f.posePosition[1] - f.position[1], dz = f.posePosition[2] - f.position[2];
+          float dot = 0;
+          for (int k = 0; k < 4; ++k) dot += f.poseOrientation[k] * f.orientation[k];
+          printf("render: wrecks: beat %u: %u at %.0f, %.0f keeps its unit %u's pose, %zu bones away from rest%s (%.2f from the prop's own place, turned %.1f degrees from it)\n",
+                 sim.tick(), f.id, f.position[0], f.position[2], copied[given->second].unitId, f.pose.size(), f.poseOwnPlace ? ", at the unit's place" : "", std::sqrt(dx * dx + dy * dy + dz * dz),
+                 2 * std::acos(std::min(1.0f, std::fabs(dot))) * 57.29578f);
+        }
+        copiedOf.erase(given);
+      }
+    }
     propEvents.push_back(std::move(f));
+  }
+  // [wreckpose] (a pose given to something made in an earlier beat, or whose making is not in this beat's list: told on
+  // its own, by its numbers: the same list in every run)
+  if (!copiedOf.empty()) {
+    const size_t before = propEvents.size();
+    for (const auto& [id, at] : copiedOf) {
+      FramePropEvent posed;
+      posed.kind = FramePropEvent::Pose;
+      posed.tick = sim.tick();
+      posed.id = id;
+      givePose(&posed, copied[at]);
+      propEvents.push_back(std::move(posed));
+    }
+    std::sort(propEvents.begin() + static_cast<std::ptrdiff_t>(before), propEvents.end(),
+              [](const FramePropEvent& a, const FramePropEvent& b) { return a.id < b.id; });
+  }
+  // [wrecksseen] the wrecks made earlier that more armies have seen in this beat (by their numbers: the same list in
+  // every run)
+  if (!seenOf.empty()) {
+    const size_t before = propEvents.size();
+    for (const auto& [id, armies] : seenOf) {
+      FramePropEvent seen;
+      seen.kind = FramePropEvent::Seen;
+      seen.tick = sim.tick();
+      seen.id = id;
+      seen.seenBy = armies;
+      if (wrecksTold) printf("render: wrecks: beat %u: %u now seen by armies %#x\n", sim.tick(), id, armies);
+      propEvents.push_back(std::move(seen));
+    }
+    std::sort(propEvents.begin() + static_cast<std::ptrdiff_t>(before), propEvents.end(),
+              [](const FramePropEvent& a, const FramePropEvent& b) { return a.id < b.id; });
   }
   lap(kPropsEffects);
   beat.beams.reserve(e.beams.size());
@@ -769,6 +869,10 @@ void SimFrames::Beat(const moho::Sim& sim) {
     b.army = v.army > 0 ? static_cast<uint32_t>(v.army - 1) : 0xff;
     std::memcpy(b.start, v.start, sizeof b.start);
     std::memcpy(b.end, v.end, sizeof b.end);
+    // [fogbeam] seen while its unit is (Monkeylord's laser, a Colossus's beam: drawn in the fog with their units hidden)
+    if (focus > 0)
+      b.seen = v.unit != 0xffffffffu && v.unit != 0 ? (moho::ReconOf(sim, focus, v.unit) & moho::kReconSeenNow) != 0
+                                                    : (moho::ReconAt(sim, focus, v.start) & moho::kReconSeenNow) != 0;
     beat.beams.push_back(b);
   }
   lap(kProjectiles);
@@ -841,7 +945,7 @@ void SimFrames::Beat(const moho::Sim& sim) {
     const uint64_t parts[] = {hu.h, hb.h, hp.h, hm.h, hn.h, hv.h, hc.h, hr.h, hg.h, sightHash.h};
     all.U(beat.tick);
     all.Bytes(parts, sizeof parts);
-    std::fprintf(fpFile, "%u %016llx units %zu %016llx bones %zu %016llx shots %zu+%zu %016llx entities %zu %016llx names %016llx effects %016llx combat %016llx props %016llx ground %016llx sight %016llx\n",
+    fprintf(fpFile, "%u %016llx units %zu %016llx bones %zu %016llx shots %zu+%zu %016llx entities %zu %016llx names %016llx effects %016llx combat %016llx props %016llx ground %016llx sight %016llx\n",
                  beat.tick, static_cast<unsigned long long>(all.h), beat.units.size(), static_cast<unsigned long long>(hu.h),
                  beat.bones.size(), static_cast<unsigned long long>(hb.h), beat.projectiles.size(), beat.beams.size(),
                  static_cast<unsigned long long>(hp.h), beat.entities.size(), static_cast<unsigned long long>(hm.h),
@@ -880,19 +984,37 @@ void SimFrames::Beat(const moho::Sim& sim) {
     }
     // (a change of a prop that has one waiting, not yet taken, takes its place: a fallen tree sinks a
     // little every beat, and whoever draws only now and then needs where it is, not where it was)
+    // [propqueue] ... its place in what is told, not in the list: the newer change goes to the list's end and the one
+    // waiting is dropped (TakePropEvents leaves it out), so that the list stays in the order of the beats. Written over
+    // the waiting one where that stood, a change of the newest beat stood among the events of an early one, and the
+    // world, which takes the list in order up to the moment it shows, stopped there: after a long stretch without a
+    // frame (a run ahead, a jump) the frame of the moment before the newest beat had less than half of the scenery's
+    // changes (2821 of 5188 props made in the game at beat 1201 of a test game), until the clock passed that beat.
     for (FramePropEvent& f : propEvents) {
       if (f.kind == FramePropEvent::Change) {
         auto waiting = propWaiting_.find(f.id);
         if (waiting != propWaiting_.end() && waiting->second < propEvents_.size() && propEvents_[waiting->second].id == f.id &&
             propEvents_[waiting->second].kind == FramePropEvent::Change) {
-          propEvents_[waiting->second] = std::move(f);
-          continue;
+          propEvents_[waiting->second].superseded = true;
+          ++propSuperseded_;
         }
         propWaiting_[f.id] = propEvents_.size();
-      } else {
+      } else if (f.kind != FramePropEvent::Seen && f.kind != FramePropEvent::Pose) {  // ([wrecksseen], [wreckpose] no change of the prop)
         propWaiting_.erase(f.id);
       }
       propEvents_.push_back(std::move(f));
+    }
+    // (nobody took the list for a long while, a game run ahead without a frame: the dropped ones leave it, so that it
+    // grows with the props that changed and not with the beats)
+    if (propSuperseded_ > 4096 && propSuperseded_ * 2 > propEvents_.size()) {
+      propEvents_.erase(std::remove_if(propEvents_.begin(), propEvents_.end(), [](const FramePropEvent& p) { return p.superseded; }),
+                        propEvents_.end());
+      propSuperseded_ = 0;
+      propWaiting_.clear();
+      for (size_t i = 0; i < propEvents_.size(); ++i) {
+        if (propEvents_[i].kind == FramePropEvent::Change) propWaiting_[propEvents_[i].id] = i;
+        else if (propEvents_[i].kind != FramePropEvent::Seen && propEvents_[i].kind != FramePropEvent::Pose) propWaiting_.erase(propEvents_[i].id);
+      }
     }
     beats_.push_back(std::move(beat));
     while (beats_.size() > kBeatsKept) beats_.pop_front();
@@ -958,7 +1080,7 @@ bool SimFrames::UnitAt(double tick, uint32_t id, float position[3], float orient
   if (!u) return false;
   std::vector<FrameUnit> blended;
   const FrameUnit* v = b && t > 0 ? find(b->units) : nullptr;
-  BlendUnits(u, 1, v, v ? 1 : 0, t, &blended, 0);  // (the same blend as the frame's)
+  BlendUnits(u, 1, v, v ? 1 : 0, t, &blended, 0, b ? farStep * static_cast<float>(b->tick - a.tick) : 0);  // (the same blend as the frame's)
   std::memcpy(position, blended[0].position, sizeof blended[0].position);
   std::memcpy(orientation, blended[0].orientation, sizeof blended[0].orientation);
   return true;
@@ -987,30 +1109,142 @@ bool SimFrames::FrameAt(double tick, Frame* out) {
   if (b) out->bones.insert(out->bones.end(), b->bones.begin(), b->bones.end());
   out->blend = t;
   BlendUnits(a.units.data(), a.units.size(), b ? b->units.data() : nullptr, b ? b->units.size() : 0, t, &out->units,
-             static_cast<uint32_t>(a.bones.size()));
-  // projectiles fly on along their velocity for the part of the beat that has passed (a beat is a tenth of a second)
+             static_cast<uint32_t>(a.bones.size()), b ? farStep * static_cast<float>(b->tick - a.tick) : 0);
+  // projectiles: between this beat and the next (a beat is a tenth of a second)
   out->projectiles = a.projectiles;
-  const float ahead = b ? t * 0.1f * static_cast<float>(b->tick - a.tick) : 0;
-  for (FrameProjectile& p : out->projectiles) {
-    for (int k = 0; k < 3; ++k) {
-      // (not one that has hit: it stands where it hit until its script ends it next beat; moved on
-      // with the speed it came with, it was drawn through what it hit, a tank's shell up to two and
-      // a half units: Chris's "some go through the acu")
-      if (!p.stopped) p.position[k] += p.velocity[k] * ahead;
-      p.size[k] += p.growth[k] * ahead;
+  const float span = b ? 0.1f * static_cast<float>(b->tick - a.tick) : 0;  // seconds from this beat to the next
+  const float ahead = t * span;
+  // each of this beat's projectiles in the next beat, found once per pair of beats
+  if (b && (shellPair_[0] != a.tick || shellPair_[1] != b->tick || shellNext_.size() != a.projectiles.size() ||
+            shellPairCount_ != b->projectiles.size())) {
+    std::unordered_map<uint32_t, int32_t> at;
+    at.reserve(b->projectiles.size());
+    for (size_t n = 0; n < b->projectiles.size(); ++n) at.emplace(b->projectiles[n].id, static_cast<int32_t>(n));
+    shellNext_.assign(a.projectiles.size(), -1);
+    for (size_t n = 0; n < a.projectiles.size(); ++n) {
+      const auto found = at.find(a.projectiles[n].id);
+      if (found != at.end()) shellNext_[n] = found->second;
     }
+    shellPair_[0] = a.tick;
+    shellPair_[1] = b->tick;
+    shellPairCount_ = b->projectiles.size();
+  }
+  for (size_t n = 0; n < out->projectiles.size(); ++n) {
+    FrameProjectile& p = out->projectiles[n];
+    const FrameProjectile* next = nullptr;
+    if (b && !p.stopped) {
+      const int32_t at = shellNext_[n];
+      if (at >= 0 && static_cast<size_t>(at) < b->projectiles.size() && b->projectiles[at].id == p.id) next = &b->projectiles[at];
+    }
+    if (shellStart && p.age <= 0 && !p.stopped) {
+      // [shellstart] one new in this beat: the simulation makes a shell at its muzzle in the weapons' stage and moves it
+      // one whole step in the same beat (the engine's answer of 2026-11-14: Sim::Tick's order, as the original's), so
+      // the first place the picture gets is the muzzle and one step, 3 units for a tank's shell, and that is where it
+      // first showed, as its muzzle's flash came (Chris's test of 2026-11-13: the Pillar's "projectile starts a tad far
+      // from barrels"). Over this first beat it is drawn from where it was made (the engine's `previous`) to
+      // where the next beat has it: it leaves the muzzle with the flash and is where the game has it from the next
+      // beat on, its hit as before.
+      float from[3], to[3];
+      for (int k = 0; k < 3; ++k) {
+        from[k] = p.hasPrevious ? p.previous[k] : p.position[k] - p.velocity[k] * 0.1f;
+        to[k] = next ? next->position[k] : p.position[k] + p.velocity[k] * span;
+        p.position[k] = from[k] + (to[k] - from[k]) * t;
+      }
+      if (next) {
+        const Quat q = Nlerp({p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]},
+                             {next->orientation[0], next->orientation[1], next->orientation[2], next->orientation[3]}, t);
+        p.orientation[0] = q.x;
+        p.orientation[1] = q.y;
+        p.orientation[2] = q.z;
+        p.orientation[3] = q.w;
+      }
+    } else if (next && next->stopped) {
+      // [shellstop] one that hits within this beat (the next beat has it stopped where it hit) is moved toward its
+      // hit, not on along its velocity past it (Chris's 2026-11-08 test: an ACU's bolt drawn up to two units past the
+      // unit it hit, then snapping back)
+      for (int k = 0; k < 3; ++k) p.position[k] += (next->position[k] - p.position[k]) * t;
+    } else if (next && shellBlend) {
+      // (shell curve) the next beat has it flying: the curve through both places that leaves with this beat's speed
+      // and arrives with the next's, so that it is where the game has it at each beat and turns smoothly between
+      // them. Only where both speeds fit the way it went (each between half and twice it, and along it): one a
+      // script moves or sets down elsewhere goes straight.
+      float way[3], out0[3], in1[3], way2 = 0, out2 = 0, in2 = 0, outAlong = 0, inAlong = 0;
+      for (int k = 0; k < 3; ++k) {
+        way[k] = next->position[k] - p.position[k];
+        out0[k] = p.velocity[k] * span;
+        in1[k] = next->velocity[k] * span;
+        way2 += way[k] * way[k];
+        out2 += out0[k] * out0[k];
+        in2 += in1[k] * in1[k];
+        outAlong += out0[k] * way[k];
+        inAlong += in1[k] * way[k];
+      }
+      const bool curve = way2 > 1e-8f && out2 <= 4 * way2 && in2 <= 4 * way2 && out2 >= 0.25f * way2 && in2 >= 0.25f * way2 &&
+                         outAlong > 0 && inAlong > 0;
+      const float t2 = t * t, t3 = t2 * t;
+      const float h1 = curve ? -2 * t3 + 3 * t2 : t, hOut = curve ? t3 - 2 * t2 + t : 0, hIn = curve ? t3 - t2 : 0;
+      for (int k = 0; k < 3; ++k) p.position[k] += way[k] * h1 + out0[k] * hOut + in1[k] * hIn;
+      const Quat q = Nlerp({p.orientation[0], p.orientation[1], p.orientation[2], p.orientation[3]},
+                           {next->orientation[0], next->orientation[1], next->orientation[2], next->orientation[3]}, t);
+      p.orientation[0] = q.x;
+      p.orientation[1] = q.y;
+      p.orientation[2] = q.z;
+      p.orientation[3] = q.w;
+    } else if (!p.stopped) {
+      // gone by the next beat (or no next beat): on along its velocity. (Not one that has hit: it stands where it hit
+      // until its script ends it next beat; moved on with the speed it came with, it was drawn through what it hit,
+      // a tank's shell up to two and a half units: Chris's "some go through the acu")
+      for (int k = 0; k < 3; ++k) p.position[k] += p.velocity[k] * ahead;
+    }
+    for (int k = 0; k < 3; ++k) p.size[k] += p.growth[k] * ahead;
     p.age += ahead;
   }
+  // (shell curve) a beam's ends go with what holds them: each toward where the next beat has it, unless that is far
+  // (another target: the beam changes at the beat, as in the game). The lists of both beats are in the game's order,
+  // so the next is looked for from where the last was found.
   out->beams = a.beams;
-  // the scripts' entities: each moved toward where it is in the next beat (there are few)
-  out->entities = a.entities;
-  if (b)
-    for (FrameEntity& f : out->entities)
-      for (const FrameEntity& next : b->entities) {
-        if (next.id != f.id) continue;
-        for (int k = 0; k < 3; ++k) f.position[k] += (next.position[k] - f.position[k]) * t;
+  if (b && shellBlend && !b->beams.empty()) {
+    size_t from = 0;
+    const size_t count = b->beams.size();
+    for (FrameBeam& beam : out->beams)
+      for (size_t tried = 0; tried < count; ++tried) {
+        const size_t at = from + tried < count ? from + tried : from + tried - count;
+        const FrameBeam& next = b->beams[at];
+        if (next.id != beam.id) continue;
+        from = at + 1 < count ? at + 1 : 0;
+        for (float* end : {beam.start, beam.end}) {
+          const float* to = end == beam.start ? next.start : next.end;
+          const float d[3] = {to[0] - end[0], to[1] - end[1], to[2] - end[2]};
+          if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 64) continue;
+          for (int k = 0; k < 3; ++k) end[k] += d[k] * t;
+        }
         break;
       }
+  }
+  // the scripts' entities: each moved toward where it is in the next beat, turned and sized with it
+  out->entities = a.entities;
+  if (b && !b->entities.empty()) {
+    size_t from = 0;
+    const size_t count = b->entities.size();
+    for (FrameEntity& f : out->entities)
+      for (size_t tried = 0; tried < count; ++tried) {
+        const size_t at = from + tried < count ? from + tried : from + tried - count;
+        const FrameEntity& next = b->entities[at];
+        if (next.id != f.id) continue;
+        from = at + 1 < count ? at + 1 : 0;
+        for (int k = 0; k < 3; ++k) f.position[k] += (next.position[k] - f.position[k]) * t;
+        if (shellBlend) {
+          const Quat q = Nlerp({f.orientation[0], f.orientation[1], f.orientation[2], f.orientation[3]},
+                               {next.orientation[0], next.orientation[1], next.orientation[2], next.orientation[3]}, t);
+          f.orientation[0] = q.x;
+          f.orientation[1] = q.y;
+          f.orientation[2] = q.z;
+          f.orientation[3] = q.w;
+          for (int k = 0; k < 3; ++k) f.scale[k] += (next.scale[k] - f.scale[k]) * t;
+        }
+        break;
+      }
+  }
   return true;
 }
 
@@ -1025,6 +1259,9 @@ void SimFrames::TakePropEvents(std::vector<FramePropEvent>* out) {
   out->clear();
   out->swap(propEvents_);
   propWaiting_.clear();
+  propSuperseded_ = 0;
+  // [propqueue] (the changes a newer one of the same prop took the place of)
+  out->erase(std::remove_if(out->begin(), out->end(), [](const FramePropEvent& e) { return e.superseded; }), out->end());
 }
 
 void SimFrames::TakeCombat(FrameCombat* out) {

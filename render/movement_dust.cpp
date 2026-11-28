@@ -14,6 +14,7 @@
 #include "models.h"
 #include "remasters.h"
 #include "scmap.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -91,6 +92,8 @@ float3 PuffSmallLights(float3 p) {
           float map = lightData[uint(lightGridSize.z) + which * 4 + 3].x;
           [branch] if (map > -0.5 && reaches > 0) reaches *= LampShadow(p, l, uint(map));
           fade = (1 - far2) * (1 - far2) / (1 + 1.5 * far2) * reaches + fade * colour.w * saturate(1 - far2 * 25);
+        } else {
+          fade *= LightShadeHulls(beam, p);  // [lightshade] (a larger light behind a ridge: the ground's shadow, lights.h)
         }
         sum += colour.rgb * fade;
       }
@@ -279,7 +282,7 @@ VOut VS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
   o.position = mul(viewProj, float4(w, 1));
   o.world = w;
   float t = saturate(age / trail.y);
-  float shows = trail2.x * strength * smoothstep(0.12, 0.6, age) * pow(1 - t, 1.3) * min(1, pow(0.3 / width, 0.6)) * (width / drawn);
+  float shows = trail2.x * strength * smoothstep(0.0, 0.1, age) * pow(1 - t, 1.3) * min(1, pow(0.3 / width, 0.6)) * (width / drawn);
   // (close to the eye it fades away: a few of its own widths off, a contrail is haze one is in, not a band across the
   // picture; the unit check saw the Hummingbird's and the Stork's as a thick beige band filling a low camera's view)
   shows *= smoothstep(width * 3, width * 12, far);

@@ -139,7 +139,9 @@ float AirLayerSpawnHeight(const Sim& sim, const BlueprintInfo& bp, lua_State* L,
 void AirMotionTick(Sim& sim, Unit* u);
 // The air navigator's formation following (UpdateCurrentTargetFromFormation 0x5a4d80), as its Execute runs it in the
 // army stage: in the motion pass before the unit's UpdateInfoCache and MotionTick.
-void AirFormationFollow(Sim& sim, Unit* u);
+void AirFormationFollow(Sim& sim, Unit* u, bool deferred = false);
+// The turns AirFormationFollow put off until the path queues have delivered (original order: after LandNavStageEnd)
+void AirFormationFollowDeferred(Sim& sim);
 // The navigator's SetGoal: fly to the cell of `goal`; takes effect at `tick`. layer 1 (Land) is a
 // landing move (NewMoveTask with goal layer Land): the spot goes through PrepareMove and the
 // aircraft lands (or hovers at TransportHoverHeight while loading / carrying) there.
@@ -185,6 +187,7 @@ void AirAbort(Sim& sim, Unit* u);
 bool AirNavArrival(Sim& sim, Unit* u);  // true: Execute re-aimed at its destination entity and returned
 // CUnitMotion::Stop 0x6b8460 with no point: the target is where the aircraft is now.
 void AirStopHere(Sim& sim, Unit* u);
+void AirSteeringGone(Sim& sim, Unit* u);  // KillCleanup deleted the steering: its Stop (the motion's target = here)
 // Unit::UpdateSpeedThroughStatus 0x6ac940 for aircraft: call at the exe's event points only (air_nav.md 5).
 void AirSpeedThroughEvent(Sim& sim, Unit* u);
 // CAiNavigatorAir::SetSpeedThroughGoal 0x5a5080: the steering's "last waypoint in the goal" (vt+0x28, 1) and its
@@ -195,8 +198,8 @@ Vec3 PredictAhead(Sim& sim, Unit* u, float t, bool other = false);
 // The terrain's height tiers (LookAheadForMaxTerrain's) made now if they are not yet: before a stage whose tasks fly
 // aircraft on the pool (parallel order's phase A), which would otherwise make them at the first look ahead.
 void AirTiersReady(const Sim& sim);
-// Warp: re-sync the body and the terrain height.
-void AirWarp(Sim& sim, Unit* u);
+// Warp: re-sync the body and the terrain height (resetTerrain false: the smoothed terrain height m+0x54 is kept).
+void AirWarp(Sim& sim, Unit* u, bool resetTerrain = true);
 // CUnitMotion::ProcessFuelLevels 0x6b9940 (fuel.md 3): burn in the air, refuel on the ground or
 // docked on a staging platform (which also repairs, paid through an economy request).
 void FuelTick(Sim& sim, Unit* u);

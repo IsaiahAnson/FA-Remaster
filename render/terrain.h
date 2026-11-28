@@ -150,6 +150,9 @@ class Terrain {
   // laid out again mirrored on every side, which joins without a seam. 0: the map ends at its
   // edge. The host sets it with the view's `beyond` (World does).
   float beyondReach = 0;
+  // (surround) False: the ground beyond the edge is not the map laid out again but the map's own sculpted surround,
+  // drawn by the host (surround.h); the map's ground ends at its edge, and beyondReach says how far that other goes.
+  bool beyondCopies = true;
   int MaterialLayers() const;  // how many of the map's layers have a third map
 
   // Builds everything for a map. `map` must stay alive while the terrain is used.
@@ -163,7 +166,21 @@ class Terrain {
   gfx::Buffer sunMaskRows;
   // The map's heights of the grid points [x0, x1] x [z0, z1] have changed (the simulation laid the
   // ground under a structure flat): drawn so from now on. Within a frame.
-  void HeightsChanged(int x0, int z0, int x1, int z1);
+  // [terraform] `atOpen`: the heights as the map's file has them (the caller's copy, as large as the map's), where it has
+  // them: the ground's stored normals then follow the change too (NormalsChanged, below). Without them the normals stay.
+  void HeightsChanged(int x0, int z0, int x1, int z1, const std::vector<uint16_t>* atOpen = nullptr);
+  // [terraform] The ground is lit, its sun masked, its rays bent and its grass leant by the map file's stored normal map
+  // (NormalMap), not by its heights: where the game changed the heights (a hillside laid flat for a factory, a script's
+  // terraforming) the ground was flat to the eye's outline and still shaded as the old slope, for the rest of the game
+  // (review of 2026-11-09, ground 1). With this on (the default) the stored normals follow: where a grid point's height, or
+  // one of its four neighbours', is no longer the file's, the normal there is worked out from the heights as they are now
+  // (central differences, packed as the file packs its own: x in alpha, z in green), fading into the file's over one cell
+  // round such points; everywhere else the file's own blocks stay, bit for bit (they hold finer relief than the heights
+  // give: on SETONS_R four texels a cell). Heights that go back to the file's take the file's normals back (a game begun
+  // again). Only a map whose normal map is one level of DXT5 with sides of whole blocks (every stock map's, SETONS_R's);
+  // any other keeps its normals as they are, said once. False: the stored normals stay the file's, as before.
+  bool normalsFollow = true;
+  int normalBlocksChanged = 0;  // (the texture's 4x4 blocks that are not the file's at this moment: the viewer's last line)
 
   // On-screen size, in pixels, that one quad of the mesh should have: smaller means more triangles.
   float quadPixels = 6;
@@ -247,6 +264,14 @@ class Terrain {
   gfx::Buffer gridVertices_, gridIndices_;
   uint32_t gridIndexCount_ = 0;
   gfx::Texture heightTexture_, normalMap_, maskLow_, maskHigh_, waterMap_, waterRamp_;
+  // [terraform] the file's normal map where it can follow the heights (normalsFollow): its blocks (they lie in the map's
+  // data, MapData::normalMap, which outlives the terrain), its size in texels, and which of the texture's blocks are no
+  // longer the file's (a byte a block; made at the first change)
+  const uint8_t* normalBlocks_ = nullptr;
+  int normalWidth_ = 0, normalHeight_ = 0;
+  std::vector<uint8_t> normalDirty_;
+  bool normalsSaid_ = false;
+  void NormalsChanged(int x0, int z0, int x1, int z1, const std::vector<uint16_t>& atOpen);
 
  public:
   // The ground's normals (x in alpha, z in green, as the terrain's shader reads them), for others (ray_scene.h).
@@ -257,6 +282,43 @@ class Terrain {
   // asked for once a map is loaded (it dispatches: between passes). Its alpha: how grassy the ground is there (by how
   // green each layer's average is; the ground cover reads it).
   gfx::Texture GroundColours();
+  // (surround) The layers' own pictures for what draws ground as the map's beside it (the map's surround, surround.h):
+  // bound where the ground's own shader has them (t2, t3 the two masks; t6 to t15 the ten albedos; t16 to t24 the nine
+  // normals; t25 the layers' third maps, where the map has them), and what the ground's constants say of each layer
+  // (`albedoTile` x: its repeats a world unit, y: 1 = it has its third map; `normalTile` x: its repeats a world unit, y:
+  // 1 = +y is up in its texture), `xp` 1 for the look with eight strata, the map's specular colour. False before a map
+  // is loaded.
+  struct LayerTiles {
+    float albedoTile[10][4] = {};
+    float normalTile[9][4] = {};
+    float xp = 0, specular = 0;
+    // [surgrain] (by the layers' kinds of ground: GroundKinds) albedoTile[n] z: how far a layer stands over the others
+    // where they meet (world units: rock and scree up, soil and mud a little down), w: 1 = hard ground (rock, scree);
+    // `rimLayer`: the first soil or mud layer under the hard ones (-1: none), which lies round their feet
+    int rimLayer = -1;
+  };
+  bool BindLayers(LayerTiles* tiles) const;
+  // (surround) The upper layer (the tenth: one picture over the whole map, laid over all the others by its alpha) where
+  // each of the nine layers under it shows, on the whole: `out[n]` its mean colour (as stored) and its mean alpha over
+  // the map, weighted by how much of layer n shows at each place (the masks' shares, laid as the shader lays them, squared); a
+  // layer that shows nowhere gets the picture's mean. For ground of those layers past the map's edge, where that
+  // picture does not reach. False (and all of `out` 0) where the map has no upper layer, or it or the masks cannot be
+  // read on the processor.
+  // ([surahead] `upperFile`: the upper layer's file's bytes, where the caller has read them: then nothing but the open
+  // map is read here, and it may be called from another thread once the map is loaded)
+  bool UpperByLayer(float out[9][4], const std::string* upperFile = nullptr) const;
+  // (surround) [snowsur] The lying snow as the ground's last scene drawing laid it (Draw, by its snow pipeline), for
+  // what lays snow as the ground does beside it (the map's surround, surround.h): its constants as the ground's shader
+  // has them (snowInfo, snowSlice, snowWind, snowTune), the snow's normals and thin cover bound at `normalsSlot` (the
+  // ground's wetNormalMaps) and the snow's shelter over the map at `shelterSlot`; the snow's albedos and third maps are
+  // layers of the layers' third maps' texture (BindLayers binds it, t25). False while the ground lays no snow that way.
+  struct SnowLook {
+    float info[4] = {}, slice[4][4] = {}, wind[4] = {}, tune[4] = {};
+  };
+  bool BindSnow(SnowLook* look, int normalsSlot, int shelterSlot) const;
+  // The statics lighting.h's snow reads under GROUND_SNOW, as the ground's own source declares them before the
+  // lighting's block (with the deep tracks' statics lighting.h's snow reads beside them, all none).
+  static std::string SnowStatics();
   // The ground's heights as the shader reads them (one per grid point), and the world units of their largest value.
   gfx::Texture HeightTexture() const { return heightTexture_; }
   // The visuals track's plants for this map's ground (remap.json: the map's entry names its "cover", the card atlas's
@@ -406,6 +468,7 @@ class Terrain {
   gfx::Texture snowMask_;
   bool snowMaskTried_ = false;
   bool snowLaidNow_ = false, snowMaterialsNow_ = false;  // [decalsnow] (the last scene drawing's: SnowShelterLaid)
+  SnowLook snowLast_;  // [snowsur] (the last scene drawing's snow constants: BindSnow)
   // A remastered map's third map per layer (beside `<name>_albedo.dds` a `<name>_arh.dds`: red what
   // its creases let in of the sky's light, green how rough it is, blue how high it stands), all
   // nine as the layers of one texture; `material_[i]`: layer i has one.

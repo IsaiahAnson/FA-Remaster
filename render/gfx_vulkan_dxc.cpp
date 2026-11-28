@@ -14,14 +14,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <functional>  // [snowhitch] (std::hash)
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
+
+#include "log_print.h"
 
 namespace render::gfx {
 // The interfaces have external linkage (not in the unnamed namespace below): their only implementations are in
@@ -95,13 +100,25 @@ std::wstring DxcBeside() {
 }
 #endif
 
+// [nodxc] (DxcLoad) why the library did not load, as the system said it (Windows: GetLastError's number; 0: it loaded,
+// or was not tried yet)
+unsigned long gDxcLoadError = 0;
+// [cardlog] (ShaderCountsNow) shaders compiled, refused, and read back from a cache; and whether DXC is loaded
+std::atomic<int> gCompiled{0}, gFailed{0}, gFromCache{0};
+std::atomic<int> gCompiling{0};  // [firststart] (compiles running now)
+std::atomic<bool> gDxcLoaded{false};
+
 // DXC's DxcCreateInstance, the library loaded the first time it is asked for (null: not there).
 CreateInstanceFn DxcCreate() {
   static const CreateInstanceFn create = [] {
     CreateInstanceFn fn = nullptr;
 #if defined(_WIN32)
-    if (HMODULE lib = LoadLibraryExW(DxcBeside().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
+    if (HMODULE lib = LoadLibraryExW(DxcBeside().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) {
       fn = reinterpret_cast<CreateInstanceFn>(reinterpret_cast<void*>(GetProcAddress(lib, "DxcCreateInstance")));
+      if (!fn) gDxcLoadError = GetLastError();
+    } else {
+      gDxcLoadError = GetLastError();
+    }
 #elif defined(__APPLE__)
     if (void* lib = dlopen("libdxcompiler.dylib", RTLD_NOW | RTLD_LOCAL)) fn = reinterpret_cast<CreateInstanceFn>(dlsym(lib, "DxcCreateInstance"));
 #else
@@ -109,6 +126,7 @@ CreateInstanceFn DxcCreate() {
 #endif
     return fn;
   }();
+  if (create) gDxcLoaded.store(true, std::memory_order_relaxed);  // [cardlog] (DxcPlace)
   return create;
 }
 
@@ -282,6 +300,39 @@ std::string CacheFile(const std::string& cacheDir, const char* version, const st
   return cacheDir + "/" + name;
 }
 
+bool ReadWhole(const std::string& path, std::vector<uint8_t>* out);
+// [firststart] (gfx_vulkan_dxc.h) the shipped folder; a cached shader read from the player's cache, else from there under
+// the same name; whether one of the two has it
+std::string gShipped;
+std::string ShippedName(const std::string& cached) {
+  if (gShipped.empty() || cached.empty()) return {};
+  const size_t slash = cached.find_last_of("/\\");
+  return gShipped + "/" + (slash == std::string::npos ? cached : cached.substr(slash + 1));
+}
+// [cacheclean] a cached shader that is read is dated today (once a day at most): TidyShaderCache goes by that date
+void DateRead(const std::string& cached) {
+  std::error_code ec;
+  const std::filesystem::path p(cached);
+  const auto now = std::filesystem::file_time_type::clock::now();
+  const auto was = std::filesystem::last_write_time(p, ec);
+  if (!ec && now - was > std::chrono::hours(24)) std::filesystem::last_write_time(p, now, ec);
+}
+bool ReadCached(const std::string& cached, std::vector<uint8_t>* out) {
+  if (ReadWhole(cached, out)) return DateRead(cached), true;
+  const std::string shipped = ShippedName(cached);
+  return !shipped.empty() && ReadWhole(shipped, out);
+}
+bool CachedThere(const std::string& cached) {
+  for (const std::string& path : {cached, ShippedName(cached)}) {
+    if (path.empty()) continue;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+      fclose(f);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ReadWhole(const std::string& path, std::vector<uint8_t>* out) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
@@ -296,13 +347,31 @@ bool ReadWhole(const std::string& path, std::vector<uint8_t>* out) {
 
 // (under another name first: a half-written file is never read; [snowhitch] a name of the writing thread's own, as two threads
 // may keep the same shader at once: the frames' and the device's own, Device::BeginBackgroundPipelines)
+// [keptrace] A kept file that is there is NEVER taken away while it holds these bytes. It was "remove the kept file, then
+// rename": between the two the file was not there, and a second thread that had just kept the same shader (many
+// pipelines share a vertex shader) and read it back in that moment found nothing: the device's own thread then said "its
+// shaders could not be compiled on the device's own thread" and the pipeline was made on the frames' thread (a cold
+// cache only; seen on both backends). Tried with two writers and a reader (_scratch/render/t1117/race, 10 s): the old
+// way, 60 % of the reads found no file; Windows' rename OVER the kept file, still 10 % (it is one step for the disk, not
+// for a reader opening the file meanwhile); this way, none of 80,000. So on Windows: renamed into place only where no
+// file is there; where one is, it is read: the same bytes (the usual case, by its name), it stays and the new one is
+// dropped; other bytes (a file cut short by a crash), it is replaced. Elsewhere rename replaces without a gap by itself.
 void WriteWhole(const std::string& path, const void* data, size_t size) {
   const std::string part = path + ".part" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000000007u);
   if (FILE* f = fopen(part.c_str(), "wb")) {
     const bool ok = fwrite(data, 1, size, f) == size;
     fclose(f);
-    std::remove(path.c_str());
-    if (!ok || std::rename(part.c_str(), path.c_str()) != 0) std::remove(part.c_str());
+#if defined(_WIN32)
+    bool placed = ok && MoveFileExA(part.c_str(), path.c_str(), 0) != 0;  // (not over a file that is there)
+    if (ok && !placed) {
+      std::vector<uint8_t> kept;
+      const bool same = ReadWhole(path, &kept) && kept.size() == size && std::memcmp(kept.data(), data, size) == 0;
+      if (!same) placed = MoveFileExA(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+#else
+    const bool placed = ok && std::rename(part.c_str(), path.c_str()) == 0;
+#endif
+    if (!placed) std::remove(part.c_str());
   }
 }
 
@@ -310,13 +379,53 @@ void WriteWhole(const std::string& path, const void* data, size_t size) {
 // (`missing`: DXC itself is not there).
 bool RunWith(DxcCompiler3* compiler, const std::string& source, const std::vector<std::wstring>& args, std::vector<uint8_t>* out,
              std::string* error);
+// [firststart] RunWith, counted as a compile running now (ShaderCounts::compiling) and told where asked: every compile
+// goes through here, those made ahead at the opening on several threads too (Prewarm).
+// (checks) MOHO64_LOG_SHADER_COMPILES: a line for each shader compiled (its entry, its kind, how long, the source's size
+// and hash), to learn what a start still compiles although compiled shaders were shipped with the build
+bool RunCounted(DxcCompiler3* compiler, const std::string& source, const std::vector<std::wstring>& args, std::vector<uint8_t>* out,
+                std::string* error) {
+  ++gCompiling;
+  const auto began = std::chrono::steady_clock::now();
+  const bool made = RunWith(compiler, source, args, out, error);
+  --gCompiling;
+  static const bool tell = getenv("MOHO64_LOG_SHADER_COMPILES") != nullptr;
+  // (checks) MOHO64_DUMP_SHADER_SOURCES=<folder>: each compiled shader's source written there as <hash>.hlsl (the hash
+  // the line above prints), so that two programs' sources of one kind can be laid side by side: which switch makes
+  // the variant one of them compiles and the other never does
+  static const char* const dump = getenv("MOHO64_DUMP_SHADER_SOURCES");
+  if (dump && *dump) {
+    char name[40];
+    snprintf(name, sizeof name, "/%016llx.hlsl", static_cast<unsigned long long>(std::hash<std::string>{}(source)));
+    const std::string file = std::string(dump) + name;
+    if (FILE* there = fopen(file.c_str(), "rb")) fclose(there);
+    else if (FILE* f = fopen(file.c_str(), "wb")) {
+      fwrite(source.data(), 1, source.size(), f);
+      fclose(f);
+    }
+  }
+  if (tell) {
+    std::string entry, kind;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+      std::string* into = args[i] == L"-E" ? &entry : args[i] == L"-T" ? &kind : nullptr;
+      if (into)
+        for (wchar_t c : args[i + 1]) into->push_back(static_cast<char>(c));
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    printf("render: shader compiled: %s (%s) in %.0f ms, source of %zu bytes, hash %016llx%s\n", entry.c_str(), kind.c_str(), ms, source.size(),
+           static_cast<unsigned long long>(std::hash<std::string>{}(source)), made ? "" : " (FAILED)");
+  }
+  return made;
+}
 bool Run(const std::string& source, const std::vector<std::wstring>& args, std::vector<uint8_t>* out, std::string* error, bool* missing) {
   DxcCompiler3* compiler = Compiler(error);
   if (!compiler) {
     if (missing) *missing = true;
     return false;
   }
-  return RunWith(compiler, source, args, out, error);
+  const bool made = RunCounted(compiler, source, args, out, error);  // ([firststart])
+  ++(made ? gCompiled : gFailed);  // [cardlog]
+  return made;
 }
 // (the same with a given compiler)
 bool RunWith(DxcCompiler3* compiler, const std::string& source, const std::vector<std::wstring>& args, std::vector<uint8_t>* out,
@@ -365,7 +474,7 @@ bool CompileSpirv(const std::string& source, const char* entry, const char* stag
     std::memcpy(w.data(), bytes.data(), w.size() * 4);
     return w;
   };
-  if (!cached.empty() && ReadWhole(cached, &bytes) && Reflect(words(), out)) return true;
+  if (!cached.empty() && ReadCached(cached, &bytes) && Reflect(words(), out)) return ++gFromCache, true;  // ([cardlog]; [firststart])
   *out = SpirvShader{};
   if (!Run(source, args, &bytes, error, nullptr)) return false;
   if (!Reflect(words(), out)) {
@@ -413,10 +522,7 @@ void Prewarm(const std::vector<ShaderJob>& jobs, const std::string& cacheDir, bo
            {}};
     w.file = CacheFile(cacheDir, spirv ? "dxc-spirv/2" : "dxc-dxil/1", j.source, w.args, spirv ? "spv" : "dxil");
     if (w.file.empty() || !seen.insert(w.file).second) continue;
-    if (FILE* f = fopen(w.file.c_str(), "rb")) {  // (kept already)
-      fclose(f);
-      continue;
-    }
+    if (CachedThere(w.file)) continue;  // (kept already, or shipped: [firststart])
     work.push_back(std::move(w));
   }
   if (work.empty()) return;
@@ -430,7 +536,8 @@ void Prewarm(const std::vector<ShaderJob>& jobs, const std::string& cacheDir, bo
     for (size_t i; (i = next.fetch_add(1)) < work.size();) {
       const Work& w = work[i];
       out.clear();
-      if (!RunWith(compiler, w.job->source, w.args, &out, &error)) continue;
+      if (!RunCounted(compiler, w.job->source, w.args, &out, &error)) continue;  // (compiled again by its pipeline: counted there)
+      ++gCompiled;  // [cardlog]
       if (spirv) WriteWhole(w.file, out.data(), out.size() / 4 * 4);
       else if (IsSigned(out)) WriteWhole(w.file, out.data(), out.size());
     }
@@ -452,11 +559,43 @@ bool DxcPresent() {
 #endif
 }
 
+// [nodxc] (gfx_vulkan_dxc.h)
+bool DxcLoad(std::string* where, std::string* why) {
+#if defined(_WIN32)
+  const std::wstring path = DxcBeside();
+  if (where) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+    where->assign(static_cast<size_t>(std::max(n, 0)), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), where->data(), n, nullptr, nullptr);
+  }
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {  // (said without trying: the usual case, a file not copied)
+    if (why) *why = "the file is not there";
+    return false;
+  }
+  if (DxcCreate()) return true;
+  if (why) {
+    char buf[96];
+    snprintf(buf, sizeof buf, "the file is there and Windows could not load it (error %lu)", gDxcLoadError);
+    *why = buf;
+  }
+  return false;
+#else
+#if defined(__APPLE__)
+  if (where) *where = "libdxcompiler.dylib";
+#else
+  if (where) *where = "libdxcompiler.so";
+#endif
+  if (DxcCreate()) return true;
+  if (why) *why = "the system's library search did not find it, or could not load it";
+  return false;
+#endif
+}
+
 bool CompileDxil(const std::string& source, const char* entry, const char* stage, const std::string& cacheDir, std::vector<uint8_t>* out,
                  std::string* error, bool* missing) {
   const std::vector<std::wstring> args = DxilArguments(source, entry, stage);
   const std::string cached = CacheFile(cacheDir, "dxc-dxil/1", source, args, "dxil");
-  if (!cached.empty() && ReadWhole(cached, out) && IsSigned(*out)) return true;
+  if (!cached.empty() && ReadCached(cached, out) && IsSigned(*out)) return ++gFromCache, true;  // ([cardlog]; [firststart])
   if (!Run(source, args, out, error, missing)) return false;
   if (!IsSigned(*out)) {
     if (error) *error = "DXC's shaders come out unsigned (an older DXC needs its dxil.dll beside the program)";
@@ -467,23 +606,119 @@ bool CompileDxil(const std::string& source, const char* entry, const char* stage
   return true;
 }
 
+// [cardlog] (gfx_vulkan_dxc.h)
+void SetShippedShaderCache(const std::string& folder) { gShipped = folder; }  // [firststart] (gfx_vulkan_dxc.h)
+
+void TidyShaderCache(const std::string& folder, bool playersOwn, int days) {  // [cacheclean] (gfx_vulkan_dxc.h)
+  if (folder.empty()) return;
+  if (const char* forced = getenv("MOHO64_TIDY_SHADER_CACHE")) days = std::max(0, atoi(forced));
+  else if (!playersOwn) return;
+  static std::mutex lock;
+  static std::set<std::string> done;
+  {
+    std::lock_guard<std::mutex> hold(lock);
+    if (!done.insert(folder).second) return;  // (once in a program's life)
+  }
+  std::thread([folder, days] {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    const auto limit = std::chrono::hours(24) * days;
+    const fs::path stamp = fs::path(folder) / "tidy.stamp";
+    if (!fs::exists(stamp, ec)) {  // (watched from today: nothing is old enough to judge yet)
+      if (FILE* f = fopen(stamp.string().c_str(), "wb")) fclose(f);
+      printf("render: shader cache: watched from today; compiled shaders that no start reads for %d days are removed after that\n", days);
+      return;
+    }
+    if (now - fs::last_write_time(stamp, ec) < limit || ec) return;
+    int removed = 0, kept = 0;
+    uintmax_t bytes = 0;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+      std::error_code one;
+      if (!it->is_regular_file(one)) continue;
+      const std::string ext = it->path().extension().string();
+      if (ext != ".dxil" && ext != ".spv" && ext != ".cso") continue;  // (the driver's pipelines and the stamp stay)
+      const auto read = fs::last_write_time(it->path(), one);
+      if (one || now - read < limit) {
+        ++kept;
+        continue;
+      }
+      const uintmax_t size = it->file_size(one);
+      if (fs::remove(it->path(), one) && !one) {  // (one that is open just now stays: the next start takes it)
+        ++removed;
+        bytes += one ? 0 : size;
+      } else ++kept;
+    }
+    if (removed)
+      printf("render: shader cache: %d compiled shaders that no start had read for %d days removed (%.1f MB); %d kept\n", removed, days,
+             static_cast<double>(bytes) / (1024.0 * 1024.0), kept);
+  }).detach();
+}
+
+ShaderCounts ShaderCountsNow() {
+  ShaderCounts c;
+  c.compiled = gCompiled.load();
+  c.failed = gFailed.load();
+  c.fromCache = gFromCache.load();
+  c.compiling = gCompiling.load();  // [firststart]
+  return c;
+}
+
+std::string DxcPlace(bool* loaded) {
+  if (loaded) *loaded = gDxcLoaded.load(std::memory_order_relaxed);
+#if defined(_WIN32)
+  const std::wstring path = DxcBeside();
+  std::string where;
+  const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+  where.assign(static_cast<size_t>(std::max(n, 0)), '\0');
+  if (n > 0) WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()), where.data(), n, nullptr, nullptr);
+  // (its file version, from its version resource where it is loaded: the fixed block's signature 0xfeef04bd, then the
+  // structure's version, then the file's four numbers, most significant first)
+  if (HMODULE lib = GetModuleHandleW(path.c_str())) {
+    if (HRSRC res = FindResourceW(lib, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16))) {  // (16: RT_VERSION)
+      const DWORD size = SizeofResource(lib, res);
+      HGLOBAL held = LoadResource(lib, res);
+      const uint8_t* data = held ? static_cast<const uint8_t*>(LockResource(held)) : nullptr;
+      for (DWORD i = 0; data && i + 16 <= size; i += 4) {
+        uint32_t w[4];
+        std::memcpy(w, data + i, 16);
+        if (w[0] != 0xfeef04bdu) continue;
+        char v[64];
+        snprintf(v, sizeof v, ", version %u.%u.%u.%u", w[2] >> 16, w[2] & 0xffff, w[3] >> 16, w[3] & 0xffff);
+        where += v;
+        break;
+      }
+    }
+  }
+  return where;
+#elif defined(__APPLE__)
+  return "libdxcompiler.dylib (the system's library search)";
+#else
+  return "libdxcompiler.so (the system's library search)";
+#endif
+}
+
 void PrewarmSpirv(const std::vector<ShaderJob>& jobs, const std::string& cacheDir) { Prewarm(jobs, cacheDir, true); }
 void PrewarmDxil(const std::vector<ShaderJob>& jobs, const std::string& cacheDir) { Prewarm(jobs, cacheDir, false); }
 
 bool CachedDxil(const std::string& source, const char* entry, const char* stage, const std::string& cacheDir, std::vector<uint8_t>* out) {  // [snowhitch]
   const std::string cached = CacheFile(cacheDir, "dxc-dxil/1", source, DxilArguments(source, entry, stage), "dxil");
-  return !cached.empty() && ReadWhole(cached, out) && IsSigned(*out);
+  if (cached.empty() || !ReadCached(cached, out) || !IsSigned(*out)) return false;  // ([firststart])
+  ++gFromCache;  // [cardlog]
+  return true;
 }
 
 bool CachedSpirv(const std::string& source, const char* entry, const char* stage, const std::string& cacheDir, SpirvShader* out) {  // [snowhitch]
   const std::vector<std::wstring> args = Arguments(entry, stage, source.find("RayQuery") != std::string::npos);
   const std::string cached = CacheFile(cacheDir, "dxc-spirv/2", source, args, "spv");
   std::vector<uint8_t> bytes;
-  if (cached.empty() || !ReadWhole(cached, &bytes)) return false;
+  if (cached.empty() || !ReadCached(cached, &bytes)) return false;  // ([firststart])
   std::vector<uint32_t> words(bytes.size() / 4);
   std::memcpy(words.data(), bytes.data(), words.size() * 4);
   *out = SpirvShader{};
-  return Reflect(words, out);
+  if (!Reflect(words, out)) return false;
+  ++gFromCache;  // [cardlog]
+  return true;
 }
 
 }  // namespace render::gfx

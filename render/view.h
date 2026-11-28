@@ -75,7 +75,7 @@ struct ViewConstants {
   float skyHorizon[4];
   float skyGlow[4];
   float skyBody[4];
-  float skyMoon[4];  // toward the moon
+  float skyMoon[4];  // toward the moon; w: 1 when the volumetric clouds are lit by it (SkyLight::cloudMoon)
   // The cloud layer: x how much of the sky it covers (0 none .. 1 all of it); y, z how far it has
   // drifted (world units); w how far its shapes have changed.
   float skyClouds[4];
@@ -214,6 +214,21 @@ struct ViewConstants {
   // the plain shell, the energy shell and its light on what is inside); y 1 = the modern look draws each faction's bubble
   // as the original game does (original_shield.h), in light. 0, 0: as without them.
   float shields[4];
+  // The ground's drawing, three faults mended (the map scan of 2026-11-11; each 0: as before). x [puddlesun]
+  // (World::puddleSunSoft; lighting.h's ModernLight): 1 = the sun's (or the moon's) highlight on still water on the ground (a
+  // rain puddle, the water in a rut or in the mud's low places) takes a lobe no sharper than wind and the rain's drops leave
+  // it, not the mirror's own. y [matteye] (World::groundMattEye; terrain.cpp, with GROUND_MATT): 1 = dry ground is matt
+  // also where the eye skims the ground's slope, not only where the light does. z [layernormals] (World::layerNormalsOwn;
+  // terrain.cpp's RICH): 1 = a remastered layer's small shapes are laid by the share its colour is laid with, not by the
+  // mask's raw value. w [surmatt] (World::surroundMatt with groundMatt; surround.cpp): 1 = the land
+  // outside the map is matt at grazing light as the map's dry ground is.
+  float groundLook[4];
+  // [edgesea] The world beyond the map's edge, more: x over how many world units past the edge the WATER dims
+  // (World::surroundEdgeBandWater; lighting.h's BEYOND_BAND in the water's pipelines, water.cpp's EDGE_SEA), where the land
+  // dims over beyondLand.y: 0 as the land does
+  // (as before); y [farform] how much of its form (its light and shade) the sculpted land far out keeps in the far
+  // distance's tone (World::surroundFarForm; lighting.h's BeyondFar; 0: none, as before); z, w unused.
+  float beyondMore[4];
 };
 
 // The same block, as HLSL source: shaders start with it.
@@ -279,6 +294,11 @@ cbuffer View : register(b0) {
   float4 snowShadeMore;   // [snowshade] x the snow's cut of the sky deeper; y the hollows' shade; z the reach they are read over;
                           // w the share of the weak sun's light the sky's light is cut by
   float4 shields;         // [shieldlook] x the share of a shield's look taken away (0: none); y 1 = original bubbles in the modern look
+  float4 groundLook;      // x [puddlesun] 1 = the sun's highlight on still ground water soft; y [matteye] 1 = dry ground matt
+                          // where the eye skims it too; z [layernormals] 1 = a remastered layer's shapes laid as its colour;
+                          // w [surmatt] 1 = the land outside the map matt at grazing light too
+  float4 beyondMore;      // [edgesea] x over how many world units past the map's edge the water dims (0: as the land, beyondLand.y);
+                          // y [farform] how much of its form the sculpted land far out keeps in the far distance's tone
 };
 // (every texture read with Sample takes the temporal upscaler's bias: textures with levels - the art's - are
 // read as finely as the screen's size wants; pictures drawn by the renderer have one level and do not change)
@@ -399,7 +419,7 @@ float3 ComputedSky(float3 d) {
     return lerp(t, skyHorizon.rgb * 0.3, saturate(-d.y * 5));  // below the horizon: the ground far away
   }
   float3 c = lerp(skyHorizon.rgb, skyZenith.rgb, pow(saturate(d.y), 0.5));
-  float3 body = skyBody.w > 0.5 ? skyMoon.xyz : skyBody.xyz;
+  float3 body = skyBody.w > 1.5 ? skyMoon.xyz : skyBody.xyz;  // (the glow's body: SkyLight::glowMoon)
   float s = saturate(dot(d, body));
   float s2 = s * s, s4 = s2 * s2, s16 = s4 * s4 * s4 * s4;
   c += skyGlow.rgb * ((s4 * s * 0.25 + s16 * s16 * s16 * 0.6) * lerp(1, 0.35, saturate(d.y)));
@@ -441,12 +461,22 @@ float CloudFieldBroken(float2 q) {
 float CloudFrom(float field) { return saturate((field - lerp(0.75, 0.2, skyClouds.x)) * 5); }
 // [sunlight] How much of a place on the clouds' underside lies under a heap (0..1, soft over cloudDrift.z of the broken
 // field either side of the value that leaves the cover's share of the ground in shadow).
-float DriftHeaps(float2 q) { return smoothstep(-cloudDrift.z, cloudDrift.z, CloudFieldBroken(q) - lerp(0.63, 0.37, skyClouds.x)); }
+// ([cloudmix2] Chris, 2026-11-09: with the clouds' Mixed layout - cloudDrift.x above 1 - the field raised in some wide patches
+// and lowered in others, as the volumetric clouds' cover is (clouds.cpp, Coverage): the shadows come in groups with clear
+// ground between, in a fair sky too)
+float DriftHeaps(float2 q) {
+  float field = CloudFieldBroken(q);
+  float mixed = saturate(cloudDrift.x - 1);
+  [branch] if (mixed > 0) {
+    float2 pp = (q + skyClouds.yz) * 0.0013;
+    field += (CloudNoise(float3(pp * 1.3 + 31.7, skyClouds.w * 0.2 + 11.3)) - 0.5) * 0.3 * mixed;
+  }
+  return smoothstep(-cloudDrift.z, cloudDrift.z, field - lerp(0.63, 0.37, skyClouds.x));
+}
 Texture2D<float> cloudShadowPicture : register(t31);  // (clouds.h: what comes through the clouds toward the sun, at their underside)
-float CloudShadow(float3 world) {
+// (the clouds' share of the light at the place `q` of their layer: CloudShadow's, and CloudOver's)
+float CloudShadowAt(float2 q) {
   if (skyZenith.w < 0.5 || skyClouds.x <= 0) return 1;
-  float under = cloudShadow.x > 0 ? cloudShadow.x : 150;
-  float2 q = world.xz + sunDirection.xz * ((under - world.y) / max(sunDirection.y, 0.2));
   // [sunlight] (drifting cloud shadows, sunlight.h) their own strength and their own soft edge: from this frame's picture
   // of them (Sunlight::Drift, at kCloudShadowSlot: with the volumetric clouds their own shadows in it too) where it
   // reaches; before it is drawn, and beyond it, from the field (soft over cloudDrift.z of it either side of the value that
@@ -464,6 +494,14 @@ float CloudShadow(float3 world) {
   }
   return 1 - 0.75 * CloudFrom(CloudField(q));
 }
+float CloudShadow(float3 world) {
+  float under = cloudShadow.x > 0 ? cloudShadow.x : 150;
+  return CloudShadowAt(world.xz + sunDirection.xz * ((under - world.y) / max(sunDirection.y, 0.2)));
+}
+// [rainover] How open the sky is straight above a place (1: open, as CloudShadow's): the clouds' layer read where it
+// stands over the place, not where the sun's or the moon's light comes through it. What falls from a cloud falls
+// under the cloud; its shadow lies hundreds of units off with a low sun, and elsewhere again when the moon takes over.
+float CloudOver(float3 world) { return CloudShadowAt(world.xz); }
 // The map's pictures (masks, normals, the water's depth) read beyond the map's edge: the map laid
 // out again mirrored, so that land and sea go on without a seam. Inside the map: as it is.
 float2 MirrorUv(float2 uv) { return 1 - abs(1 - frac(uv * 0.5) * 2); }
@@ -706,6 +744,10 @@ struct View {
   Vec3 eye;        // where levels of detail are measured from (the camera, also in a shadow pass)
   float fovY = 1;
   float lodScale = 1;  // [lodscale] the camera's (Camera::lodScale), also in a shadow pass
+  // [uplod] how many of the window's pixels one of this view's makes, up and down, when an upscaler brings the scene up
+  // (1 / the share it is drawn at; 1 without one): a model's level of detail is chosen by its size in the window's
+  // pixels, not by its size in the smaller picture (World::upscaleLod); also in a shadow pass
+  float lodPixels = 1;
   int width = 1, height = 1;
   Vec4 planes[5];  // left, right, bottom, top, near: a point p is inside when dot(plane.xyz, p) + plane.w >= 0
   // A shadow cascade's view only: the square of ground (seen from the sun) that the cascade before

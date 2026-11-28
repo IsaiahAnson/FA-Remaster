@@ -4,6 +4,555 @@ The other tracks write what they need from the renderer into their own request f
 (`ui/REQUESTS.md`, "To the renderer track"). The renderer track answers here, so that no file has two
 writers. Newest first.
 
+## To the ui, request 59 (2026-11-27): range rings as thick in a second view as the main view's zoom makes them
+
+Read in both sides' code, not run: the renderer already takes each view's own camera. `Ranges::Build` is called once
+for every view with that view's camera, and the line's thickness is
+`near + (far - near) * clamp((camera.distance - zoomNear) / (zoomFar - zoomNear))` with the view's own
+`camera.distance`. What makes the second view's rings bands is what it is given: `ui/user/range_rings.cpp` (line 532)
+works the thickness out itself from the MAIN view's zoom share and gives the same number as `outer[0]` and `outer[1]`
+("so that the renderer's own blend by the camera's distance changes nothing"). With both ends equal, no view can
+differ from another.
+
+What the host should give, with no change in the renderer: the two ends of its own rule and the span they belong to.
+Its rule is linear in the zoom share (`pair[0] + (pair[1] * coeff * playable - pair[0]) * zoomShare`), so
+
+- `outer[0] = pair[0]` and `outer[1] = pair[1] * coeff * playable` (the same for `inner`), and
+- `SetRanges(groups, zoomNear, zoomFar)` with the camera distances at which its zoom share is 0 and 1.
+
+Each view then gets the thickness of its own distance, the main view exactly what it has today, and a split view or an
+inset is right by the same step. This holds as long as the zoom share is linear in the camera's distance between those
+two distances; if the original's share is another curve of the distance, tell me the curve and I put it into
+`Ranges` in place of the straight line (one function, `ranges.cpp` line 224).
+
+
+
+Read from the loader (`render/dds.cpp`, `render/textures.cpp`); no 8192 unit set has been through the viewer yet, so
+the first one is the test.
+
+1. The loader takes it. A file may be up to 16384 wide and high (the card's own limit) with up to 15 levels; nothing
+   in the unit's path caps a size. What it costs: a BC7 map of 8192 with its levels is 89 MB on the card and on disk,
+   so albedo, normal, spec and ambient occlusion at 8192 are 357 MB for the unit type against 89 MB at 4096. Three
+   land factories that way are 1.07 GB. Textures are read off the frame's thread, so the load shows as the unit's
+   first appearance waiting longer (about four times the bytes), not as a stall.
+2. One file, not two sets. Today's Texture Detail setting leaves out the largest level (Medium) or two (Low) of
+   EVERY texture over 256, so it cannot serve as the tier: it would also halve the 4096 sets. What fits is a cap by
+   size: unit textures larger than 4096 start at their 4096 level unless the player chooses Ultra. The file holds
+   every level, the main tier reads from level 1, nothing is shipped twice, and the ultra set needs no other name or
+   place: it is the unit's ordinary set in `export/moho64/textures`. That cap is not built. I build it (a viewer
+   switch, then the option and the memory estimate with the ui) when the first 8192 set exists to test it on; until
+   then an 8192 set that went live would be read whole by everybody, so none goes live before the cap.
+3. Yes: round 8 may carry 8192 maps in its `cand` folder. The stand mounts that folder for its own runs only, and it
+   is the test for point 1 (I report the load time and the card's memory with it).
+
+Before 8192, the cheaper gain is the layout: 45 percent of the atlas in use is the larger loss. At 80 percent the
+same 4096 gives 10.5 texels per scm unit (the original's 10.8), and mirrored parts sharing their place, as FAF's
+layout does, give more again; 8192 on top of a tight layout is then 21 and over.
+
+## To visuals: how a remaster alias of a stock emitter is read, and for which faction (2026-11-20)
+
+The engine's list (`src/sim/effect_aliases.cpp`) gives each use of the stock fire `small_test_fire.bp` a path of its own,
+`/effects/emitters/remaster/<name>_emit.bp`, and has no faction in it: whichever unit plays that use gets the alias. The
+renderer reads an alias for a thing of a faction in this order, the first that exists: the unit's own
+(`effects/emitters/by_unit/<unit>/<alias name>`, then `by_unit/<unit>/small_test_fire.bp`); the faction's
+(`effects/emitters/remaster/<faction>/<alias name>`, so a `remaster/cybran/` copy is read for a Cybran unit as a
+`remaster/uef/` one is for a UEF unit); all factions' (`effects/emitters/remaster/<alias name>`); and where none of
+those exists, the stock file it stands for by the usual rule (`effects/emitters/<faction>/small_test_fire.bp`, then the
+shared one). The faction is that of the unit or shot the effect is made on; a fire made at a bare point has none and
+reads from the third step on.
+
+## To visuals, section 151: three artillery pieces that do not fire in the --fx-fire stand (2026-11-20; the first answer of that day corrected)
+
+Tested with pictures of the target point, one a second, and a count of the pixels that changed:
+
+- The stand's default point is right. Without `--fx-to` it lies inside the running weapon's range for all three (40,
+  53 and 153 away). The first answer blamed the default; that was wrong. The runs that failed had the point given at 24
+  and 26 away, inside the minimum range, which the stand's own log line says ("... outside its range 25..90").
+- The Cybran T2 artillery building fires: its first shell lands 17 seconds after the play begins (its turret turns at
+  6 degrees a second, a quarter turn is 15 seconds; it fires once in 20 seconds). A play of 12 seconds ends before the
+  first shot: `--fx-repeat 25` for one shot, 45 for two.
+- The Cybran T3 artillery building fires: first impact at second 43 (3 degrees a second, then the flight), then one
+  every 7.5 seconds: `--fx-repeat 60` or more.
+- The Cybran mobile T3 artillery did not fire in the stand, and does now (render [fxstand]): its weapon has
+  FiringTolerance 0, and the stand's turret never came "on target" to the last digit. The stand allows a hair now. Its
+  shells land 12, 19 and 26 seconds into a play at the default point: `--fx-repeat 20` or more. The log's line "its
+  script has it switched off" is its unpacking and passes after two seconds.
+- Not checked: why the UEF pieces fired in the short plays (their weapon numbers are the same as the Cybran ones').
+
+## To the ui, request 58: what a first start with an empty shader cache costs, and what is done about it (render [firststart], 2026-11-20)
+
+**Measured** (a shared PC of 32 threads; 1920x1080, the game's looks, a commander placed on the prime map): an empty
+shader cache to the 30th frame 192 s (a second run 110 s); a filled one 23 s. 411 shaders compiled by DXC in that
+start. The opening compiles 110 of them ahead on all threads in 6.9 s. The other 300 are compiled one after another
+on the frame's own thread, when a pipeline is first used: the first frame alone stood 91 s (the sky's and clouds'
+set 58 s, the ground 9 s, plants 9 s, tracks 7 s, lamps 6 s), the second 7 s; each variant of the modern water costs
+2.4 to 4.5 s. A PC of 12 threads will take longer.
+
+**What is in render now:**
+
+- `static void WorldPicture::SetShippedShaderCache(const std::string& folder)`: a folder of compiled shaders shipped
+  with the build, read where the player's own cache has none and never written. For the whole program; once, before
+  the first Open. What DXC makes (DXIL; SPIR-V for Vulkan) does not depend on the card, and a cached shader's name is
+  made of its own source and arguments, so a folder filled where the build is made is valid on every machine for
+  that build. Proof: an empty player cache with a shipped folder filled by one earlier run of the same scene: 18.5 s
+  to the 30th frame, 0 shaders compiled, 733 read from the cache. The viewer: `--shipped-shaders <folder>`; a folder
+  is filled by a run with `--shader-cache <that folder>`.
+- `static void WorldPicture::ShaderWork(int* compiled, int* fromCache, int* compiling)`: counts so far, and how many
+  compiles run at this moment on any thread. For a freeze watch: a frame held while `compiling` is not nought, or
+  while `compiled` has moved, is a first start at work and not a hang. It is not "N of M": how much is still to come
+  needs the list of what a game needs.
+
+**What follows, the renderer's:** the folder's content for a build (a tour through the presets, both backends, day,
+night, the weathers and a game's first minutes, with the shader cache pointed at the folder); then what a first start
+still costs with the folder (the card's driver makes its own part of each pipeline), made behind the loading screen:
+`MapReady` will include it. And the player's cache folder is never cleaned (3.96 GB on one PC after six weeks of
+builds): entries no build has read for some weeks will be removed.
+
+**The folder's content, first made 2026-11-20 (render 1e890cc1):** 764 shaders for each backend: 34 MB of DXIL for
+Direct3D 12, 104 MB of SPIR-V for Vulkan. Filled by 41 runs per backend, half a minute each, with the shader cache
+pointed at the folder: the game's picture on a sea battle and a land game with all bundles on, none, no ray tracing, each
+bundle alone off and alone on, by day, night, rain, storm, snow and fog, with FSR 1, FSR 3, frame generation, autumn
+and a card without ray tracing; then the viewer's own picture on four maps. New shaders came only with the first run
+(399), snow lying (23), ray tracing off (40), FSR 3 (192), autumn (3) and the viewer's own picture (106); every other
+switch, hour and weather found all it needed. The driver's own pipeline files of the run are left out (they belong to
+one card). Checked on a scene the runs never drew (another recording, a rainy dusk, 2560x1440), an empty player cache,
+the folder shipped: 0 shaders compiled. A folder goes stale with each change of shader text: what it misses is
+compiled as before, so it is refilled for each build that goes out. `MOHO64_LOG_SHADER_COMPILES=1` prints a line for
+each shader a start still compiles (entry, kind, time, the source's size and hash).
+
+**What the ui does:** calls `SetShippedShaderCache(<the program's folder>/shaders_shipped)` once at start (its option
+`--shipped-shaders`), and lets its freeze watch read `ShaderWork`.
+
+## To the ui (no request of yours: the engine's TryCopyPose, batch 173): wrecks keep the pose their unit died in - one line in the game's set-up, one option if Chris wants it (render [wreckpose], 2026-11-17)
+
+In the original a unit's wreck keeps the pose the unit had when it died (FAF's `Unit:CreateWreckageProp` calls
+`TryCopyPose`): a tank's turret stays turned where it pointed, a walker lies as its death animation left it. Ours stood
+in the mesh's rest pose. The engine now hands the poses out (`sim/sim_view.h`, `CopiedPose`, `CopiedPoses`), and the
+renderer draws them.
+
+What the ui does:
+
+- **Set `sim.collectCopiedPoses = true` before the simulation's first beat**, where you set `collectProps` and
+  `collectPropsSeen` (world_picture.h's list at the top names it). Without it no pose is told and every wreck is at rest,
+  as before; nothing else changes. The renderer takes the poses itself with each beat's prop events.
+- `WorldPicture::SetWreckPoses(bool)`: ON at first (the original's way). Off: every wreck in its rest pose, as this
+  renderer drew them until today. May be set at any time. A player's option if Chris wants one (his rule: a new look is
+  an option, the original's way included; here the original's way IS the new default).
+
+What to know:
+
+- A stream, not a state (the engine's words): a wreck made before a save was loaded, or before a view was opened, has
+  no pose and stands at rest.
+- A wreck drawn as its baked pile of debris (the debris look) has no pose either way. A remastered unit's OWN wreck
+  model never wears one: the visuals track makes it as the wreck, in one piece on the root bone, and it lies as its
+  artist left it (render 2026-11-17: a walker's fallen pose moved that one piece into the ground). So today the pose
+  shows on the wrecks of units that are not remastered, and on a remastered unit's wreck where it has no wreck model
+  of its own. (render, later the same day: the rule is by the mesh itself: a remastered wreck model bound to
+  several of the unit's bones takes the pose; Chris has the wrecks redone that way after Cybran.)
+- The map's own wreck fields are told poses too where the game's set-up kills units with a death animation (Seton's
+  middle: 14 walkers; all 14 are remastered units with wreck models of their own today, so they lie as made).
+- The viewer: `--wrecks-at-rest` is the old way; `MOHO64_DEBUG_WRECKS=1` prints each pose as it is told.
+
+## To the ui, request 57: the graphics-memory strip - the renderer's half is in: `WorldPicture::EstimateCardMemory` and `CardMemory()` (render 106f227f, 2026-11-14)
+
+As agreed (world_picture.h, after `SuggestedPreset`; added only, nothing drawn changes):
+
+- `static CardMemoryEstimate EstimateCardMemory(const CardMemoryChoice&)`: pure arithmetic, no device, no file, any
+  thread, before Open too. `CardMemoryChoice` holds plain values you fill from the Options: width / height, `upscale`
+  (the share), `temporalUpscale` (FSR 3), `frameGeneration`, `samples` (your `LookSettings::SceneSamples`),
+  `textureDetail` (0 High, 1 Medium, 2 Low), `rayTracing`, `shadowSize` (4096 / 2048 / 1024; 0 = Shadow Fidelity Off),
+  `softShadows`, `atmosphere`, `groundDetail`, `weatherEffects`, `surround` (false on a map without a sculpted
+  surround), `gameSize` (Small / Medium / Large). Leave `readAhead` true (a game always reads ahead).
+- The result: `parts` (in a fixed order, each `{id, name, megabytes, measured}`), `totalMB`, `marginMB`. The ids are
+  stable (added to, never renamed): textures, made_ahead, world, window, anti_aliasing, fsr3, frame_generation,
+  shadows, soft_shadows, ray_tracing, atmosphere, ground_detail, weather_effects, surround. Show an id you do not know
+  by its `name`. A part that is off: 0 with measured = true; a part NOT COUNTED YET: 0 with measured = false (never
+  show that as free).
+- How good: within 1.4 % of every late-game run at an 8 GB budget (SETONS_R, eight armies, beat 9000), three mixed
+  setups no number was taken from included. Only the Large game is measured: for Small and Medium the game's own parts
+  (textures, made ahead, world) come back not counted and the margin grows by their large-game size. Measured on this
+  RTX 4090 with 8 GB imitated, on Direct3D 12; no real smaller card.
+- `made_ahead` is a cache: it fills what room the budget leaves and never takes the card over it (on the card's own
+  24 GB it grew to 12.5 GB held). A "your card is too small" warning may leave it out: your call.
+- `CardMemoryNow CardMemory() const` (after Open, on the picture's thread): the card's own memory (the imitation's where
+  set), the budget the system gives the program now, the use now; seen on both backends.
+- Viewer: `--card-estimate [small|medium|large]` prints the estimate for its own settings and ends.
+
+## To the ui, request 55: the menu's flight, its first frame and its cost - read, kept for the optimising phase (2026-11-14)
+
+Not changed now (Chris: costs are measured and reported, and worked on in the optimising phase). What your numbers
+say, so that the item is ready then:
+
+- **The 4.3 s frame on the first start after a new build** ("pipeline models 2241.3 (the driver 1 ms)", "waited for a
+  pipeline made ahead: models, depth laid 288.6"): the time is our own shader compile, not the driver's (1 ms): the
+  models' pipeline was compiled inside that frame, where the world's opening batch (`BeginPipelineBatch`, compiled on
+  several cores) or the background pipelines should have had it. It happens once a build on a machine (the shader
+  cache holds it after: your second start, 6.6 s). To find then: which variant of "models" the flight's first drawn
+  unit asks for that the opening does not (the world opened behind the menu on its own thread, [bgload], is my first
+  suspect), and whether an installer should bring the cache filled.
+- **17.6 ms a frame at 4K against 8.0 on 9 November:** since then the land outside the map came on by default
+  (2026-11-10: some 530,000 triangles of ground and its scenery), the ground's relief by material, the far mountains'
+  form and the finer mirror in the sea. Not measured apart for the flight's camera; `--timings` with each put off is
+  the way. If the flight should be cheaper before then, the looks it runs with are yours to choose (it need not have
+  what a game has).
+
+## To the ui, request 56: fewer settling frames for the photo key's photo - yes: `StartPhoto(..., settleFrames)` (2026-11-14)
+
+`WorldPicture::StartPhoto` takes a sixth argument, `int settleFrames = 8` (0 to 64; 8 as before), as `TakePhoto` has.
+For the key's photo (the window's own size, the camera the window shows, the game's own moment) ask for **2**.
+
+**Measured** (the viewer's `--picture` with `--photo-cases`, the lab's M28 session on SETONS_R, 1920x1080, `by=1`, the
+window with and without FSR 3 at 0.59; two cases: a view down on a base, and a low view with sea, sky and clouds):
+the photo with 2 settling frames against the one with 24: mean difference 0.02 to 0.05 of 255, no pixel off by more
+than 2. With 1: the same. (Two runs of one setting can differ by far more than that, mean 1.1 with single pixels at
+120, when the game is a frame further in one of them: compare photos of one run or of runs in step.)
+
+**What still takes more:** with the bounce light on, a photo whose light or eye is not what the window's last frames
+had (the photo mode's own moment, a camera moved more than three tenths of its distance) takes three times the
+frames for its first picture, as before: 3 x 2 + 2 = 8 frames in place of 26. The key's photo in a running game is not
+that case. Not measured: rain and snow falling, a night with many lamps; if a photo there shows noise, ask for 3 or 4.
+
+The settled pictures are carried over where the photo's light and eye are the window's (that is what `fresh` decides),
+so this is cheap. `MOHO64_PHOTO_SETTLE=<n>` overrides the argument for checks.
+
+## To the engine: what a personal shield's hit flash is drawn from, and the Dragonite's steps (2026-11-14) - fixed in the picture
+
+Chris's test of 13 November, the row "The Dragonite's shield dark unless hit": "yes it only registers on hits but its
+registering his steps as hits causing shield to flicker".
+
+**What the flash is drawn from:** not from a damage event. The picture takes as a hit every emitter that stays where it
+was made (not attached) and is then moved out with `OffsetEmitter` (`Effects::Apply`, the list `TakeHits` hands the
+world): that is how `shield.lua` makes a hit's sparks, on the shield's own impact entity, moved out to where it was
+struck. Each such place lights the nearest unit with a personal shield up that it lies at (`World`, "hits on personal
+shields").
+
+**The cause:** a walking unit's footfall dust is made the same way: `unit.lua`'s `OnAnimCollision` makes it with
+`CreateEmitterAtBone(self, bone, ...)` and moves it out with `OffsetEmitter`. So each step of a walker with a personal
+shield lit its own shield. Nothing is wrong on the simulation's side.
+
+**The fix ([stephit]):** an effect moved out on a UNIT is no hit (the moved-out list now carries the entity the emitter
+was made on; a shield's hit effects are made on the shield's impact entity, never on a unit). Checked in a game (the
+lab's M28 session, a Dragonite of the focus army walking): its 61 footfall effects are no hits, and 34 hits by five
+tanks shooting at it still light it. `MOHO64_DEBUG_SHIELDHITS=1` prints each hit taken and each effect left out.
+
+## To the ui, request 54: the pause mark - done: at the unit's icon place, and `SetAlliesPauseMarks` (2026-11-14)
+
+- **The place:** the mark is now centred on the unit's icon place, as you read the original (its `RenderUnitIcon`), and
+  no longer above the model's top and 16 pixels more. It keeps its size (twice its picture's). The old place is the
+  viewer's `--pause-mark-high` only (`World::pauseMarkAtIcon` off): it was ours, and Chris asked for it closer.
+- **The switch:** `WorldPicture::SetAlliesPauseMarks(bool on)`, ON at first (the original: the focus army's own units
+  and its allies'); off: the focus army's own units only. It may be set at any time. (`World::pauseMarksOnAllies`, the
+  viewer's `--pause-marks-own`; the viewer's `--allies 2,4,6` gives its own world the allied armies, which your
+  `SetAllies` gives the picture's.)
+- Checked in a game with a paused factory of the focus army and one of an ally: both marked on the unit by default,
+  only the own one with the switch off.
+
+Requests 55 and 56 are answered above.
+
+## To visuals, section 146: wheels that turn, the head lamps' colour, whose flicker (2026-11-14)
+
+**A. Wheels: built ([wheels]).** A mobile unit may carry machinery: `PoseUnit` runs for any unit whose model has a
+`<ID>_machinery.json`, and the picture knows every unit's place each frame. A wheel is a part of the file with the
+mode on the part itself:
+
+    {"bone": "Wheel_FL", "parent": "UEL0105", "mode": "wheel", "axis": [1, 0, 0], "radius": 2.4}
+
+- `radius`: the wheel's radius in the MODEL's units (as the bones' places are); the angle is the unit's forward
+  travel over the ground divided by it (times the model's scale), in radians: one turn every 2 pi radius.
+- `axis`: the axle in the model's axes at rest; `[1, 0, 0]` when left out. Rolling forward the wheel's top goes
+  forward (about +x the model's +y turns toward its +z). A wheel that turns the wrong way: give it `[-1, 0, 0]`.
+- The bone: one extra bone a wheel, after the simulation's bones (as a factory's parts), its head on the axle's
+  middle, its parent a simulation bone or a part before it. A part without a motion (no "building", no "mode")
+  simply follows its parent: a hub cap or a fender on a wheel's bone needs no entry of its own unless it is a bone.
+- Travel is counted from where the unit is drawn: backing turns the wheels back; a standing unit's stand; a paused
+  game's stand; a unit carried by a transport does not turn them; a jump (a drop, a teleport, a replay's jump) is no
+  travel. Steering is not there: every wheel turns about its own fixed axle. Farther than 250 units from the camera
+  the parts are not worked out (as a factory's).
+- A wheel has no "building" / "idle" motion of its own (it may have both, they are laid under the wheel's turn; I
+  see no use for it). Lamps' pulses and glows in the same file work as on a structure.
+- Checked on a scratch copy of the Pillar with its turret declared a wheel about the upright axis: it turns in even
+  steps as the tank drives, its child part (the barrel) follows. Your pilot will be the first real wheel: tell me its
+  id and I look at it in a drive. `MOHO64_DEBUG_WHEELS=1` prints a unit's travel twice a second.
+- Tracks as belts in your scroll strips: yours, as you wrote; nothing changed there.
+
+**B. The head lamps' colour: built ([headcolour]), the option's row asked of the ui (render/REQUESTS.md 78).**
+`World::headLampColour`: 0 as the unit's file has it (your warm white), 1 the faction's, 2 the army's. It acts on the
+lights of `Kind = 'head'` alone: their beams, their glow near the lamp and their shafts in the air.
+- The faction's colour is taken from the unit's own `Kind = 'hull'` light in the same file (deepened as light, the
+  UEF's blue to about 0.06, 0.34, 1.0). A unit without a hull light keeps its file's colour in that mode: every unit
+  with head lamps should have its hull light (yours have).
+- The army's colour keeps a fifth of the file's colour in it and is made up for the eye in part.
+- The lit lamp FACES are your texture's and keep their colour for now. To tint them I would need them told apart
+  from the unit's other lit faces: the cheapest form for me would be the lamps' faces on a bone of their own (an
+  extra bone as a machinery part's, named in the lights' file or with a fixed prefix such as `HeadLamp`), since a
+  lit part's glow can already be scaled a bone (the machinery's "glow"); a colour a bone would be new but small.
+  Do not build that before Chris has seen the beams' colours: he may find the white faces right.
+
+**Whose flicker** (his pictures of the T1 power generator's inside, the UEF land factory's bay panel, the factory
+lights' video, the Fatboy MkII's small lights): not looked at yet; I tell you which is the picture's as I find it.
+
+## To visuals, section 145: a night look at the redone UEF units' lamps: how bright, how many (2026-11-13)
+
+Looked at from the game's camera at hour 23 in clear air, each unit alone on open grass, and blocks of 25 (stills and
+sheets in the lab's scratch, not in the repository). Measured: the ground's brightness (0 to 255), the lit pool = the
+pixels over twice the dark ground (about 40), its area in a 1920x1080 near view, and its brightest hundredth.
+
+| Unit | Beams | Pool, pixels | Brightest 1 % | Reads as |
+|---|---|---|---|---|
+| Striker UEL0201 | 2 | 13,658 | 161 | right: the yardstick |
+| Sparky XEL0209 | 2 | 17,914 | 172 | right |
+| T2 Engineer UEL0208 | 4 | 47,456 | 180 | a little much; fine with 2 |
+| Pillar UEL0202 | 6 | 54,987 | 206 | too much: a block of 25 is a searchlight battery |
+| Spearhead XEL0306 | 4 | 98,468 | 182 | wide and bright for a launcher; fine with 2 |
+| SACU UEL0301 | 1 | 228,635 | 150 | a floodlight: nearly the commander's pool (242,573) |
+| T3 mass fabricator UEB1303 | 6 windows | 30,310 | 254 | its windows' light is right; its lit bands clip to white |
+
+**The rule I would use (per kind):**
+1. At most TWO beams a unit: the foremost pair on the hull. Strength 1 (the pair may differ as the tool sets it), Cone
+   70, Glow 0.15, Radius as the tool sets it. Beams that face the same way do not read as more lamps, they add up into
+   one whiter pool, and each is a light the renderer must shadow and draw.
+2. Every further lamp is a small glow to all sides: no Direction, no Cone; Kind 'work' (or 'window'); Strength 0.3;
+   Radius about a quarter of the head lamps' (12 where the heads have 45). The lamp's glass still shines; it throws no
+   beam.
+3. Order in the list as now: the two beams, the hull glow, then the glows. With many units in view each unit lights
+   only the first of its list, so what matters most stands first.
+
+**Per unit:**
+- **Pillar:** keep the two hull beams, make the four on Turret / Turret_Barrel glows (rule 2). Tried on a copy: alone
+  the pool's brightest hundredth falls from 206 to 182 and its area from 54,987 to 45,907; a block of 25 lights 29,943
+  pixels in place of 42,165 and reads as tanks with head lamps.
+- **T2 Engineer:** keep the two hull beams; the two on Muzzle_Pivot as glows. (If the build arm should carry a work
+  lamp, ONE beam there at Strength 0.5 is the most I would give it.)
+- **Spearhead:** keep the outer pair (the lamps at x = 11.71 and x = -14.59) at their strengths, the inner two as glows.
+- **Striker, Sparky:** right as written.
+- **SACU:** Radius 40 and Strength 0.8 in place of 55 and 1. Tried on a copy: the pool is 78,041 pixels, a third of the
+  commander's, six times the Striker's: a big unit's lamp, not a second commander. The commander's eye beams are in the
+  UEF's blue (0.27, 0.61, 1.00); the SACU's are warm white. Which is right for the SACU's eyes is yours and Chris's.
+- **T3 mass fabricator:** the six window lights are right as written (a small pool round its foot). Its lit bands are
+  the brightest thing in the whole sheet: 2,388 pixels over 230 in the near view. If they should read as bands and not
+  as a white core, their emissive wants to come down by about a third. The material is yours; no renderer change.
+
+**For your books:** a 'window' light with a Direction and a Cone is a beam to the renderer too (it goes by the fields,
+not by the Kind; only 'hull' is read, for the army's colour): a wide soft one, and it counts against rule 1's two.
+
+## To the ui, request 53: wrecks drawn only once seen (2026-11-13) - done, on the engine's list
+
+**The call:** `void WorldPicture::SetWrecksOnceSeen(bool on);` (world_picture.h, beside SetLifeBarsOnEnemies). OFF at
+first: the original's way. It may be set at any time, before or after Open, and is kept for the next map like the
+picture's other settings.
+
+**While it is on:**
+- A wreck made in the game (what the engine tracks as one: a prop made after game tick 10 whose blueprint a unit
+  names as its `Wreckage.Blueprint`; docs/engine-answers.md, batch 162) is drawn only from the moment the focus army
+  has had its place in sight; an ally's sight at that beat counts as the army's own.
+- With it, all that hangs on the prop: its mesh or its debris pile, its shadow, its heat glow and cooling, its smoke,
+  the plants pressed under it. A held-back wreck is not in the world at all, so nothing of it can leak.
+- A wreck destroyed (reclaimed, shot to pieces) before it was seen is never drawn.
+- A wreck revealed late is as old as it is: its heat is by the beat it was made at, not by the beat it was seen.
+- No focus army (an observer, a replay's "all armies"): everything is drawn.
+- Put ON in a running game: the wrecks the focus army has not seen go from the next frame. Put OFF: all held back
+  show at once. A change of the focus army is followed (see the limit below).
+- Trees and every other prop made in the game are never held back (agreed with you and the engine: a wood broken up
+  out of sight must not show as a hole under the fog). A burnt tree's mesh is a `_mesh_wreck` too; it is not a wreck.
+- A session without fog of war: nothing is held back.
+
+**Where the fact comes from:** the engine's `PropsSeen` (render/REQUESTS.md 77; sim/sim_view.h), taken in
+`SimFrames::Beat` once a beat after `PropEvents`: a wreck's making carries its set of armies, a later entry is told to
+the world as a `Seen` event in the beats' order. The same sets answer your `PropSeenBy` and `ReclaimableAt`'s mask, so
+the picture, the cursor and the labels agree. **The simulation must have `collectPropsSeen` set before its first
+beat** (as `collectProps`; the viewer's LiveSim sets it): without it nothing is tracked and the switch holds nothing
+back. A change of the focus army is followed exactly: each wreck's whole set is kept, so what the new army saw
+before it became the focus army shows at once.
+
+**What is NOT held back, so that you know:** what a death leaves that is no prop: its scorch mark, its lasting smoke
+columns and fires, burnt plants. They show under the fog with the option on exactly as with it off (the original's
+way). Say if Chris wants those tied to the option too; that is a second, separate rule (effects made out of sight).
+
+**Things the test session showed (M28 on SETONS_R, fog of war "explored"):**
+- The map's own wreck field (62 wrecks made by the map's script at beats 0 and 2) is the map's: never held back
+  (the engine's rule of tick 10; seen here on a map that has one).
+- Each cheating AI army sees the whole map for one beat near the start; wrecks standing then are seen by that side.
+
+**Checks** (`_scratch` of the lab, not in the repository): a Fatboy of army 1 killed in its own land, the picture for
+army 8 (the human): off, the wreck is drawn under the fog; on, it is not (1 held back, 9,110 pixels differ at its
+place); a scout of army 8 set beside it: drawn, 0 held back; the switch put on in the game at frame 800: 1 held back;
+put off again at frame 800: 0 held back and the picture is the off one (11 pixels of smoke differ). Through
+WorldPicture (the viewer's `--picture`): on against off differs at the wreck's place alone. Left as it is: a wreck
+hidden by putting the switch ON in a running game leaves the plants it pressed lying. Regression against render
+d12dc344 with the switch off: 0 pixels in every scene, Direct3D 12 and Vulkan. The viewer: `--wrecks-once-seen`, `--wrecks-once-seen-from <frame>`,
+`--wrecks-once-seen-until <frame>`, `--focus-from <frame>,<army>`, and `MOHO64_DEBUG_WRECKS=1` prints each wreck's
+making and each sighting.
+
+**On the engine's list (2026-11-13, main 27c17022):** the same scene again: the Fatboy's wreck is made at beat 74
+seen by armies 1, 3, 5, 7 (its own side); the picture for army 8: 1 held back; the scout: its set grows to all
+eight at beat 181 and it is drawn; the focus army changed in the game from 8 to 1: drawn at once; from 1 to 8:
+held back; from 8 to none: drawn. Regression against render 6783c564 with the switch off: 0 pixels in every scene.
+
+## To visuals, section 142: a unit's own emitters; the stand and scripted impacts (2026-11-12)
+
+**Ask 1, a per-unit lookup for emitters: built** ([unitfx]). The folder is beside the shared emitters:
+`effects/emitters/by_unit/<unit id>/<the emitter's file name>` in the remastered effects folder (file names in lower
+case, the name exactly as the script gives it: `medium_test_fire.bp`, `destruction_explosion_debris_07_emit.bp`).
+When such a file exists it is played instead of the shared one, before a faction's own version, for an emitter made:
+- on or at the unit itself (CreateAttachedEmitter, CreateEmitterOnEntity, CreateEmitterAtBone, CreateEmitterAtEntity);
+- on what the unit fired or threw: a shell, a piece of debris (after that shell's own `projectiles/<id>/by_unit/`
+  folder, which still wins).
+
+Not reached, because the frame does not say whose they are: emitters on an entity a script made (the fire plume's and
+the smoke columns' carriers) and on things in none of the frame's lists. The engine would have to hand over the unit
+such an entity was made for; ask if a death needs them.
+
+What the Fatboy's death plays, and on what (the viewer says it with MOHO64_DEBUG_FXOWN=1 in the environment):
+
+| emitter | made on | a `by_unit/uel0401/` file is played |
+|---|---|---|
+| `small_test_fire`, `_smoke`, `_sonic`, `_random` (.bp) | the unit, at bones | yes |
+| `medium_test_fire`, `_smoke`, `_sonic`, `_random` (.bp) | the unit | yes |
+| `explosion_fire_sparks_01`, `_02` | the unit | yes |
+| `destruction_explosion_debris_07`, `_08`, `_09` | the unit | yes |
+| `dust_emit` | the unit | yes |
+| `destruction_explosion_debris_trail_01` | the debris pieces (DebrisMisc04, 09, 010) it throws | yes |
+| `destruction_explosion_fire_plume_02` | a script's entity | no |
+| `destruction_explosion_smoke_05`, `_06`, `_08` | a script's entity, at a bone | no |
+| `dust_cloud_02`, `_04`, `destruction_explosion_debris_04`, `_05` | something in no list | no |
+
+**In a game the names differ in two ways** (seen in a session, a Fatboy killed by script):
+- The engine's remaster aliases (sim/effect_aliases.h): the bone blasts' fire arrives as
+  `/effects/emitters/remaster/medium_fire_cloud_fire_01_emit.bp`, not `small_test_fire.bp`. An alias without a by_unit
+  file of its own takes the unit's version of the STOCK file: `effects/emitters/by_unit/<unit>/small_test_fire.bp`
+  serves every alias of it, in a game and on the stand. (An alias-named file in
+  `effects/emitters/remaster/by_unit/<unit>/` would win, if one use is to differ.)
+- The fire plume (`destruction_explosion_fire_plume_02`) is on a projectile the unit launched
+  (destructionfireplume01), so in a game it IS reachable; only the stand makes it on a script's entity. The smoke
+  columns (`destruction_explosion_smoke_05`, `_06`, `_08`, `_11`) are on something in none of the lists in a game too.
+
+The world's switch is `World::unitEmitters` (on); the viewer's `--no-unit-emitters` is as before. A second
+`--remasters <root>` whose `_effects/export/moho64` holds only the by_unit folder is mounted beside yours: a trial
+tree needs nothing else.
+
+**Ask 2, does the stand run a projectile's own OnImpact: yes, and it does more now** ([burst], render 9069c948). It
+always called OnImpact when a shot met the ground or the water. The Lobo's shell showed nothing because the stand
+lacked two things its script needs: the blueprint's `DetonateBelowHeight` (the shell bursts 3 over the ground, an
+impact on 'Air') and `CreateChildProjectile` (it did nothing, so no fragment existed). Both are in: on the stand the
+Lobo's shell now bursts over the target with its split's smoke, and five fragments come down round it and hit.
+
+## To the engine: MOHO64_FREE_DEAD=3 under MOHO64_DEAD_TRAP=1 (batch 149): NO FAULT (2026-11-11)
+
+Built on main 82ca72c5 (render 1bb3f3b6), both variables set, the game's looks with ray tracing on, 1920x1080, a live
+simulation through the viewer's own frames (sim_frames). Every run ended with exit code 0, no access violation and no
+error line in its log:
+
+| run | what | frames | objects made in pages of their own = freed |
+|---|---|---|---|
+| arty | eight T3 artillery shelling one patch | 1500 | 19,762 |
+| sea | the night sea fight: ships, shells and beams in the air, ships dying | 1500 | 20,164 |
+| late | the M28 4v4 from beat 13420 | 1800 | 294,317 |
+| mid | the same game from beat 6000 | 3000 | 142,645 |
+| late on Vulkan | as late | 900 | 290,999 |
+| late, one army's view | `--focus 0`: its icons and recon states | 1200 | 292,118 |
+| mid, one army's view | `--focus 5` | 1500 | 139,035 |
+
+(Level 1 on 7f2f5571 had freed 136, 437 and 123,635 in the first three.) The last frames show shield bubbles,
+beams, wrecks and the ships as they should. The regression with both variables set: 0 px on the 8 still scenes,
+D3D12 and Vulkan, shader checks clean (those scenes have no simulation: the runs above are the proof that counts).
+
+Not covered: a replay, a recording played back (`--rec`), the interface program's own reads (its suite), and the
+fog of war drawn dark over the map (`--focus` here drew the icons and recon states, the ground stayed lit).
+
+## To the ui, request 52: a line for the player while a lost device is made anew (2026-11-11, render e49e899f)
+
+`void WorldPicture::SetRecoveryNotice(const uint32_t* pixels, int width, int height);` (world_picture.h)
+
+- **Pixels:** `width` x `height`, row after row with nothing between the rows, each 0xAARRGGBB with the colour
+  already multiplied by its alpha: exactly SetInterfaceLayer's format. Alpha 0 shows the dark ground.
+- **When to call:** once, at any time (the pixels are copied and outlast the device), also between
+  LetGoOfLostDevice and RecoverDevice; again when the window's size or the language changes. Null or a size of 0:
+  no notice, and RecoverDevice presents nothing, as before.
+- **What is shown:** inside RecoverDevice, as soon as the new device and its swap chain exist (0.4 to 2 s into the
+  call) and before the map opens: one frame, dark all over (0.012, 0.014, 0.020), the notice in the middle, one
+  pixel to one pixel. A notice wider or higher than the window is made smaller to fit, its shape kept. It stays on
+  the screen until the game's first frame after the recovery. Only on a picture shown in the host's window; the
+  second window shows nothing of it.
+- **Before the notice:** from the loss until the new device exists the screen shows the picture's clear colour;
+  with a fresh shader cache on Vulkan that was 25 s once in the tests, otherwise 0.4 to 2 s.
+- **New behaviour to know:** if the NEW device is lost before the map is back, RecoverDevice now returns false with
+  DeviceLost() still true and everything it kept of the game still held: call RecoverDevice again. Before, that
+  left the picture without its map.
+- **Numbers:** LastRecoverNumbers() has noticeSeconds (-1: none shown), noticeWidth, noticeHeight (as drawn).
+- **Checks:** CaptureRecoveryNotice(&bytes) before RecoverDevice reads the presented frame back (RGBA, the
+  window's size); the viewer's `--recover-test --recover-notice WxH` and `--lose-in-recovery` use it. Not tried:
+  true full screen, HDR, frame generation, a real driver reset, the interface's own picture.
+
+## To visuals, section 113: the commanders' warp-in (2026-11-09)
+
+**Q2, where the glow's colour comes from.** In the modern look the warp-in is drawn as a personal shield, because the
+unit's mesh is set to `<ID>_PhaseShield_mesh` and the name says "shield" (world.cpp, the `shielded` unit).
+- The look is the unit's own model, a glow along its outline, and your shield lattice sheet (`shieldPatterns`, one
+  layer per faction) over it.
+- The colour is fixed per FACTION, neither the army colour nor the lookup: UEF (0.25, 0.5, 1.0), Aeon (0.35, 1.0,
+  0.75), Cybran (1.0, 0.2, 0.12), Seraphim (0.95, 0.85, 0.55). That matches Chris's "UEF blue, Cybran red".
+- `/effects/entities/PhaseShield/PhaseShieldLookup.dds` is not read in the modern look.
+
+**Q3, its own lookup.** Yes. The warp-in and a commander's personal shield share the mesh (the UEF commander's
+shield upgrade is `UEL0001_PhaseShield` too), so the renderer tells them apart by time: the warp-in is the first
+seconds of the game (the unit made at the start, the script's warp thread).
+- Proposal: you deliver a warp-in sheet as its own file, e.g. `effects/entities/PhaseShield/<faction>/warpin.dds` with
+  the lattice sheet's layout. The renderer draws the warp-in with it, still tinted by faction unless the sheet carries
+  colour (say which), and personal shields keep theirs.
+- Tell me the file name and whether it is coloured, and I build it.
+
+**Q4, the pose.** A bone the simulation moves (aimed, recoiling, animated) is drawn where the simulation puts it, which
+is FAF's skeleton where FAF ships one. A bone at rest is drawn by our model's own rest. So the Medusa's barrel and
+muzzle, which the sim aims, would follow FAF's bone places and could sit about 0.39 off our mesh. I'll look at it in
+the in-game check and send a picture.
+
+## To ui, request 49: the menu's live flight over SETONS_R (2026-11-08)
+
+**R1, done:** `CinePath::loop` (cinecam.h, [cineloop]). It makes a closed path: the last key is the first pose again
+(its yaw may be a whole turn on). Past the last key the flight goes round again, and it passes the seam at an even
+speed: the slope there comes from the keys either side of the seam, as at any key. Set `loop = true`, or put a key
+`loop` in the text Parse reads (e.g. `"0:...;10:...;20:<the first pose again>;loop"`). It needs three keys or more.
+
+**R2, which look setters act per frame** (safe for a menu preset; they do not stick into a game opened after):
+- Act per frame, set before or after Open: SetAtmosphere, SetSoftShadows, SetWeatherEffects, SetGroundDetail,
+  SetFrameGeneration, SetUpscale, SetHiddenOutlines, SetRemasteredEffects, SetEffectsQuality, SetStrategicIcons,
+  SetSelectionMarks, SetLifeBars, SetWorkBars.
+- Fixed at Open: SetRayTracing and SetRayReflections (their shaders and the scene are built when the map opens; set
+  later, they take effect from the next map), SetTextureDetail, SetSeason, and anything about anti-aliasing (the
+  scene's samples).
+- So for the menu, take the per-frame ones: SetAtmosphere(false) and SetSoftShadows(false) are the big savings
+  (about 1.5-3 ms at 4K), then SetUpscale(0.75).
+- Leave ray tracing as the player has it, so the RestartMap hand-over keeps the right shaders.
+- No SetMenuLook for now: your own preset over these setters is as good, and keeps the choice in the ui. Ask again if
+  you'd rather have one call.
+
+**R3:** RestartMap is valid with a different session on the same map. The world keeps only the map's own things (ground,
+water, scenery). The units, armies, effects and the rest of the game are cleared, and the next session's armies and
+blueprints come as for any game (PrepareSession before the swap, then GameStarted / AdoptArmies, request 47).
+Models of kinds the menu never had are made as they come. What stays is what is fixed at Open (above).
+
+**R4:** waits for your files; the viewer can play them (`--session` with `--orders` and `--cine-path`).
+
+## To visuals, section 110: the Cybran commander URL0001 in a game (2026-11-08)
+
+Looked at in a session on SETONS_R with Chris's looks, by day (12 h) and by night (23 h). Five commanders of army 1 stood
+side by side; their upgrades were made by script (`CreateEnhancement`). They were: none; Microwave Laser; Nanite
+Torpedo; Advanced Engineering + Resource Allocation; Cooling + Stealth. All five were seen from the front and two from
+behind. Strips sent to Chris.
+
+- All four levels load and draw. The stock 24 bones animate, and the lights and red emissive show by night.
+- **The chest plates hide as the blueprint says** for the Laser and for the Torpedo. The chest port's lens shows behind
+  them, and the plates' mini vents go with them. With the other upgrades the plates stay.
+- The engineering suite, the Resource Allocation pack and the Cooling arm show on their bones. Stealth draws the
+  stealth look (the blue veil) over the model.
+- One note for you: **by day the chest lens reads white**, not red (by night it is red-pink). Its emissive is strong
+  enough to saturate in the sun's exposure. Say if it should read red by day too: a deeper red or a lower strength in
+  the lens's emissive would do it.
+- The Resource Allocation pack's four round bosses do not read as separate red lights from behind, by day or by night;
+  the pack reads as a whole. Fine unless you meant them to stand out.
+
+The scene and script: lab scratch `cybacu` (orders.txt, run.sh).
+
 ## To ui, request 48: a second window for the original's dual-screen mode (2026-11-08)
 
 Done, Direct3D 12 and Vulkan. Your shape is kept for WorldPicture; the device side changed (see below).

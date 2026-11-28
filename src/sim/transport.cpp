@@ -88,6 +88,14 @@ struct TransportTaskData {
   bool rectHeld = false;  // CUnitCallTeleport+0x39: the unit's o-grid rect is reserved
 };
 
+int TransportTaskChildren(const BuildTask& t, BuildTask** out) {
+  int n = 0;
+  if (!t.tdata) return 0;
+  if (t.tdata->child) out[n++] = t.tdata->child.get();
+  if (t.tdata->work) out[n++] = t.tdata->work;
+  return n;
+}
+
 void FollowAttachBone(Sim& sim, Unit* u, Entity* p, int pass);
 
 namespace {
@@ -125,6 +133,12 @@ Unit* UnitRef(Sim& sim, uint32_t ref) {
   Entity* e = sim.FindEntity(ref);
   return e && e->kind == Entity::Kind::Unit && !e->destroyQueued ? static_cast<Unit*>(e) : nullptr;
 }
+// The unit's ferry link (u+0x4c8, written at 0x625752..0x62579c) is a weak link in the original: it empties by
+// itself when the ferry's object is destroyed, and the load's filter (0x625202 on) and the ferry's (0x60e4a1) ask
+// it for non-null. Ours keeps a plain reference, so ask whether it still resolves: before, a unit whose assigned
+// ferry was destroyed kept the stale reference, no ferry took it again and its wait polled for ever. (READ, not
+// run: order audit D5.2.)
+bool FerryLinked(Sim& sim, const Unit* u) { return u->ferryUnit && sim.FindEntity(u->ferryUnit); }
 const NamedFootprint& Fp(const Unit* u) {
   static const NamedFootprint one{"", 1, 1, 1, 0, 0, 0, 0};
   return u->blueprint && u->blueprint->hasFootprint ? u->blueprint->footprint : one;
@@ -397,12 +411,35 @@ bool AssignSlot(Sim& sim, TransportObj& T, Unit* cu, int requested) {
 // with "TransportDamage" (StorageSlots > 0), whose OnKilled destroys it in the same beat. Ours left it out (only
 // the transport's own attaches), the external factory's KillUnitBeingBuilt killed it normally and its death thread
 // removed it three beats later.
+// (2026-11-21) It walked every unit of the sim for each call: 5.6 us a call at 3,000 units, 0.14 ms a beat of a late
+// four-AI game through Unit:GetCargo alone. The units whose parentId is the transport's are all in the sim's list of
+// the listed units that hang on something (Sim::AttachedUnits: exactly the units of units_ with a parentId, kept by
+// the only writers of either); taken from there and put in id order (units_'s), and tested then one by one in that
+// order as the walk tested them, they are the walk's list. MOHO64_CARGO_CHECK=1 makes the walk beside and compares.
 std::vector<Unit*> LoadedUnits(Sim& sim, const Unit* tu) {
   std::vector<Unit*> out;
   uint32_t ref = EntityRef(tu);
-  for (Unit* u : sim.units())
-    if (!u->destroyQueued && u->parentId == ref && !InCat(sim, u, "UPGRADE") && !State(u, US("Refueling")))
-      out.push_back(u);
+  for (Unit* u : sim.AttachedUnits())
+    if (!u->destroyQueued && u->parentId == ref) out.push_back(u);
+  std::sort(out.begin(), out.end(), [](const Unit* a, const Unit* b) { return a->id < b->id; });
+  out.erase(std::remove_if(out.begin(), out.end(),
+                           [&](Unit* u) { return InCat(sim, u, "UPGRADE") || State(u, US("Refueling")); }),
+            out.end());
+  static const bool check = getenv("MOHO64_CARGO_CHECK") && strcmp(getenv("MOHO64_CARGO_CHECK"), "0");
+  if (check) {
+    std::vector<Unit*> walk;
+    for (Unit* u : sim.units())
+      if (!u->destroyQueued && u->parentId == ref && !InCat(sim, u, "UPGRADE") && !State(u, US("Refueling")))
+        walk.push_back(u);
+    if (walk != out) {
+      Logf(LogLevel::Error, "moho64 MOHO64_CARGO_CHECK: the loaded units of 0x%x differ from the walk's at beat %u (%zu / %zu)",
+           tu->id, sim.tick(), out.size(), walk.size());
+      fprintf(stderr, "moho64 MOHO64_CARGO_CHECK: the loaded units of 0x%x differ from the walk's at beat %u\n", tu->id,
+              sim.tick());
+      abort();
+    }
+    ++sim.cargoChecks;
+  }
   return out;
 }
 
@@ -560,7 +597,7 @@ void ClearWaitingFormation(TransportObj& T) {  // vt+0x98: the formation deleted
 
 void AttachUnit(Sim& sim, Unit* child, Unit* parent, int parentBone, int childBone) {
   if (child->parentId != EntityRef(parent)) child->attachSeq = sim.NextAttachSeq();  // (the views' child order)
-  child->parentId = EntityRef(parent);
+  sim.SetParentId(child, EntityRef(parent));
   child->attachOffset = {};
   child->parentBone = parentBone;
   child->ownBone = childBone;
@@ -594,7 +631,7 @@ void CatchUpCargo(Sim& sim, Unit* child) {
 void DetachUnitFrom(Sim& sim, Unit* child, bool skipBallistic) {
   if (!child->parentId) return;
   CatchUpCargo(sim, child);
-  child->parentId = 0;
+  sim.SetParentId(child, 0);
   child->attachFull = false;
   SetState(child, US("Attached"), false);
   child->transportedBy = 0;
@@ -641,7 +678,11 @@ void NotifyDetachedMotion(Sim& sim, Unit* child, bool skipBallistic) {
     SetUnitLayer(sim, child, "Air");
   }
   AirNotifyDetached(sim, child);
-  if (CanFly(child)) AirWarp(sim, child);
+  // (NotifyDetached 0x6b9570..0x6b9728 writes no smoothed terrain height m+0x54: a flier let go climbs from the one it
+  // had before it docked. Seen: FAF 3840 pro replay 1v1_4, army 1's bomber 0x1000b1 docked on the staging platform
+  // 0x1001c2 from 10875 (it came from (135, 735), terrain 15.54) leaves it at 10885: the original's m+0x54 is 16.54
+  // (15.54 + one step), ours had taken the ground under the dock (26.96) and climbed 11 more.)
+  if (CanFly(child)) AirWarp(sim, child, false);
   sim.MarkUnitsMoved();
 }
 
@@ -1051,7 +1092,7 @@ bool TransportHasCargo(const Unit* u) {
 // free motion, everything else starts to fall, both on the Air layer. Unit state Attached stays: nothing told the
 // unit of a detach (seen in the original's records).
 void AttachParentGone(Sim& sim, Unit* u) {
-  u->parentId = 0;
+  sim.SetParentId(u, 0);
   // (all of it is the motion's, and a unit still being built has no motion step: MotionTick 0x6b9d10 returns at
   // 0x6b9d2c / 0x6ba1ca for IsBeingBuilt, vt+0x34. Seen: MP1 12891, 13052, 13082, army 4's engineers 0x40012e,
   // 0x400043 and 0x40011f, killed while being built and sunk on FAF's sinker: when the shell is gone at the sea floor
@@ -1198,7 +1239,7 @@ void AttachedUnitsTick(Sim& sim) {
       Entity* p = sim.FindEntity(u->parentId);
       if (!p || p->destroyQueued) {
         if (u->attachFull && pass == 0) {  // orphaned cargo starts to fall
-          u->parentId = 0;
+          sim.SetParentId(u, 0);
           u->attachFull = false;
           SetState(u, US("Attached"), false);
           u->transportedBy = 0;
@@ -1281,6 +1322,21 @@ void TransportOnKillEnd(Sim& sim, lua_State* L, Unit* u) {
   if (u->transport) TransportDetachAll(sim, *u->transport, true);
 }
 
+// Unit::OnDestroy 0x6a88d0, a unit that was NOT killed (unit+0xa1 clear, 0x6a8916), after SetDead and the flag
+// (0x6a8a26 / 0x6a8a31): a unit carried by another (GetTransportedBy, unit+0x4c0) that is not dead (vt+0x28) is let
+// go by its carrier, TransportDetachUnit(u) (vt+0x34, 0x6a8a2b..0x6a8a76): the footprint test under an Air carrier,
+// Unit::DetachFrom, the pickup list, the script's OnTransportDetach; then the link is cleared (0x6a8a78..). (A killed
+// unit lost the link in Unit::Kill and gets none of this.) Seen (scene d3_7 against the original): two tanks
+// destroyed in flight: each transport's OnTransportDetach comes in that beat's destroy pass (FAF's script gives the
+// transport its speed back there); ours made no callback and the transports stayed slow.
+void TransportOnDestroyCarried(Sim& sim, Unit* u) {
+  if (!u->transportedBy) return;
+  Entity* e = sim.FindEntity(u->transportedBy);
+  Unit* C = e && e->kind == Entity::Kind::Unit ? static_cast<Unit*>(e) : nullptr;
+  if (C && !C->dead && C->transport) TransportDetach(sim, *C->transport, u);
+  u->transportedBy = 0;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Command tasks
 
@@ -1303,6 +1359,24 @@ void LandingMove(Sim& sim, Unit* t, Vec3 p, bool newTask = true) {
   if (newTask) AirSetFirstGoal(sim, t, p);
 }
 
+// A transport's new move task links command c (CUnitMoveTask ctor 0x6180e0: its listener node at the tail of the
+// command's list, 0x61827f..0x6182ac): its entry goes to the end of c.moveLinks (an older entry of the same unit is
+// of a move that has ended). Before, RetargetUnloadMoves took the transports that hold c in their queues, by id: the
+// guard of a ferrying transport (CUnitFerryTask ctor B, its route the guarded one's commands) holds no such command
+// and was never re-goaled, and the others were re-goaled by id, not in the order they linked. Seen: 4v4_setons_1 (FAF
+// 3840) 12229, the player drags the drop point of army 5's ferry: the transports 0x500151, 0x50014c (both holding
+// the Ferry) and 0x500152 (guarding) linked their landing moves at 11848, 11935 and 12010; the original's new spots
+// (911.5, 597), (904.5, 605), (904.5, 597) are theirs in that order; ours gave 0x50014c the first, 0x500151 the
+// second and left 0x500152 on its old spot.
+void LinkMoveListener(UnitCommand* c, Unit* u, const std::shared_ptr<TransportTaskData>& d) {
+  if (!c || !d) return;
+  const uint32_t ref = EntityRef(u);
+  auto& L = c->moveLinks;
+  L.erase(std::remove_if(L.begin(), L.end(), [ref](const UnitCommand::MoveLink& m) { return m.unitRef == ref; }),
+          L.end());
+  L.push_back({ref, std::weak_ptr<void>(d)});
+}
+
 enum { kLoad = 1, kCall = 2, kUnload = 3 };
 
 // --- the transport's load (CUnitLoadUnits 0x624b70 / 0x625950) ---------------------------------
@@ -1316,7 +1390,7 @@ void LoadDoTask(Sim& sim, Unit* T, TransportTaskData& d) {
   std::vector<Unit*> L;
   for (uint32_t r : d.cargo) {
     Unit* u = UnitRef(sim, r);
-    if (!u || u->dead || u->parentId || State(u, US("WaitingForTransport")) || u->ferryUnit) continue;
+    if (!u || u->dead || u->parentId || State(u, US("WaitingForTransport")) || FerryLinked(sim, u)) continue;
     Vec3 dv = Sub(T->position, u->position);
     d.picks.push_back({r, Dot(dv, dv)});
   }
@@ -1350,7 +1424,26 @@ void LoadDoTask(Sim& sim, Unit* T, TransportTaskData& d) {
       // pickup facing by a few 1e-6 rad)
       float inv = 1.0f / static_cast<float>(d.assigned);
       d.pickupPoint = {d.pickupPoint.x * inv, inv * d.pickupPoint.y, inv * d.pickupPoint.z};
-      if (CanFly(T)) AirPrepareMove(sim, T, &d.pickupPoint);
+      // 0x6255e1..0x625619: Unit::PrepareMove 0x62b780 for every transport that is not a staging platform (spacing
+      // 0, a zero rect, the army's UseWholeMap), then 0x62561e..0x6256c4: ReserveOgridRect 0x6ab6f0 takes the
+      // transport's footprint rect at the prepared point (x0 = fistp(x - sizeX / 2), z0 = fistp(z - sizeZ / 2), as
+      // 16-bit). A flying transport's landing move takes its own rect in the same pass (state 1), and a landed
+      // one's is given back by its air motion's touchdown block within the beat (0x6bfb1d..0x6bfb40, READ:
+      // FreeLandRectOnTouchdown), so this rect shows only inside the command stage it is made in: a second
+      // transport whose load starts later in the same stage with its cargo's centre on the first's rect gets a
+      // point beside it. The dtor frees whatever rect the transport holds (EndLoad). (READ, order audit D5.1; seen
+      // in ours with the scene d5_1: before, the second transport of that scene took the first's point.)
+      if (CanFly(T)) {
+        AirPrepareMove(sim, T, &d.pickupPoint);
+      } else {
+        static const float none[4] = {0, 0, 0, 0};
+        GroundPrepareMove(sim, T, &d.pickupPoint, none, 0);
+      }
+      const NamedFootprint& tfp = Fp(T);
+      const int x0 = static_cast<int16_t>(std::nearbyint(d.pickupPoint.x - tfp.sizeX * 0.5f));
+      const int z0 = static_cast<int16_t>(std::nearbyint(d.pickupPoint.z - tfp.sizeZ * 0.5f));
+      const int rr[4] = {x0, z0, x0 + tfp.sizeX, z0 + tfp.sizeZ};
+      GroundReserveRect(sim, T, rr);
     } else {
       d.pickupPoint = T->position;
     }
@@ -1385,6 +1478,7 @@ void LoadDoTask(Sim& sim, Unit* T, TransportTaskData& d) {
 
 int TickLoad(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
   TransportObj& O = *T->transport;
+  if (t.waitUntil > sim.tick()) return kTaskRunning;  // (a staging platform's 10-beat waits, states 3 and 4)
   // 0x625979: a teleporter without a destination (no beacon, or a dead one) gives up, every run
   if (O.isTeleporter && NoTeleportDest(GetTeleportDest(sim, O))) {
     Logf(LogLevel::Info, "No teleport destination set for this teleporter. Cancelling teleportation task.");
@@ -1454,6 +1548,16 @@ int TickLoad(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
         t.state = 3;
         return kTaskRunning;
       case 3:
+        // 0x625cc1..0x625cf6: a staging platform (task+0x80) has no 300-beat limit: while a unit is still on its
+        // way (TransportGetPickupUnitCount vt+0x1c) it looks again in 10 beats, then state 4 (return 1)
+        if (O.isAirStaging) {
+          if (PickupUnitCount(sim, O) != 0) {
+            t.waitUntil = sim.tick() + 9;
+            return kTaskRunning;
+          }
+          t.state = 4;
+          return kTaskRunning;
+        }
         ++d.counter;
         if (PickupUnitCount(sim, O) != 0 && d.counter <= 300) return kTaskRunning;
         // 0x625d34..0x625d7f: the waiting units join the cargo (AddAll); a teleporter with cargo left goes round
@@ -1469,6 +1573,26 @@ int TickLoad(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
         }
         d.success = d.counter <= 300;
         return d.success ? kTaskDone : kTaskFailed;
+      case 4: {
+        // 0x625da9..0x625e5d (staging only): while the platform holds loaded units (TransportGetLoadedUnits(out, 1)
+        // vt+0xc: attached, not UPGRADE, not Refueling) it stays as it is, TransportLoading with its order current,
+        // and looks again in 10 beats. Once they are gone the units that had found no bone (the waiting list,
+        // vt+0x8c) become the cargo: any -> state 0 again (return 1); none -> success, over.
+        // (GetLoadedUnits' flag 1 leaves out stored units; LoadedUnits does not tell them apart: a staging platform
+        // that is no CARRIER and has storage slots is not known to me.)
+        if (!LoadedUnits(sim, T).empty()) {
+          t.waitUntil = sim.tick() + 9;
+          return kTaskRunning;
+        }
+        d.cargo = O.waiting;
+        std::sort(d.cargo.begin(), d.cargo.end(), [&sim](uint32_t a, uint32_t b) { return IdOfRef(sim, a) < IdOfRef(sim, b); });
+        if (!d.cargo.empty()) {
+          t.state = 0;
+          return kTaskRunning;
+        }
+        d.success = true;
+        return kTaskDone;
+      }
       default:
         return kTaskRunning;
     }
@@ -1478,8 +1602,13 @@ int TickLoad(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
 
 void EndLoad(Sim& sim, Unit* T, TransportTaskData& d) {
   Callback(sim, T, "OnStopTransportLoading");
+  GroundFreeRect(sim, T);  // 0x624cfb..0x624cfe: FreeOgridRect 0x6ab760 on the transport, whatever rect it holds
   SetState(T, US("TransportLoading"), false);
-  SetState(T, US("HoldingPattern"), false);
+  // (HoldingPattern stays: the dtor 0x624cc0 clears only TransportLoading (0x624d0c, unit+0x4a0 &= ~0x100); the state is
+  // written only by the load's own TaskTick state 0 (set 0x625a21, cleared 0x625ab0). Seen: FAF 3840 pro replay 4v4_2,
+  // army 7's transport 0x700077 (xsa0104) on a TransportReverseLoadUnits: its load task ends at 9547 while it holds;
+  // the original's record of 9547 still has HoldingPattern (TransportLoading off), cleared by the next load's state 0
+  // at 9548; ours dropped both at 9547.)
   if (!T->transport) return;
   ClearWaitingFormation(*T->transport);  // dtor 0x624cc0: TransportClearWaitingFormation (vt+0x98)
   if (!d.success) {
@@ -1509,6 +1638,12 @@ int TickCall(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d, const BuildT
   // army 5's transport 0x5000ab dies while its cargo, the engineer 0x500076, waits in state 0 (asked at 9285): the
   // original's call ends at 9294 (9285 + 9), ours at once (9289).
   if (t.waitUntil > sim.tick()) return kTaskRunning;
+  // The walk of state 1 is a NewMoveTask child on the thread (CUnitCallTransport 0x5ffc70 pushes it and returns):
+  // while it runs the call task is not ticked at all, so none of its transport tests below comes before the walk has
+  // ended. Seen: FAF 3840 pro replay 2v2_4, army 2's ferry 0x200030's load ends at 8025 while its cargo (0x200006,
+  // 0x20003d, 0x200062, 0x2000c9 ...) walk to their pickup cells: the original's cargo walk on with TransportLoadUnits
+  // and their states; ours failed the calls at 8026 and dropped the orders.
+  if (t.state == 2 && d.moving && u->motion.hasGoal) return kTaskRunning;
   if (!T || T->dead || !T->transport) return kTaskFailed;
   if (t.state != 0 && !State(T, US("TransportLoading"))) return kTaskFailed;
   TransportObj& O = *T->transport;
@@ -1628,10 +1763,18 @@ void EndCall(Sim& sim, Unit* u, TransportTaskData& d) {
   // M28 cleared the transport's load at 1615 (the load's dtor aborts the walker's navigator; its move ends, then its
   // call fails, in the next command stage): the original's engineer is out of Moving at 1616, ours kept it until
   // its next order's task four beats later.
-  const bool walking = d.moving;
+  // The walk's dtor runs whole before the call's own dtor (CTask::TaskInterruptSubtasks, as EndCallTeleport /
+  // EndCallStaging): Moving off, then its AbortMove (0x618884) -> MakeIdle -> SetWaypoints(0, 0) -> CheckCollisions,
+  // while the unit still holds WaitingForTransport / TransportLoading (the call's dtor 0x5ff7f0 clears those after).
+  // UnitIgnores 0x62eea0 lets a WaitingForTransport unit go to IsHigherPriorityThan (0x62efd9..0x62f012), where it,
+  // standing now, outranks a mover. Seen (oracle probe P5Q1): FAF 3840 pro replay 4v4_4 11020, army 2's engineers
+  // 0x20001f / 0x200035 walking to the transport 0x2000a6 whose load failed: the original's 0x20001f predicts nothing
+  // against 0x200035 (still walking); ours cleared WaitingForTransport first, made a record against it and side-
+  // stepped at 11021.
   if (d.moving) {
     d.moving = false;
     SetState(u, US("Moving"), false);
+    if (!u->clearKeepsMove) MotionStop(u);
   }
   SetState(u, US("TransportLoading"), false);
   SetState(u, US("WaitingForTransport"), false);
@@ -1659,8 +1802,8 @@ void EndCall(Sim& sim, Unit* u, TransportTaskData& d) {
   // already: AbortMove on the idle navigator -> MakeIdle -> SetWaypoints(0, 0) builds the brake spline afresh from
   // the speed and facing of now. Seen: Skirmish 1616, that engineer 0x200022: stopped at 1615 by the transport's load
   // dtor 0x624dbf, its call ends at 1616 and the walk's dtor brakes again; the original's 1616 point is the fresh
-  // brake's (z 423.774933), ours went on along the first brake (423.774902).
-  if (walking && !u->clearKeepsMove) MotionStop(u);
+  // brake's (z 423.774933), ours went on along the first brake (423.774902). (That abort is made at the top now, as
+  // the walk's dtor comes first.)
 }
 
 // --- unload (CUnitUnloadUnits 0x625ee0 / 0x626390) ---------------------------------------------
@@ -1668,10 +1811,44 @@ void EndCall(Sim& sim, Unit* u, TransportTaskData& d) {
 std::shared_ptr<UnitCommand> NewCommand(Sim& sim, CommandType type);
 void Append(Unit* u, const std::shared_ptr<UnitCommand>& c);
 
+// Entity::GetAttachedEntities 0x5bdc10 (entity+0x17c) not empty: anything hung on T, a unit (whatever attached it)
+// or a plain entity (a shield bubble hangs on its owner: FAF shield.lua, AttachBoneTo(-1, Owner, -1)).
+bool AnyEntityAttached(Sim& sim, const Unit* T) {
+  const uint32_t ref = EntityRef(T);
+  for (Unit* o : sim.units())
+    if (!o->destroyQueued && o->parentId == ref) return true;
+  for (uint32_t r : sim.attachedEntities)
+    if (const Entity* e = sim.FindEntity(r))
+      if (!e->destroyQueued && e->attachParent == ref) return true;
+  return false;
+}
+
 int TickUnload(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
   TransportObj& O = *T->transport;
 
-  if (!TransportHasCargo(T)) return kTaskDone;
+  // The landing move (state 2's NewMoveTask 0x6190a0) sleeps the thread until the navigator's event: while it runs
+  // nothing of this task is called, the two tests below included. Seen (scene d3_7 against the original): two
+  // transports whose cargo is destroyed on the way (245) fly on in Moving + TransportUnloading to their drop points
+  // and end the unload there; ours asked the tests every beat and stopped both in the air at 246.
+  if (d.moving) {
+    if (T->motion.hasGoal) return kTaskRunning;
+    d.moving = false;
+    SetState(T, US("Moving"), false);  // its dtor clears it
+    EndMoveTaskReservation(T);          // ... and frees its landing spot (0x618700)
+    // ... and, whatever ended the move (the navigator's Succeeded, or the Aborted of FAF's AirTransportUnit script,
+    // which calls navigator:AbortMove() when the transport stops near its drop point), calls the navigator's
+    // AbortMove itself: the dtor 0x618700 takes its "abort" byte +0x90 afresh from the queue's +0x1c (0x6187f1..
+    // 0x61884e: 0 when no new order is clearing the queue, and the table 0x618998 says abort for 0) and calls vt+0x10
+    // (0x618877..0x618884). The motion's target is then the point one second ahead of where the unit is NOW. State 3
+    // sets the target again for an air transport (its own position), so this shows only when the run below ends the
+    // task. Seen (d3_7): the plain transport, nothing attached when it gets to its drop point, drifts on from there
+    // as the original's does; ours kept the stop point of the script's abort a beat earlier.
+    if (CanFly(T)) AirAbort(sim, T);
+  }
+  // 0x6263b7..0x6263d7: a run ends the task when the transport ENTITY's attached list (unit+8 vt+0x58 =
+  // GetAttachedEntities 0x5bdc10) is empty: any attached entity keeps it going, cargo or not (order audit D3.7;
+  // before: TransportHasCargo).
+  if (!AnyEntityAttached(sim, T)) return kTaskDone;
   if (d.specific && d.which.empty()) return kTaskDone;
   for (int guard = 0; guard < 4; ++guard) {
     switch (t.state) {
@@ -1682,6 +1859,11 @@ int TickUnload(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
         if (!O.isAirStaging && T->motion.bp && T->motion.bp->mobile()) {
           if (CanFly(T)) {
             LandingMove(sim, T, d.goal);
+            if (auto gc = d.goalCmd.lock()) {
+              LinkMoveListener(gc.get(), T, t.tdata);
+            } else if (!T->commands.empty()) {
+              LinkMoveListener(T->commands.front().get(), T, t.tdata);
+            }
           } else {
             TaskMoveToward(sim, T, d.goal);
           }
@@ -1690,6 +1872,12 @@ int TickUnload(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
           AirSpeedThroughEvent(sim, T);
         }
         t.state = 3;
+        // 0x626507..0x62650b: state 2 returns 0 always ("run the top task again at once"). With a move child
+        // pushed the top task is that move; with none (a staging platform, task+0x54, or a transport that is not
+        // mobile) it is the unload itself, so state 3 (the detach, the launch's Move) runs in this same pass, the
+        // pass of the dispatch (order audit D3.2; seen in ours with the scene d3_2: the platform's
+        // OnTransportDetach came one beat after the dispatch, and a beat's end showed it in TransportUnloading).
+        if (!d.moving) continue;
         return kTaskRunning;
       case 3: {
         if (d.moving) {
@@ -1709,11 +1897,32 @@ int TickUnload(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
             if (CanFly(u)) AirSetLandHeight(u, std::numeric_limits<float>::infinity());
             if (!mv) {
               mv = NewCommand(sim, CommandType::Move);
-              mv->pos = {cx + fp.sizeX * 0.5f, d.goal.y, cz + fp.sizeZ * 0.5f};
+              // 0x626904..0x626922: COORDS_ToWorldPos 0x50b0f0 of the goal cell with T's footprint: the height of
+              // the ground there, or of the water above it unless the footprint's caps have bit 2
+              mv->pos = {cx + fp.sizeX * 0.5f, 0.0f, cz + fp.sizeZ * 0.5f};
+              const TerrainMap* m = sim.map();
+              if (m) {
+                mv->pos.y = m->TerrainHeight(mv->pos.x, mv->pos.z);
+                if (!(fp.caps & 2) && m->hasWater && m->waterElevation > mv->pos.y) mv->pos.y = m->waterElevation;
+              }
               mv->hasPos = true;
+              // 0x6269a3..0x6269e6: the issue data's formation index (+0x38) is 0, its orientation (+0x3c..+0x48)
+              // the zeroed static 0x10c7a58.. and its scale (+0x4c) 1.0 (0xdfec20), as CarrierLaunch's Guard: two
+              // or more launched aircraft make a formation at the goal when the first of them dispatches the Move
+              // (GenerateFormation 0x6e88d0). Seen (scene d3_2 against the original): two bombers launched at 291
+              // fly to their formation cells at the formation's speed; ours sent both to the one point.
+              mv->formIndex = 0;
+              mv->formQw = mv->formQx = mv->formQy = mv->formQz = 0;
+              mv->formScale = 1.0f;
             }
             ForgetUnitCommands(u);
             Append(u, mv);
+            // The launched unit's dispatcher asks only for state Attached (IAiCommandDispatchImpl::TaskTick
+            // 0x598f89), and the Move's clear has set its thread's counter to 0 (OnEvent 0x599030). The unload ran
+            // in the platform's own dispatch (no move child, so its thread was not re-linked behind its cargo's):
+            // a launched unit whose thread comes after the platform's dispatches the Move in this same pass. Seen
+            // (scene d3_2): the original's bombers are Moving at the end of the detach beat.
+            u->detachedAt = 0xffffffffu;
           }
           return kTaskDone;
         }
@@ -1792,6 +2001,14 @@ bool RunChild(Sim& sim, Unit* u, BuildTask& parent, TransportTaskData& d) {
     // 0 and the table 0x618998 says "abort" for 0): an aircraft's motion target becomes the point one second
     // ahead and its drive-through flag goes, until the ferry task gives it the next leg
     if (CanFly(u) && u->motion.arrived) AirAbort(sim, u);
+    // A land navigator is aborted too (0x618884, no goal test), after Moving went (0x6187bd): MakeIdle ->
+    // SetWaypoints(0, 0) makes the brake spline afresh and predicts again (0x5d2b69), now with the unit standing for
+    // UnitPriority. Seen (oracle probe P5A1, FAF 3840 pro replay 2v2_4): army 2's tank 0x200006, walking beside a
+    // ferry beacon, is assigned by the ferry's load at 7995: the load's AbortMove (first SetWaypoints(0, 0), 0x200104
+    // predicted against as the mover with priority), then the woken walk's dtor (second SetWaypoints(0, 0), 0x200006
+    // no longer Moving: 0x200104 yields, its record due 7995); 0x200104 resolves it at 7996 and its CheckCollisions
+    // moves the scout 0x200119's record to 7999, where the original brakes; ours braked at 8000.
+    else if (!CanFly(u) && !u->clearKeepsMove && u->motion.bp && u->motion.bp->mobile()) MotionStop(u);
   }
   return false;
 }
@@ -1811,7 +2028,7 @@ std::vector<Unit*> FilterTransportable(Sim& sim, Unit* T, const TransportTaskDat
   for (Unit* u : sim.units()) {
     if (u->army != T->army || !u->blueprint || !InCat(sim, u, "LAND")) continue;
     if (u->dead || u->destroyQueued || u->beingBuilt) continue;
-    if (!State(u, US("WaitForFerry")) || u->ferryUnit) continue;
+    if (!State(u, US("WaitForFerry")) || FerryLinked(sim, u)) continue;
     if (State(u, US("WaitingForTransport")) || State(u, US("Attached")) || u->parentId) continue;
     if (!canCommander && InCat(sim, u, "COMMAND")) continue;
     if (!CanCarryUnit(sim, O, u) || !HasSpaceFor(sim, O, *u->blueprint)) continue;
@@ -1967,6 +2184,7 @@ int TickFerry(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
         }
         FlyTo(sim, T, d, CmdPos(sim, *c), 0);
         d.legCmd = R[d.route];  // (the leg's move task links this point: RetargetUnloadMoves)
+        LinkMoveListener(R[d.route].get(), T, t.tdata);
         ++d.route;
         return kTaskRunning;
       }
@@ -2007,6 +2225,7 @@ int TickFerry(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
         }
         FlyTo(sim, T, d, CmdPos(sim, *c), 0);
         d.legCmd = R[d.route];  // (the leg's move task links this point: RetargetUnloadMoves)
+        LinkMoveListener(R[d.route].get(), T, t.tdata);
         return kTaskRunning;
       }
       case 4: {  // home: land there unless someone is waiting
@@ -2030,7 +2249,13 @@ int TickFerry(Sim& sim, Unit* T, BuildTask& t, TransportTaskData& d) {
 
 void EndFerry(Sim& sim, Unit* T, TransportTaskData& d) {
   EndChild(sim, T, d);
-  if (T->motion.hasGoal) MotionStop(T);  // navigator AbortMove (Ferrying still set: the land layer stays)
+  // 0x60e2c0: if the transport has a navigator, AbortMove (+0x10), with or without a goal, while Ferrying is still set:
+  // CUnitMotion::Stop keeps the land layer. Seen: FAF 3840 pro replay 4v4_setons_1 7179, army 0's transport 0x7b,
+  // landed (Land layer) on its Ferry, is killed by army 1's commander's self-destruct (a sim callback): the kill's queue
+  // teardown aborts it here, the land layer stays, and it lifts off only after the kill clean-up's stop (steering dtor)
+  // of 7180, from 7181 in the original. Ours skipped this abort for a landed transport (no goal); the clear's own stop
+  // then came after Ferrying was off, set the Air layer, and it lifted off at 7180.
+  if (T->motion.air || T->motion.nav) MotionStop(T);
   SetState(T, US("ForceSpeedThrough"), false);
   SetState(T, US("Ferrying"), false);
 }
@@ -2039,8 +2264,16 @@ void EndFerry(Sim& sim, Unit* T, TransportTaskData& d) {
 int TickWaitFerry(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
   if (RunChild(sim, u, t, d)) return kTaskRunning;
   if (t.waitUntil > sim.tick()) return kTaskRunning;
-  Unit* B = UnitRef(sim, d.beacon);
-  if (!B || B->dead) return kTaskDone;
+  // The beacon is a weak link (task+0x34) and the task asks only whether it is empty (0x60fcca..0x60fcda, before the
+  // states): it empties when the beacon's object is deleted at the beat's end, not when a script destroys it earlier
+  // in the beat, and a dying beacon is not asked for. Ours ended the wait for a beacon whose destruction was only
+  // queued (UnitRef) or that was dead. Seen: FAF 3840 pro replay 4v4_setons_1, beat 9094: the ferry route of army 2's
+  // transport 0xc889 goes while two engineers (0x200005, 0x20004f) ride it; their wait wakes in that same beat
+  // (asked every 9 beats since they were attached at 8860), finds the link still full, and ends at its next
+  // waking, 9103; ours ended it at 9094.
+  Entity* be = d.beacon ? sim.FindEntity(d.beacon) : nullptr;
+  Unit* B = be && be->kind == Entity::Kind::Unit ? static_cast<Unit*>(be) : nullptr;
+  if (!B) return kTaskDone;
   for (int guard = 0; guard < 4; ++guard) {
     switch (t.state) {
       case 0: {  // walk to a free spot beside the beacon (off its skirt)
@@ -2239,7 +2472,11 @@ int TickRefuel(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
   }
   TransportObj& O = *P->transport;
   if (P->layer == "Seabed" || P->layer == "Sub") {
-    if (u->parentId) TransportDetach(sim, O, u);
+    // 0x622096..0x6220da: the unit in state Attached (14, IsUnitState at 0x62209e) and P with a transport ->
+    // TransportDetachUnit(u) (vt+0x34). (READ, order audit D2.4; before: any unit with a parent, whatever its
+    // state. A unit Attached with no parent left is not let go here: what TransportDetachUnit 0x5e7170 does with
+    // one, after its two log lines 0x5e71b9..0x5e7202, was not read.)
+    if (State(u, US("Attached")) && u->parentId) TransportDetach(sim, O, u);
     return kTaskDone;
   }
   if (d.isCarrier) return TickRefuelCarrier(sim, u, t, d, P);
@@ -2261,8 +2498,24 @@ int TickRefuel(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
       case 1: {  // land on the bone at its height
         Vec3 bone = GetAttachBonePosition(O, u);
         Vec3 facing = AttachFacing(O, u);
-        if (!std::isfinite(bone.x) || !std::isfinite(bone.y) || !std::isfinite(bone.z)) return kTaskDone;
-        AirSetGoal(sim, u, bone, sim.tick(), 1, false);
+        // 0x5657f0 (IsValid_Vector3f): no component is NaN (isnan 0xa83f03 three times); an infinity passes (READ,
+        // order audit D2.5; before: std::isfinite)
+        if (std::isnan(bone.x) || std::isnan(bone.y) || std::isnan(bone.z)) return kTaskDone;
+        // The walk to the bone is a NewMoveTask (0x621c38, its goal the bone's cell with the landing layer, +0x20 = 1 at
+        // 0x621c31), so the CUnitMoveTask ctor's rally override applies (MoveTaskOverrideGoal): an aircraft whose only
+        // order is its factory's rally order flies to that order's point instead, still to land there, and the cell
+        // there is reserved. Seen: FAF 3840 pro replay 1v1_4, army 1's bomber 0x1000b1 (xsa0103) on its factory's
+        // AggressiveMove (134.6, 739.2) is sent to the staging platform 0x1001c2 at 10510: at 10516 the original's air
+        // target is (135, 735) with landing layer 1 (Refueling on); ours flew to the bone (375.9, 265.5).
+        Vec3 rally;
+        int rr[4];
+        if (MoveTaskOverrideGoal(sim, u, &rally, rr)) {
+          AirSetGoal(sim, u, rally, sim.tick(), 1, false);
+          GroundReserveRect(sim, u, rr);
+          u->moveTaskReserved = true;
+        } else {
+          AirSetGoal(sim, u, bone, sim.tick(), 1, false);
+        }
         d.childMove = true;  // the move task sets Moving
         SetState(u, US("Moving"), true);
         AirSpeedThroughEvent(sim, u);
@@ -2275,7 +2528,10 @@ int TickRefuel(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
         Vec3 facing = AttachFacing(O, u);
         AirSetFacing(u, facing);
         Vec3 F = Forward(u->orientation);
-        if (F.x * facing.x + F.y * facing.y + F.z * facing.z <= 0.95f && u->layer != "Land") return kTaskRunning;
+        // 0x621d2a..0x621d68: dot = (z + y) + x, `comiss dot, 0.95; ja`: aligned only above 0.95, a NaN is not
+        // aligned (READ, not run: order audit D2.3; before: (x + y) + z, and a NaN attached)
+        const float dot = (facing.z * F.z + facing.y * F.y) + facing.x * F.x;
+        if (!(dot > 0.95f) && u->layer != "Land") return kTaskRunning;
         AirSetFacing(u, Vec3{});
         AirSetLandHeight(u, std::numeric_limits<float>::infinity());
         if (TransportAttach(sim, O, u)) {
@@ -2287,7 +2543,20 @@ int TickRefuel(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
       case 3:  // docked: wait for full fuel and health
         if (RefuelDone(sim, u)) {
           TransportDetach(sim, O, u);
-          AirSetGoal(sim, u, u->position, sim.tick(), 0x10);
+          // The take-off is a NewMoveTask too (0x621e44..0x621e5b: the unit's own cell, layer 0x10), so the CUnitMoveTask
+          // ctor's rally override applies as at the landing (state 1): an aircraft whose only order is its factory's
+          // rally order takes off toward that order's point. Seen: FAF 3840 pro replay 1v1_4, army 1's bomber 0x1000b1
+          // (xsa0103), docked on the staging platform 0x1001c2 from 10875, leaves it at 10885: the original's air target
+          // is (135, 735) (its factory's AggressiveMove); ours took its own place and rose straight up.
+          Vec3 rally;
+          int rr[4];
+          if (MoveTaskOverrideGoal(sim, u, &rally, rr)) {
+            AirSetGoal(sim, u, rally, sim.tick(), 0x10, false);
+            GroundReserveRect(sim, u, rr);
+            u->moveTaskReserved = true;
+          } else {
+            AirSetGoal(sim, u, u->position, sim.tick(), 0x10);
+          }
           d.childMove = true;  // the move task sets Moving
           SetState(u, US("Moving"), true);
           AirSpeedThroughEvent(sim, u);
@@ -2326,17 +2595,23 @@ int TickRefuel(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
 
 void EndRefuel(Sim& sim, Unit* u, TransportTaskData& d) {
   EndChild(sim, u, d);
+  // (a walk still under way goes with the task: its CUnitMoveTask dtor frees the rect an overridden walk reserved,
+  // 0x618886..0x618891)
+  if (d.childMove) EndMoveTaskReservation(u);
+  u->navIgnoreFormation = false;  // dtor 0x6210cd..0x6210e1: IgnoreFormation(false) (order audit D2.2)
   SetState(u, US("ForceSpeedThrough"), false);
   SetState(u, US("Refueling"), false);
   AirSpeedThroughEvent(sim, u);  // refuel task dtor
+  Unit* P = UnitRef(sim, d.transport);
+  const bool live = P && !P->dead && P->transport;
+  const bool carrier = live && InCat(sim, P, "CARRIER");
   if (d.slotHeld) {
     AirSetLandHeight(u, std::numeric_limits<float>::infinity());
-    Unit* P = UnitRef(sim, d.transport);
-    if (P && !P->dead && P->transport) {
-      if (!InCat(sim, P, "CARRIER")) RemovePickupUnit(sim, *P->transport, u, true);
-      else ResetReservation(*P->transport);
-    }
+    if (live && !carrier) RemovePickupUnit(sim, *P->transport, u, true);  // 0x621103..0x62114b
   }
+  // 0x62114d..0x621205: a live carrier's reservation is reset after and outside the slot block (+0x38), so also when
+  // the refuel ends without a held slot (a full carrier given up, a preamble failure, the order cleared while waiting)
+  if (carrier) ResetReservation(*P->transport);
   // (no detach: an aircraft whose refuel ends early stays docked, as in the original)
 }
 
@@ -2693,6 +2968,9 @@ bool PodFocused(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d, Unit* own
   }
   if (State(owner, US("Reclaiming"))) {
     PodLeave(sim, u, t, d);
+    // (0x61dfc9: the reclaim branch makes a CAiTarget of the entity first, UpdateTarget 0x5d55b0, as
+    // TryIssueNearbyAssistTask's does (see PodNearby): one Unit::PickTargetPoint draw for a unit with TargetBones)
+    TargetPointDraw(sim, F);
     PodStartWork(sim, d, MakeReclaimChild(sim, u, F));
     return true;
   }
@@ -2759,8 +3037,17 @@ bool PodNearby(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
     return true;
   }
   PodLeave(sim, u, t, d);
-  if (State(best, US("BeingReclaimed"))) PodStartWork(sim, d, MakeReclaimChild(sim, u, best));
-  else PodStartWork(sim, d, MakeRepairChild(sim, u, best, false));
+  // The reclaim branch (0x61ddac..0x61dddf: Kill 0x61d820, IsUnitState BeingReclaimed, then UpdateTarget 0x5d55b0 on a
+  // CAiTarget of the unit before IssueReclaimTask 0x61ef60) draws one Unit::PickTargetPoint for a unit with
+  // TargetBones; the repair branch (CUnitRepairTask::new 0x5f9e50) none. Seen (oracle probe P5F2, FAF 3839 pro replay
+  // Seton's 3): beat 9675 opens with three PickTargetPoint draws on 0x30005a from CAiTarget::UpdateTarget+0x6d <-
+  // TryIssueNearbyAssistTask+0x3ce; ours drew none there and the stream parted at draw 1273234.
+  if (State(best, US("BeingReclaimed"))) {
+    TargetPointDraw(sim, best);
+    PodStartWork(sim, d, MakeReclaimChild(sim, u, best));
+  } else {
+    PodStartWork(sim, d, MakeRepairChild(sim, u, best, false));
+  }
   return true;
 }
 
@@ -2774,7 +3061,14 @@ int TickPod(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
   if (t.waitUntil > sim.tick()) return kTaskRunning;
   if (u->dead || u->destroyQueued) return kTaskDone;
   const bool mobile = PodMobile(u);
-  Unit* owner = UnitRef(sim, d.transport);
+  // The owner is the task's weak link +0x34 (0x61e075..0x61e0bb: null -> the end, then the owner's vt+0x28 dead test
+  // and its transport +0x55c): it holds until the owner's object is deleted by the beat's destroy queue, not from its
+  // Destroy(). Seen: FAF 3840 pro replay 6v6_2, army 11's Kennel drone 0xb00033 (xea3204) repairs the upgrade of its
+  // Kennel 0xb0009c into 0xb000a1; the upgrade ends at 12343 (the old Kennel destroyed in that beat) with the repair:
+  // the original's pod task still finds its owner, goes to state 1 (return 3) and ends at 12345 (AssistingCommander off
+  // there, on again at 12346, Repairing at 12347); ours took the destroy-queued Kennel for gone and ended at 12343.
+  Entity* oe = d.transport ? sim.FindEntity(d.transport) : nullptr;
+  Unit* owner = oe && oe->kind == Entity::Kind::Unit ? static_cast<Unit*>(oe) : nullptr;
   if (mobile && (!owner || owner->dead || !owner->transport)) return kTaskDone;
   if (u->commands.size() >= 2 && u->commands[1]) return kTaskDone;  // HasNextCommand 0x61d9c0
   if (InCat(sim, u, "STATIONASSISTPOD")) {
@@ -2977,6 +3271,108 @@ void EndCallTeleport(Sim& sim, Unit* u, TransportTaskData& d) {
   }
 }
 
+// --- the aircraft a staging platform was sent for (CUnitCallAirStagingPlatform; gap G4 of the order audit) -------
+// IssueCallAirStagingPlatformTask 0x601ce0, ctor 0x6018e0, dtor 0x601950, TaskTick 0x601e00 (jump table 0x60234c),
+// read whole. The platform's side is CUnitLoadUnits with the staging flag (TickLoad states 3 and 4). The task has
+// +0x30 the platform P (a weak link) and +0x38 success; it listens to nothing (the ctor links P only): its two
+// moves are move children (NewMoveTask 0x6190a0), state 4's goal goes to the navigator directly.
+
+enum { kCallStaging = 12 };
+
+int TickCallStaging(Sim& sim, Unit* u, BuildTask& t, TransportTaskData& d) {
+  if (RunChild(sim, u, t, d)) return kTaskRunning;  // a move child (states 1 and 2): this task runs when it ends
+  if (t.waitUntil > sim.tick()) return kTaskRunning;
+  auto end = [&] { return d.success ? kTaskDone : kTaskFailed; };  // (the original answers -1; the dtor tells them apart)
+  // Every run (0x601e2d..0x601ead): over when the unit is dead, P gone or dead, P on the Seabed layer (+0x120 == 2;
+  // Sub does not end it) or, past state 0, P no longer TransportLoading (its load task is gone)
+  Unit* P = UnitRef(sim, d.transport);
+  if (u->dead || !P || P->dead || P->layer == "Seabed") return end();
+  if (t.state != 0 && !State(P, US("TransportLoading"))) return end();
+  if (!P->transport) return end();  // (not in the original: it reads P+0x55c with no test; the issue asked the category)
+  TransportObj& O = *P->transport;
+  switch (t.state) {
+    case 0:  // 0x601ec6: P loading and on the same command as this unit (0x6edbf0 twice), else again in 10 beats
+      if (State(P, US("TransportLoading")) && Current(P) == Current(u)) {
+        t.state = 1;
+        t.waitUntil = sim.tick() + 2;  // return 3
+        return kTaskRunning;
+      }
+      t.waitUntil = sim.tick() + 9;  // return 10
+      return kTaskRunning;
+    case 1:  // 0x601f35
+      if (InPickup(O, u)) {  // TransportIsUnitAssignedForPickup (vt+0x3c): the platform's DoTask gave it a bone
+        SetState(u, US("ForceSpeedThrough"), false);         // 0x60203c
+        if (IsReadyForUnit(O, u)) t.state = 2;               // vt+0x48, 0x60206f
+        return kTaskRunning;                                 // return 1
+      }
+      if (InCat(sim, P, "CARRIER")) return end();            // 0x601f5c..0x601fac
+      // 0x601fb2..0x602019: no bone yet: ForceSpeedThrough on, a move child to the cell of P's position (this
+      // unit's footprint, 0x579300) on layer Air (0x10); the answer 10 is nobody's wait, the child sleeps the thread
+      SetState(u, US("ForceSpeedThrough"), true);
+      AirSetGoal(sim, u, P->position, sim.tick(), 0x10);
+      d.childMove = true;  // the move task sets Moving
+      SetState(u, US("Moving"), true);
+      AirSpeedThroughEvent(sim, u);
+      return kTaskRunning;
+    case 2: {  // 0x602094: land on the bone at its height (as CUnitRefuel's state 1)
+      Vec3 bone = GetAttachBonePosition(O, u);  // vt+0x54
+      Vec3 facing = AttachFacing(O, u);         // vt+0x5c
+      if (std::isnan(bone.x) || std::isnan(bone.y) || std::isnan(bone.z)) return end();  // 0x5657f0: no NaN
+      // the move ctor's landing-spot search is skipped: the unit is TransportLoading and LandingOnPlatform
+      // (air_nav.md 3.2 step 4)
+      AirSetGoal(sim, u, bone, sim.tick(), 1, false);
+      d.childMove = true;  // the move task sets Moving
+      SetState(u, US("Moving"), true);
+      AirSpeedThroughEvent(sim, u);
+      t.state = 3;
+      AirSetLandHeight(u, bone.y);  // motion+0x64, 0x60212e..0x60213d
+      AirSetFacing(u, facing);      // 0x602152
+      return kTaskRunning;          // return 1
+    }
+    case 3:  // 0x60216f: the move is over: attach (vt+0x30), whatever the facing; the landing height stays the bone's
+      if (TransportAttach(sim, O, u)) d.success = true;
+      t.state = 4;
+      SetState(u, US("LandingOnPlatform"), false);
+      return kTaskRunning;  // return 1
+    default: {  // 4, 0x6021ca: while another aircraft of this unit's command still lands, hold by P; else over
+      // GetNextCommand 0x6edc20 (a second entry in the queue), then GetCurrentCommand 0x6edbf0 and its unit set
+      if (u->commands.size() < 2 || !u->commands[1] || !u->commands.front()) return end();
+      std::vector<Unit*> group(u->commands.front()->units.begin(), u->commands.front()->units.end());
+      std::sort(group.begin(), group.end(), [](Unit* a, Unit* b) { return a->id < b->id; });
+      for (Unit* X : group)
+        if (X && IsAirUnit(sim, X) && !InCat(sim, X, "AIRSTAGINGPLATFORM") && State(X, US("LandingOnPlatform"))) {
+          // 0x6022ae..0x60232c: on THIS unit (task+0x1c): ForceSpeedThrough, navigator SetSpeedThroughGoal(1)
+          // (vt+0x18) and SetGoal (vt+0x08) to the cell of P's position; again in 10 beats
+          RefuelForceSpeedThrough(u);
+          AirSetGoal(sim, u, P->position, sim.tick(), 0);
+          t.waitUntil = sim.tick() + 9;
+          return kTaskRunning;
+        }
+      return end();
+    }
+  }
+}
+
+// dtor 0x601950: ForceSpeedThrough (32), LandingOnPlatform (35), TransportLoading (8) and WaitingForTransport (7)
+// off; without success the landing height goes back to +inf (0x10b0e24) and a live P with a transport takes the unit
+// off its pickup list (RemovePickupUnit(u, 1), vt+0x14). No speed-through event, no navigator call. (The result word
+// 1 / 2 is read for no command of this type.)
+void EndCallStaging(Sim& sim, Unit* u, TransportTaskData& d) {
+  if (d.childMove) {  // the move child's dtor first (CTask::TaskInterruptSubtasks; as CUnitCallTeleport's walk)
+    d.childMove = false;
+    SetState(u, US("Moving"), false);
+    if (u->motion.hasGoal && !u->clearKeepsMove) MotionStop(u);
+  }
+  SetState(u, US("ForceSpeedThrough"), false);
+  SetState(u, US("LandingOnPlatform"), false);
+  SetState(u, US("TransportLoading"), false);
+  SetState(u, US("WaitingForTransport"), false);
+  if (d.success) return;
+  AirSetLandHeight(u, std::numeric_limits<float>::infinity());
+  Unit* P = UnitRef(sim, d.transport);
+  if (P && !P->dead && P->transport) RemovePickupUnit(sim, *P->transport, u, true);
+}
+
 int TickTask(Sim& sim, Unit* u, BuildTask& t, const BuildTask* owner) {
   if (!t.tdata) return kTaskFailed;
   TransportTaskData& d = *t.tdata;
@@ -2992,6 +3388,7 @@ int TickTask(Sim& sim, Unit* u, BuildTask& t, const BuildTask* owner) {
     case kCarrierLaunch: return u->transport ? TickCarrierLaunch(sim, u, t, d) : kTaskFailed;
     case kPod: return TickPod(sim, u, t, d);
     case kCallTeleport: return TickCallTeleport(sim, u, t, d);
+    case kCallStaging: return TickCallStaging(sim, u, t, d);
     default: return kTaskFailed;
   }
 }
@@ -3130,9 +3527,14 @@ BuildTask* StartTransportTask(Sim& sim, Unit* u, const UnitCommand& c) {
         Callback(sim, u, "OnAssignedFocusEntity");
         t->order = "CarrierLand";
       } else if (InCat(sim, X, "AIRSTAGINGPLATFORM")) {
-        // 0x60a07a: IssueCallAirStagingPlatformTask 0x601ce0 -> CUnitCallAirStagingPlatform (air_staging.md 2): not
-        // built (nor the platform's side, below)
-        return nullptr;
+        // 0x60a07a: IssueCallAirStagingPlatformTask 0x601ce0: none for a dead X (vt+0x28, 0x601d0d); the ctor
+        // 0x6018e0 sets TransportLoading (8) and LandingOnPlatform (35) on the unit, no callback
+        if (X->dead) return nullptr;
+        d->kind = kCallStaging;
+        d->transport = EntityRef(X);
+        SetState(u, US("TransportLoading"), true);
+        SetState(u, US("LandingOnPlatform"), true);
+        t->order = "CallAirStagingPlatform";
       } else if (InCat(sim, X, "TELEPORTATION")) {  // 0x60a0d4: IssueCallTeleportTask 0x6012b0
         if (X->dead) return nullptr;
         d->kind = kCallTeleport;
@@ -3159,9 +3561,7 @@ BuildTask* StartTransportTask(Sim& sim, Unit* u, const UnitCommand& c) {
       if (InCat(sim, u, "CARRIER")) {
         d = NewRetrieve(sim, u, {EntityRef(target)});
         t->order = "CarrierRetrieve";
-      } else if (u->transport->isAirStaging) {
-        return nullptr;  // (CUnitLoadUnits with the staging flag: its states 3 and 4 are not built)
-      } else {
+      } else {  // (a staging platform too: the task's staging flag +0x80, TickLoad states 3 and 4)
         d->kind = kLoad;
         d->cargo.push_back(EntityRef(target));
         SetState(u, US("TransportLoading"), true);  // the ctor 0x624b70
@@ -3184,8 +3584,10 @@ BuildTask* StartTransportTask(Sim& sim, Unit* u, const UnitCommand& c) {
     SetState(u, US("TransportUnloading"), true);
     t->order = "CarrierLaunch";
   } else if (c.type == CommandType::TransportUnloadUnits || c.type == CommandType::TransportUnloadSpecificUnits) {
-    if (!u->transport || !TransportHasCargo(u)) return nullptr;
-    if (u->transport->isAirStaging && LoadedUnits(sim, u).empty()) return nullptr;  // only refuelling aircraft
+    // 0x60a22d..0x60a25c: for every kind of transport, TransportGetLoadedUnits(out, 0) (vt+0xc: attached units, not
+    // UPGRADE, not Refueling) empty -> no task (order audit D3.7; before, a transport that is no staging platform
+    // was asked TransportHasCargo: full attaches only, UPGRADE and Refueling counted)
+    if (!u->transport || LoadedUnits(sim, u).empty()) return nullptr;
     d->kind = kUnload;
     for (Unit* o : c.units)
       if (o != u && Alive(o) && o->transportedBy) {
@@ -3199,7 +3601,9 @@ BuildTask* StartTransportTask(Sim& sim, Unit* u, const UnitCommand& c) {
     Vec3 p = c.hasPos ? c.pos : (target ? target->position : u->position);
     d->goal = p;
     SetState(u, US("TransportUnloading"), true);
-    if (u->motion.hasGoal) MotionStop(u);
+    // ctor 0x62602c..0x626049: T mobile and a navigator -> its AbortMove, with no test of a goal (READ, not run:
+    // order audit D3.6; before, ours stopped only when a goal was set)
+    if (u->motion.bp && u->motion.bp->mobile()) MotionStop(u);
     t->order = "UnloadUnits";
   } else {
     return nullptr;
@@ -3292,6 +3696,7 @@ void EndTransportTask(Sim& sim, Unit* u, BuildTask& t, bool success) {
     case kCarrierLaunch: EndChild(sim, u, d); SetState(u, US("TransportUnloading"), false); break;
     case kPod: EndPod(sim, u, t, d); break;
     case kCallTeleport: EndCallTeleport(sim, u, d); break;
+    case kCallStaging: EndCallStaging(sim, u, d); break;
     default: break;
   }
 }
@@ -3342,7 +3747,7 @@ int l_TransportDetachAllUnits(lua_State* L) {
 // its mobile cargo change sides first, one by one, and are put back on the new transport. nullptr: the unit is
 // dead, or the army's unit cap refuses it (the brain's OnFailedUnitTransfer; the old unit stays, its cargo has
 // changed sides by then). Not carried over here: the custom name (this engine does not keep it yet). The
-// original walks the cargo in the order it was attached; this walks it in unit order.
+// cargo is walked in the order it was attached (below).
 Unit* TransferUnit(Sim& sim, lua_State* L, Unit* u, Army* army) {
   if (!u || u->dead || u->destroyQueued) return nullptr;
   std::vector<Unit*> newStored, newCargo;
@@ -3360,9 +3765,17 @@ Unit* TransferUnit(Sim& sim, lua_State* L, Unit* u, Army* army) {
     }
     for (Unit* x : stored) newStored.push_back(TransferUnit(sim, L, x, army));
     uint32_t ref = EntityRef(u);
-    for (Unit* x : sim.units()) {
-      if (x->parentId != ref || x->dead || x->destroyQueued || !(x->motion.bp && x->motion.bp->mobile())) continue;
-      cargo.push_back(x);
+    for (Unit* x : sim.units())
+      if (x->parentId == ref && !x->dead && !x->destroyQueued && x->motion.bp && x->motion.bp->mobile())
+        cargo.push_back(x);
+    // The original walks the transport's children list (entity+8 vt+0x58, 0x746b0c..0x746ba9: units, mobile (vt+0x40),
+    // not dead (+0x99), no destroy pending (+0x1b9)), which is in attach order (Entity::AttachTo 0x679550 appends,
+    // DetachFrom 0x6796f0 keeps the others' order: Sim::NextAttachSeq), so the cargo gets its new ids in the order it
+    // was loaded. Seen: FAF 3840 pro replay 4v4_4 13781, army 0's units shared to army 6: transport 0xb7's five
+    // engineers become 0x6000bb..bf as 0x2, 0x12, 0x25, 0x29, 0xc in the original (0xc loaded last); ours gave
+    // them in unit order (0x2, 0xc, 0x12, ...), the ids rotated over the four spots.
+    std::stable_sort(cargo.begin(), cargo.end(), [](const Unit* a, const Unit* b) { return a->attachSeq < b->attachSeq; });
+    for (Unit* x : cargo) {
       parentBones.push_back(x->parentBone);
       ownBones.push_back(x->ownBone);
     }
@@ -3486,13 +3899,14 @@ bool LoadCaseAccepts(Sim& sim, lua_State* L, Unit* u, Unit* T) {
 }
 
 // IssueTransportLoad(units, transport) 0x6f7250
-// ValidateIssue 0x6ef9e0 for a TransportLoadUnits(T) on u, and the "same command already last" and
-// queue-length tests of the issue path.
+// ValidateIssue 0x6ef9e0 for a TransportLoadUnits(T) on u, and the queue-length test of the issue path.
+// (No "same order again" test here: ProcessUnitCommand's (0x6efdd0..0x6efe3e) asks for the issue's clear flag first
+// (0x6efdd7: arg 3 zero -> not the same), and the Lua call issues with clear 0 (0x6f7433 push 0, before 0x6f12c0); the
+// stream's orders have the whole test (commands.cpp sameOrderAgain). Seen (scene d3_2 against the original): two
+// IssueTransportLoad calls in one beat, each with one bomber and the same staging platform, leave the platform with
+// TWO commands; ours refused the second as "already last" and it held one.)
 bool ValidLoadIssue(Sim& sim, lua_State* L, Unit* u, Unit* T) {
   if (u->dead || !LoadCaseAccepts(sim, L, u, T)) return false;
-  if (!u->commands.empty() && u->commands.back()->type == CommandType::TransportLoadUnits &&
-      u->commands.back()->targetId == (T ? EntityRef(T) : 0u))
-    return false;  // the same command is already last
   if (u->commands.size() >= 501) return false;
   return true;
 }
@@ -3718,6 +4132,10 @@ bool RefusesLoadOrder(Sim& sim, Unit* u, const Entity* target) {
   return !LoadCaseAccepts(sim, sim.L(), u, T);
 }
 
+const BuildTask* PodWorkTask(const BuildTask* t) {
+  return t && t->tdata && t->tdata->kind == kPod ? t->tdata->work : nullptr;
+}
+
 bool TransportTaskAsleepOnMove(const BuildTask* t) {
   for (int depth = 0; t && t->tdata && depth < 8; ++depth) {
     const TransportTaskData& d = *t->tdata;
@@ -3736,9 +4154,11 @@ bool TransportTaskAsleepOnMove(const BuildTask* t) {
 // 0x11e (hovering, on 10-beat waits): the original runs 0x11e first, bone 1 is still 0x8b's, and 0x11e gets bone 5
 // (its goal cell (786, 260)); ours had re-linked 0x11e at each hover arrival, ran it after 0x8b's take-off freed
 // bone 1 and sent it to bone 1 (785, 260).
+// (CUnitCallAirStagingPlatform the same: its ctor 0x6018e0 registers none, state 4 sets the goal itself, 0x60232c.)
 bool RefuelGoalWakesNobody(const Unit* u) {
   const BuildTask* t = u->task;
-  return t && t->tdata && t->tdata->kind == kRefuel && !TransportTaskAsleepOnMove(t);
+  return t && t->tdata && (t->tdata->kind == kRefuel || t->tdata->kind == kCallStaging) &&
+         !TransportTaskAsleepOnMove(t);
 }
 
 // TransportReverseLoadUnits at issue time (read 2026-10-17). UNIT_IssueCommand 0x6f12c0 calls 0x6ef660(data, its copy
@@ -3850,6 +4270,13 @@ BuildTask* StartPodTask(Sim& sim, Unit* u, const UnitCommand& c) {
   return static_cast<BuildTask*>(sim.Own(std::move(t)));
 }
 
+// The patrol task (0x61c1a5..0x61c1b7) and the guard task (0x6145ac..0x6145be) reset the reservations of the
+// platform FindPlatform gave them (its transport's vt+0x80), before IssueRefuelTask. READ, not run: order audit
+// D2.6; before, ours went straight to the refuel task.
+void TransportResetReservation(Unit* P) {
+  if (P && P->transport) ResetReservation(*P->transport);
+}
+
 BuildTask* MakeRefuelTask(Sim& sim, Unit* u, Unit* P) {
   if (!P || P->dead || P->beingBuilt || !P->transport || !P->transport->isAirStaging) return nullptr;
   auto t = std::make_unique<BuildTask>();
@@ -3859,6 +4286,10 @@ BuildTask* MakeRefuelTask(Sim& sim, Unit* u, Unit* P) {
   d->kind = kRefuel;
   d->transport = EntityRef(P);
   d->isCarrier = InCat(sim, P, "CARRIER");
+  // ctor 0x62102d..0x621041: the navigator's IgnoreFormation(true) (vt+0x30); the dtor (EndRefuel) turns it off,
+  // whatever it was before (an attack task's `true` is wiped). READ, not run: order audit D2.2; before, ours
+  // never touched the flag for a refuel, so a formation's member could be steered to its slot instead.
+  u->navIgnoreFormation = true;
   SetState(u, US("Refueling"), true);
   AirSpeedThroughEvent(sim, u);  // refuel task ctor
   t->tdata = d;
@@ -3871,6 +4302,9 @@ Unit* FindPlatform(Sim& sim, Unit* plane) {
   if (!plane || plane->dead || !plane->motion.bp || plane->motion.bp->motionType != kMotionAir) return nullptr;
   lua_State* L = sim.L();
   if (!GetAirBp(L, *plane->blueprint).canFly) return nullptr;
+  // 0x62f0ae..0x62f0d7: a plane that is its own formation leader (u+0x584 resolves to itself) finds none (READ,
+  // not run: order audit D2.7; inferred to bite seldom: the link is set for form commands only)
+  if (plane->formLeader && plane->formLeader == EntityRef(plane)) return nullptr;
   if (plane->fuelRatio < 0) return nullptr;
   if (!(LiveCommandCaps(L, plane) & 0x400000u)) return nullptr;  // RULEUCC_Dock
   bool need = 0.2f > plane->fuelRatio || 0.75f > plane->health / plane->maxHealth;
@@ -3909,45 +4343,50 @@ void RetargetUnloadMoves(Sim& sim, UnitCommand& c) {
   // while it flies in to unload there: the original's motion target is the new point's cell (178.5, 706) from 4810;
   // ours kept the old (266.5, 621). (Which command the child is given is inferred from that: the unload task's ctor
   // was not read for the ferry case.)
-  if (c.type == CommandType::Ferry) {
-    std::vector<Unit*> holders(c.units.begin(), c.units.end());
-    std::sort(holders.begin(), holders.end(), [](const Unit* a, const Unit* b) { return a->id < b->id; });
-    for (Unit* u : holders) {
+  // The move tasks that link c, in the order they linked (UnitCommand::moveLinks; the broadcast 0x6e94a0 calls the
+  // oldest first). A copy: the walk must not see links made during it.
+  static const bool dbg = getenv("MOHO64_DEBUG_RETARGET") != nullptr;
+  const std::vector<UnitCommand::MoveLink> links = c.moveLinks;
+  const Entity* target = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
+  for (const UnitCommand::MoveLink& m : links) {
+    Unit* u = UnitRef(sim, m.unitRef);
+    auto dp = std::static_pointer_cast<TransportTaskData>(m.data.lock());
+    if (!u || !dp || !Alive(u) || !CanFly(u) || !u->motion.hasGoal) continue;
+    TransportTaskData& d = *dp;
+    const Vec3 p = c.hasPos ? c.pos : (target ? target->position : u->position);
+    if (c.type == CommandType::Ferry) {
       // The ferry task's own legs (states 1 and 3) are NewMoveTask(goal, 0, R[i], 0) (0x60ee5d..0x60ee66,
-      // 0x60f1bd..0x60f1f1, read): the move task links that route point's command, and its listener 0x618c40 gives the
-      // navigator the dragged point's cell at once (no PrepareMove: not a landing move; the stored layer). Seen: 6v6_2
-      // (FAF 3840) 6658, army 8's player drags the home Ferry point 0x0800001d of transport 0x800013 to (125.73,
-      // 414.41) while it flies back to it (state 3): the original's motion target is (126, 414) from 6659; ours kept
-      // the old cell (129, 419).
-      if (Alive(u) && u->task && u->task->tdata && u->task->tdata->kind == kFerry && !u->task->tdata->child &&
-          u->task->tdata->childMove && CanFly(u) && u->motion.hasGoal && u->task->tdata->legCmd.lock().get() == &c) {
-        const Entity* target = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
-        const Vec3 p = c.hasPos ? c.pos : (target ? target->position : u->position);
+      // 0x60f1bd..0x60f1f1, read): the move task links that route point's command, and its listener 0x618c40 gives
+      // the navigator the dragged point's cell at once (no PrepareMove: not a landing move; the stored layer). Seen:
+      // 6v6_2 (FAF 3840) 6658, army 8's player drags the home Ferry point 0x0800001d of transport 0x800013 to
+      // (125.73, 414.41) while it flies back to it (state 3): the original's motion target is (126, 414) from 6659;
+      // ours kept the old cell (129, 419).
+      if (d.kind == kFerry) {
+        if (d.child || !d.childMove || d.legCmd.lock().get() != &c) continue;
+        if (dbg)
+          Logf(LogLevel::Info, "retarget %u ferry %x leg unit %x to %.3f %.3f", sim.tick(), c.id, u->id, p.x, p.z);
         AirSetGoal(sim, u, p, sim.tick(), 0);
         AirTakeGoalNow(sim, u);
         continue;
       }
-      if (!Alive(u) || !u->task || !u->task->tdata || u->task->tdata->kind != kFerry || !u->task->tdata->child) continue;
-      BuildTask& ch = *u->task->tdata->child;
-      if (!ch.tdata || ch.tdata->kind != kUnload || ch.state != 3 || !ch.tdata->moving || !CanFly(u) || !u->motion.hasGoal)
-        continue;
-      if (ch.tdata->goalCmd.lock().get() != &c) continue;
-      const Entity* target = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
-      const Vec3 p = c.hasPos ? c.pos : (target ? target->position : u->position);
+      // A ferry's unload child (TickFerry state 2) makes the landing move with the route point it unloads at as its
+      // command (+0x80, not the queue's head), so a drag of THAT Ferry point re-goals the landing. Seen: 4v4_4 (FAF
+      // 3840) 4809, army 7's player drags the far Ferry point 0x0700001f of transport 0x700020 (queue: 0x1c by the
+      // beacon, 0x1f) while it flies in to unload there: the original's motion target is the new point's cell
+      // (178.5, 706) from 4810; ours kept the old (266.5, 621). (Which command the child is given is inferred from
+      // that: the unload task's ctor was not read for the ferry case.)
+      if (d.kind != kUnload || !d.moving || d.goalCmd.lock().get() != &c) continue;
+      if (dbg)
+        Logf(LogLevel::Info, "retarget %u ferry %x unload unit %x to %.3f %.3f", sim.tick(), c.id, u->id, p.x, p.z);
       LandingMove(sim, u, p, false);
       AirTakeGoalNow(sim, u);
+      continue;
     }
-    return;
-  }
-  if (c.type != CommandType::TransportUnloadUnits && c.type != CommandType::TransportUnloadSpecificUnits) return;
-  std::vector<Unit*> holders(c.units.begin(), c.units.end());
-  std::sort(holders.begin(), holders.end(), [](const Unit* a, const Unit* b) { return a->id < b->id; });
-  for (Unit* u : holders) {
-    if (!Alive(u) || u->commands.empty() || u->commands.front().get() != &c || !u->task || !u->task->tdata) continue;
-    TransportTaskData& d = *u->task->tdata;
-    if (d.kind != kUnload || u->task->state != 3 || !d.moving || !CanFly(u) || !u->motion.hasGoal) continue;
-    const Entity* target = c.targetId ? sim.FindEntity(c.targetId) : nullptr;
-    const Vec3 p = c.hasPos ? c.pos : (target ? target->position : u->position);
+    if (c.type != CommandType::TransportUnloadUnits && c.type != CommandType::TransportUnloadSpecificUnits) return;
+    if (u->commands.empty() || u->commands.front().get() != &c || !u->task || u->task->tdata.get() != dp.get())
+      continue;
+    if (d.kind != kUnload || u->task->state != 3 || !d.moving) continue;
+    if (dbg) Logf(LogLevel::Info, "retarget %u unload %x unit %x to %.3f %.3f", sim.tick(), c.id, u->id, p.x, p.z);
     LandingMove(sim, u, p, false);
     // (the listener's SetGoal 0x618d74 -> the air navigator's SetGoal 0x5a4c60 -> SetMotionTarget 0x5a4a90 ->
     // CUnitMotion::SetTarget 0x6b85e0, at once: the new target, MovingUp / MovingDown cleared, so the beat's record

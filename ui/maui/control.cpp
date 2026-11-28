@@ -77,7 +77,8 @@ void Control::Destroy(lua_State* L) {
     sib.erase(std::remove(sib.begin(), sib.end(), this), sib.end());
   }
   parent_ = nullptr;
-  if (!dead_ && root_ && root_ != this) root_->deadList_.push_back(this);
+  // (Not on the list already: its first Destroy, or one after SetParent took it off the list again.)
+  if (!onDeadList_ && root_ && root_ != this) root_->deadList_.push_back(this), onDeadList_ = true;
   dead_ = true;
   if (UserState* us = UserState::From(L)) us->ui().Forget(this);
   RunScript(L, "OnDestroy");
@@ -117,12 +118,18 @@ bool Control::HitTest(float x, float y) const {
 }
 
 // Inferred: the control joins the new parent's children as the newest and takes its root frame;
-// its hidden state stays as it is.
+// its hidden state stays as it is. Read (0x786ad0): a destroyed control leaves the dead list for the new parent's
+// children (control.h).
 void Control::SetParent(Control* parent) {
   if (parent == parent_ || !parent) return;
   if (parent_) {
     auto& sib = parent_->children_;
     sib.erase(std::remove(sib.begin(), sib.end(), this), sib.end());
+  }
+  if (onDeadList_) {
+    auto& gone = root_->deadList_;
+    gone.erase(std::remove(gone.begin(), gone.end(), this), gone.end());
+    onDeadList_ = false;
   }
   parent_ = parent;
   parent->children_.push_back(this);
@@ -391,6 +398,7 @@ bool OfferToCard(lua_State* L, DrawTarget& target, const Rect& dst, const Image&
   UserState* user = UserState::From(L);
   CardBackdrop* card = user->config().cardBackdrop;
   if (!card || !image.valid()) return false;
+  if (user->ui().renderingHead != 0) return false;  // ([head2] the card's backdrop is the main window's: head 1 draws its own)
   const float W = static_cast<float>(target.Width()), H = static_cast<float>(target.Height());
   auto near = [](float a, float b) { return std::fabs(a - b) < 0.5f; };
   if (!near(dst.x0, 0) || !near(dst.y0, 0) || !near(dst.x1, W) || !near(dst.y1, H)) return false;

@@ -1,13 +1,39 @@
--- FA Remastered: the program's own looks as options of each player, in the Video tab of the
--- game's Options menu (this file is a hook: the program reads it after the game's
+-- FA Remastered: the program's own looks as options of each player, in the Remastered tab of the
+-- game's Options menu, after Video (this file is a hook: the program reads it after the game's
 -- /lua/options/options.lua, which stays as it is). Each sends a console command the program
 -- takes (ui/user/keymap.cpp, LookSettings); the game's picture follows at once. They are only
 -- seen: nothing in the simulation depends on them. Chris, 2026-10-15: "The new looks will go
--- into options menu for each player".
+-- into options menu for each player"; 2026-11-08, the menu grown big: their own tab, in sections
+-- (docs/ui-options-layout.md; the tab buttons narrowed for five: ui/data/hook/lua/ui/dialogs/options.lua).
 local function Look(command)
     return function(key, value, startup)
         ConExecute(command .. " " .. tostring(value))
     end
+end
+
+-- A slider that shows its effect while it is dragged (Chris's pick of 2026-11-09: "the picture follows while you
+-- drag; Cancel puts the old value back"): the game's dialog calls an option's `update` at every step of a drag and
+-- when the value is set (/lua/ui/dialogs/options.lua, OnScrub and OnValueSet), before OK. The look's console
+-- command goes out there, and the key is marked. When the dialog closes (our hook of it passes RemasterEndPreview
+-- as its exit's first step) every marked slider is given the profile's kept value: after OK that is the new one,
+-- after Cancel the one before. (The game's own `cancel` is called only for the tab shown, so it would miss a slider
+-- dragged on a tab the player then left.) The sliders' values are in hundredths, as their `set` sends them.
+RemasterPreviewed = {}
+local function Preview(command, default)
+    return function(control, value)
+        if type(value) ~= 'number' then return end
+        RemasterPreviewed[command] = default
+        ConExecute(command .. " " .. tostring(value / 100))
+    end
+end
+function RemasterEndPreview()
+    local kept = import('/lua/user/prefs.lua').GetFromCurrentProfile('options') or {}
+    for command, default in RemasterPreviewed do
+        local value = kept[command]
+        if type(value) ~= 'number' then value = default end
+        ConExecute(command .. " " .. tostring(value / 100))
+    end
+    RemasterPreviewed = {}
 end
 
 -- The Remastered Preset (Chris, 2026-10-17: "yes that works for me so lets add it"): the new looks below set
@@ -33,40 +59,40 @@ local remasterPresets = {
             remaster_ground_detail = 0, remaster_atmosphere = 0, remaster_weather_effects = 0,
             remaster_water_ripples = 0, remaster_ray_tracing = 0, remaster_hidden_outlines = 0,
             remaster_battle_effects = 0, remaster_energy_shields = 0,
-            remaster_ocean_glitter = 0, remaster_sea_sparkle = 0, remaster_unit_detail = 0, remaster_cloud_layout = 0, remaster_storm_clouds = 0, remaster_night_sky = 0, remaster_shore_soak = 0, remaster_shield_bend = 2, remaster_unit_glow = 100,
-            remaster_sharpen = 0, remaster_gateway = 0, remaster_ghost_look = 1, remaster_guide = 0,
+            remaster_ocean_glitter = 0, remaster_sea_sparkle = 0, remaster_unit_detail = 0, remaster_cloud_layout = 0, remaster_storm_clouds = 0, remaster_night_sky = 0, remaster_water_mirror = 0, remaster_shore_soak = 0, remaster_shield_bend = 2, remaster_unit_glow = 100,
+            remaster_sharpen = 0, remaster_gateway = 0, remaster_warpin_colours = 0, remaster_ghost_look = 1, remaster_guide = 0,
             remaster_cloak_look = 1, remaster_stealth_veil = 0 },
     [1] = { remaster_look = 'remastered', remaster_effects = 1, remaster_effects_quality = 0.5,
             remaster_tracers = 1, remaster_rich_ground = 1, remaster_snow_tracks = 1, remaster_soft_shadows = 0,
             remaster_ground_detail = 0, remaster_atmosphere = 0, remaster_weather_effects = 0,
             remaster_water_ripples = 0, remaster_ray_tracing = 0, remaster_hidden_outlines = 1,
             remaster_battle_effects = 0, remaster_energy_shields = 0,
-            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_shore_soak = 0, remaster_shield_bend = 1, remaster_unit_glow = 75,
-            remaster_sharpen = 0, remaster_gateway = 1, remaster_ghost_look = 1, remaster_guide = 1,
+            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_water_mirror = 0, remaster_shore_soak = 0, remaster_shield_bend = 1, remaster_unit_glow = 75,
+            remaster_sharpen = 0, remaster_gateway = 1, remaster_warpin_colours = 1, remaster_ghost_look = 1, remaster_guide = 1,
             remaster_cloak_look = 1, remaster_stealth_veil = 1 },
     [2] = { remaster_look = 'remastered', remaster_effects = 1, remaster_effects_quality = 0.75,
             remaster_tracers = 1, remaster_rich_ground = 1, remaster_snow_tracks = 1, remaster_soft_shadows = 1,
             remaster_ground_detail = 1, remaster_atmosphere = 0, remaster_weather_effects = 0,
             remaster_water_ripples = 0, remaster_ray_tracing = 0, remaster_hidden_outlines = 1,
             remaster_battle_effects = 1, remaster_energy_shields = 1,
-            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
-            remaster_sharpen = 0, remaster_gateway = 1, remaster_ghost_look = 1, remaster_guide = 1,
+            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_water_mirror = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
+            remaster_sharpen = 0, remaster_gateway = 1, remaster_warpin_colours = 1, remaster_ghost_look = 1, remaster_guide = 1,
             remaster_cloak_look = 1, remaster_stealth_veil = 1 },
     [3] = { remaster_look = 'remastered', remaster_effects = 1, remaster_effects_quality = 1,
             remaster_tracers = 1, remaster_rich_ground = 1, remaster_snow_tracks = 1, remaster_soft_shadows = 1,
             remaster_ground_detail = 1, remaster_atmosphere = 1, remaster_weather_effects = 1,
             remaster_water_ripples = 1, remaster_ray_tracing = 0, remaster_hidden_outlines = 1,
             remaster_battle_effects = 1, remaster_energy_shields = 1,
-            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
-            remaster_sharpen = 50, remaster_gateway = 1, remaster_ghost_look = 1, remaster_guide = 1,
+            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_water_mirror = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
+            remaster_sharpen = 50, remaster_gateway = 1, remaster_warpin_colours = 1, remaster_ghost_look = 1, remaster_guide = 1,
             remaster_cloak_look = 1, remaster_stealth_veil = 1 },
     [4] = { remaster_look = 'remastered', remaster_effects = 1, remaster_effects_quality = 1,
             remaster_tracers = 1, remaster_rich_ground = 1, remaster_snow_tracks = 1, remaster_soft_shadows = 1,
             remaster_ground_detail = 1, remaster_atmosphere = 1, remaster_weather_effects = 1,
             remaster_water_ripples = 1, remaster_ray_tracing = 1, remaster_hidden_outlines = 1,
             remaster_battle_effects = 1, remaster_energy_shields = 1,
-            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
-            remaster_sharpen = 50, remaster_gateway = 1, remaster_ghost_look = 1, remaster_guide = 1,
+            remaster_ocean_glitter = 1, remaster_sea_sparkle = 0, remaster_unit_detail = 1, remaster_cloud_layout = 1, remaster_storm_clouds = 1, remaster_night_sky = 1, remaster_water_mirror = 1, remaster_shore_soak = 1, remaster_shield_bend = 1, remaster_unit_glow = 75,
+            remaster_sharpen = 50, remaster_gateway = 1, remaster_warpin_colours = 1, remaster_ghost_look = 1, remaster_guide = 1,
             remaster_cloak_look = 1, remaster_stealth_veil = 1 },
 }
 function RemasterPresetValues(level)  -- (also for the tests)
@@ -78,13 +104,28 @@ function RemasterPresetValues(level)  -- (also for the tests)
     if moho64ui_RayTracingSupported() == false then out.remaster_ray_tracing = 0 end
     return out
 end
+local presetSetting = false  -- (the preset is setting its looks: their own updates leave it as it is)
 local function SetRemasterPreset(control, level)
     local values = RemasterPresetValues(level)
     if not values then return end  -- (Custom)
     local logic = import("/lua/options/optionslogic.lua")
+    presetSetting = true
     for key, value in values do
-        logic.SetValue(key, value, true)
+        local item = logic.FindOptionItem(key)
+        if item and item.type == 'slider' then
+            -- (a slider's SetValue with skipUpdate does nothing, and without it only moves the thumb: FAF's slider
+            -- change and maui/slider.lua SetValue; the dialog's working set takes a slider's value in its
+            -- OnValueSet, as when the mouse lets go of it. Before 2026-11-08 the levels never reached Sharpen
+            -- and Unit Glow at Night.)
+            if item.control and not IsDestroyed(item.control) then
+                item.control:SetValue(value)
+                item.control:OnValueSet(item.control:GetValue())
+            end
+        else
+            logic.SetValue(key, value, true)
+        end
     end
+    presetSetting = false
 end
 
 -- The first-start graphics check's next step down (ui/data/hook/lua/ui/game/gamemain.lua; Chris, 2026-10-18: "turn
@@ -95,7 +136,7 @@ end
 -- change nothing being passed over (High after Ray Tracing went: it is Ultra without it). A level only ever lowers:
 -- what the player has set lower than the level has stays as he set it (each value the lesser of his and the level's;
 -- his Original Look stays), so from Custom the levels are tried from Ultra down. The Remastered Preset then names the
--- level the looks match, or Custom (as the Video tab would show them).
+-- level the looks match, or Custom (as the Remastered tab would show them).
 function RemasterLowerStep(current)
     local rayTracing = moho64ui_RayTracingSupported() ~= false
     local function Counts(key) return rayTracing or key ~= 'remaster_ray_tracing' end
@@ -151,6 +192,7 @@ local looks = {
     {
         title = "Frame Rate",
         key = 'remaster_frame_rate',
+        tip = "How often a new picture is drawn. Vertical Sync: in step with the screen's refresh, no tearing. Uncapped: as fast as the PC can. A number: at most that many frames a second.",
         type = 'toggle',
         default = 'vsync',
         set = Look("remaster_frame_rate"),
@@ -158,9 +200,13 @@ local looks = {
             states = {
                 { text = "Vertical Sync", key = 'vsync' },
                 { text = "Uncapped", key = 'uncapped' },
+                -- (2026-11-11, the review's 4.2 item 11: 90 for a quiet PC, 165 and 240 for the screens above 144 Hz)
                 { text = "60", key = 60 },
+                { text = "90", key = 90 },
                 { text = "120", key = 120 },
                 { text = "144", key = 144 },
+                { text = "165", key = 165 },
+                { text = "240", key = 240 },
             },
         },
     },
@@ -183,7 +229,7 @@ local looks = {
     {
         title = "Remastered Preset",
         key = 'remaster_preset',
-        tip = "Sets the remastered looks below together, from Off (the original game's look) to Ultra. Each can still be changed after; Custom leaves them as they are.",
+        tip = "Sets the remastered looks below together, from Off (the original game's look) to Ultra. Each can still be changed after; Custom leaves them as they are. Season is not one of them: it stays as you chose it at every level, Off too.",
         type = 'toggle',
         default = 4,
         update = SetRemasterPreset,
@@ -205,6 +251,7 @@ local looks = {
         -- the build look; effects, tracers, the day, weather, map edge and rich ground stay apart.)
         title = "Look",
         key = 'remaster_look',
+        tip = "The remastered picture as a whole (lighting, sky, water, ground shading, the units' shading and glow, the build look), or the original game's. Effects, tracers, the day, the weather and rich ground keep their own options.",
         type = 'toggle',
         default = 'remastered',
         set = Look("remaster_look"),
@@ -219,6 +266,7 @@ local looks = {
         -- (Chris, 2026-10-15: a choice, Direct3D 12 by default; from the next map loaded)
         title = "Graphics API",
         key = 'remaster_graphics_api',
+        tip = "Draws with Direct3D 12 or Vulkan. Applies from the next map loaded.",
         type = 'toggle',
         default = 'd3d12',
         set = Look("remaster_graphics_api"),
@@ -230,8 +278,9 @@ local looks = {
         },
     },
     {
-        title = "Upscaling (FSR 1)",
+        title = "Render Scale",
         key = 'remaster_upscale',
+        tip = "How large the world is drawn before it is scaled up to the screen: smaller is a higher frame rate for a softer picture. Scaled up by AMD FSR 1, or by FSR 3 when Temporal Upscaling (FSR 3) is on. Off: drawn at the screen's own size.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_upscale"),
@@ -251,7 +300,7 @@ local looks = {
         -- the next map loaded as that setting.)
         title = "Temporal Upscaling (FSR 3)",
         key = 'remaster_temporal_upscale',
-        tip = "Draws the world smaller and sharpens it up to the screen with AMD FSR 3, in place of anti-aliasing. Raises the frame rate only where the graphics card is what holds it back; in a big late game the processor usually is.",
+        tip = "Draws the world smaller and sharpens it up to the screen with AMD FSR 3, in place of anti-aliasing. Raises the frame rate only where the graphics card is what holds it back; in a big late game the processor usually is. Switched off in a running game it stays on until the next map, where the game's Anti-Aliasing takes over again.",
         type = 'toggle',
         default = 0,
         set = Look("remaster_temporal_upscale"),
@@ -284,7 +333,7 @@ local looks = {
         -- the renderer's World::clouds.mix (render b6e66de, its request 56; Chris 2026-11-06, new looks are options)
         title = "Cloud Layout",
         key = 'remaster_cloud_layout',
-        tip = "How the 3D clouds lie in the sky. Mixed: at random places and of mixed sizes, as real weather. Even: in even rows of one size, as before. Only with Atmosphere on.",
+        tip = "How the 3D clouds lie in the sky. Mixed: at random places and of mixed sizes, as real weather. Varied: clouds of more sizes in a fairer sky, wide masses and few small ones with clear sky between. Even: in even rows of one size, as before. Only with Atmosphere on.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_cloud_layout"),
@@ -292,6 +341,8 @@ local looks = {
             states = {
                 { text = "Even", key = 0 },
                 { text = "Mixed", key = 1 },
+                -- (the renderer's request 75, Chris 2026-11-11: a third choice, Mixed untouched and still the default)
+                { text = "Varied", key = 2 },
             },
         },
     },
@@ -333,6 +384,23 @@ local looks = {
         type = 'toggle',
         default = 1,
         set = Look("remaster_soft_shadows"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
+        -- the renderer's World::surroundTreeShadows (render ffc7877c [surshadow], 2026-11-21): the trees on the land
+        -- outside the map cast real shadows; off = no shadows there, the picture as before. In no preset (Chris's
+        -- rule: a new look keeps the earlier way as a choice). It shows only with shadows on and the modern look.
+        title = "Shadows of Trees Outside the Map",
+        key = 'remaster_outside_shadows',
+        tip = "On: the trees that stand on the land outside the map cast shadows, as the ones on the map do. Off: no shadows out there, as before. Needs shadows on and the Remastered look.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_outside_shadows"),
         custom = {
             states = {
                 { text = "<LOC _Off>", key = 0 },
@@ -414,7 +482,7 @@ local looks = {
         -- before, with the Anti-Aliasing on it silently did nothing)
         title = "Frame Generation",
         key = 'remaster_frame_generation',
-        tip = "Shows a frame made between each two drawn ones: twice the frames shown, but it ADDS INPUT DELAY (about 12 ms more) and costs time on every real frame (about 3 ms). The upscaler (FSR) is the smoother choice. Off unless chosen; no preset turns it on. Turns anti-aliasing off while on (from the next map).",
+        tip = "Shows a frame made between each two drawn ones: twice the frames shown, but it ADDS INPUT DELAY (about 12 ms more) and costs time on every real frame (about 3 ms). The upscaler (FSR) is the smoother choice. Off unless chosen; no preset turns it on. Turns anti-aliasing off while on (from the next map); switched off in a running game without FSR 3 it stays on until the next map.",
         type = 'toggle',
         default = 0,
         set = Look("remaster_frame_generation"),
@@ -444,6 +512,7 @@ local looks = {
     {
         title = "Remastered Effects",
         key = 'remaster_effects',
+        tip = "The remastered effects (explosions, smoke, fire, build effects), or the original game's.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_effects"),
@@ -457,6 +526,7 @@ local looks = {
     {
         title = "Effects Quality",
         key = 'remaster_effects_quality',
+        tip = "How many particles the effects throw out: all of them, three quarters or half. Less is faster in big battles.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_effects_quality"),
@@ -471,6 +541,7 @@ local looks = {
     {
         title = "Shell Tracers",
         key = 'remaster_tracers',
+        tip = "Tank shells drawn as hot tracers, or as the original game's plain line.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_tracers"),
@@ -482,8 +553,25 @@ local looks = {
         },
     },
     {
+        -- the renderer's World::ribbons.contrailVapour (render 74a8c0c7; Chris, 2026-11-20: "Yes add the option for
+        -- contrails"): on = the look since that render; off = the bright trail the remaster drew before; in no preset
+        title = "Vapour Contrails",
+        key = 'remaster_contrail_vapour',
+        tip = "On: an aircraft's contrail is pale vapour, lit by the sun or the moon like a thin cloud. Off: the earlier bright trail, as bright at night as by day.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_contrail_vapour"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
         title = "Rich Ground on Remastered Maps",
         key = 'remaster_rich_ground',
+        tip = "The richer ground of FA Remastered's own remastered maps. Off: their ground as plain as the original's.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_rich_ground"),
@@ -497,6 +585,7 @@ local looks = {
     {
         title = "Tracks in Snow",
         key = 'remaster_snow_tracks',
+        tip = "Units tread tracks into lying snow.",
         type = 'toggle',
         default = 1,
         set = Look("remaster_snow_tracks"),
@@ -615,6 +704,38 @@ local looks = {
         },
     },
     {
+        -- ours (Chris 2026-11-13): the renderer's WorldPicture::SetWrecksOnceSeen, the engine's PropSeenBy; off = the
+        -- original game's way; set by no preset level (it is no look: it changes what the player is shown)
+        title = "Wrecks Appear Once Seen",
+        key = 'remaster_wrecks_once_seen',
+        tip = "Off (the original game's way): a wreck shows at once, also one made out of your sight, under the fog. On: a unit's wreck shows, takes the reclaim cursor and gets its reclaim label only once your army or an ally has seen its place. Trees, rocks and the map's own wrecks always show.",
+        type = 'toggle',
+        default = 0,
+        set = Look("remaster_wrecks_once_seen"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
+        -- ours (2026-11-17; the renderer's WorldPicture::SetWreckPoses, render 7b30aa05, the engine's batch 173): on =
+        -- the original game's way; set by no preset level (it costs nothing and is the original's)
+        title = "Wreck Poses",
+        key = 'remaster_wreck_poses',
+        tip = "On (the original game's way): a unit's wreck keeps the pose the unit died in, a tank's turret turned where it pointed, a walker lying as it fell. Off: every wreck in its resting pose.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_wreck_poses"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
         -- the renderer's look 15, WorldPicture::SetHiddenOutlines: only what the player may see; none in the Original look
         title = "Hidden Unit Outlines",
         key = 'remaster_hidden_outlines',
@@ -641,6 +762,39 @@ local looks = {
             states = {
                 { text = "Faction colour", key = 0 },
                 { text = "Team colour", key = 1 },
+            },
+        },
+    },
+    {
+        -- the renderer's World::headLampColour (its request 78; Chris's test of 2026-11-13: "option for either or follow
+        -- the color of your team color is best"): Team at first; the lamps are the remaster's, so in no preset
+        title = "Head Lamp Colour",
+        key = 'remaster_head_lamp_colour',
+        tip = "The beams and lamps of the remastered units' head lights at night: a flashlight's white, the faction's own colour (UEF blue), or your army's colour.",
+        type = 'toggle',
+        default = 2,
+        set = Look("remaster_head_lamp_colour"),
+        custom = {
+            states = {
+                { text = "White", key = 0 },
+                { text = "Faction colour", key = 1 },
+                { text = "Team colour", key = 2 },
+            },
+        },
+    },
+    {
+        -- ours (Chris 2026-11-13): the renderer's WorldPicture::SetAlliesPauseMarks; on = the original game's way (it
+        -- marks every allied army's paused units); set by no preset level
+        title = "Allies' Pause Marks",
+        key = 'remaster_allies_pause_marks',
+        tip = "On (the original game's way): the red pause mark shows on your allies' paused or switched-off units as on your own. Off: on your own units only.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_allies_pause_marks"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
             },
         },
     },
@@ -723,6 +877,37 @@ local looks = {
         },
     },
     {
+        -- ours as an option (2026-11-17): the renderer's WorldPicture::SetStrongWaterMirror (render 507b42ca; Chris to
+        -- the renderer: "Yes, default on"); off = the mirror as the remaster drew it before; set by no preset level
+        title = "Land Mirrored in Water",
+        key = 'remaster_land_mirror',
+        tip = "On: without Ray Tracing the water mirrors the land and rocks beside it strongly, as the ray-traced mirror does. Off: the earlier look, where the water mirrors mostly the sky. With Ray Tracing on it changes nothing.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_land_mirror"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
+        -- the renderer's World::waterFxMirror (its request 69, 2026-11-10; with the modern look, on maps with water)
+        title = "Effects Mirrored in Water",
+        key = 'remaster_water_mirror',
+        tip = "The water mirrors blasts, fire, beams, tracers, trails and shield shells. Off: the water mirrors none of them, the earlier look. Needs the Remastered look; a small cost while a fight is over water.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_water_mirror"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
         -- the renderer's EnergyShields::bend and steadyUnits (with Energy Shields on)
         title = "Shield Bending",
         key = 'remaster_shield_bend',
@@ -748,10 +933,29 @@ local looks = {
         set = function(key, value, startup)
             ConExecute("remaster_unit_glow " .. tostring(value / 100))
         end,
+        update = Preview('remaster_unit_glow', 75),
         custom = {
             min = 0,
             max = 100,
             inc = 5,
+        },
+    },
+    {
+        -- the renderer's World::hazeMist (request 50; Chris, 2026-11-09: "an option we can adjust like unit glow").
+        -- A taste setting: no preset level sets it (remasterPresets), and the original look has no haze of ours.
+        title = "Haze & Mist",
+        key = 'remaster_haze_mist',
+        tip = "How much haze and mist the air holds in clear weather: the mist on low ground, the dust in the air, the haze the far land fades into. 100: as made. 0: clear air. 200: twice as thick. Fog, storms and snowfall are the weather's own and stay. The menu's flight follows it too.",
+        type = 'slider',
+        default = 100,
+        set = function(key, value, startup)
+            ConExecute("remaster_haze_mist " .. tostring(value / 100))
+        end,
+        update = Preview('remaster_haze_mist', 100),
+        custom = {
+            min = 0,
+            max = 200,
+            inc = 10,
         },
     },
     {
@@ -764,6 +968,7 @@ local looks = {
         set = function(key, value, startup)
             ConExecute("remaster_sharpen " .. tostring(value / 100))
         end,
+        update = Preview('remaster_sharpen', 50),
         custom = {
             min = 0,
             max = 100,
@@ -778,6 +983,21 @@ local looks = {
         type = 'toggle',
         default = 1,
         set = Look("remaster_gateway"),
+        custom = {
+            states = {
+                { text = "<LOC _Off>", key = 0 },
+                { text = "<LOC _On>", key = 1 },
+            },
+        },
+    },
+    {
+        -- the renderer's World::warpInColours (its request 67, 2026-11-10; with the modern look and the remastered effects)
+        title = "Warp-in in Faction Colours",
+        key = 'remaster_warpin_colours',
+        tip = "A commander warps in with its faction's colours: the shimmer on it and the flashes round it. Off: the earlier warp-in, the shield look on the commander and the game's blue flashes. Needs the Remastered look and Remastered Effects.",
+        type = 'toggle',
+        default = 1,
+        set = Look("remaster_warpin_colours"),
         custom = {
             states = {
                 { text = "<LOC _Off>", key = 0 },
@@ -857,8 +1077,105 @@ for _, item in looks do
         end })
     end
 end
-for _, item in looks do
-    table.insert(options.video.items, item)
+
+-- The Remastered tab (Chris, 2026-11-08: the Video tab "getting kinda big ... keep the same theme/look"; the layout:
+-- docs/ui-options-layout.md, its recommendation (a)): the looks above in sections under the game's own header rows (FAF's
+-- Gameplay and Interface tabs have them). The Preset comes first (2026-11-11, the review's 4.2 item 11: the one
+-- control that sets all the rest stood ten rows down), then from the screen down to the picture's finish. Display &
+-- Performance's six are the ones no preset level touches; every key a level sets is on this same tab, as the dialog needs
+-- (optionslogic.SetValue changes only an option whose control is on the page shown). The prefs keep the options as one
+-- flat table, not per tab (optionslogic.GetCurrent), so a player's values stay as they were. A look named in no
+-- section goes under a last header "More" (none today: ui/tests/lobby.lua keeps it so).
+local remasterSections = {
+    { "Preset", { 'remaster_preset', 'remaster_look' } },
+    { "Display & Performance", { 'remaster_frame_rate', 'remaster_low_latency', 'remaster_graphics_api', 'remaster_upscale',
+                                 'remaster_temporal_upscale', 'remaster_frame_generation' } },
+    { "Sky & Light", { 'remaster_atmosphere', 'remaster_cloud_layout', 'remaster_storm_clouds', 'remaster_night_sky',
+                       'remaster_haze_mist', 'remaster_soft_shadows', 'remaster_outside_shadows', 'remaster_ray_tracing' } },
+    { "Ground & Weather", { 'remaster_rich_ground', 'remaster_ground_detail', 'remaster_snow_tracks',
+                            'remaster_weather_effects', 'remaster_season' } },
+    { "Water", { 'remaster_water_ripples', 'remaster_ocean_glitter', 'remaster_sea_sparkle', 'remaster_shore_soak',
+                 'remaster_land_mirror', 'remaster_water_mirror' } },
+    { "Effects & Battle", { 'remaster_effects', 'remaster_effects_quality', 'remaster_tracers', 'remaster_contrail_vapour', 'remaster_battle_effects',
+                            'remaster_scorch', 'remaster_energy_shields', 'remaster_shield_bend', 'remaster_gateway',
+                            'remaster_warpin_colours' } },
+    { "Units & Readability", { 'remaster_unit_detail', 'remaster_unit_glow', 'remaster_lamp_colour', 'remaster_head_lamp_colour',
+                               'remaster_hidden_outlines', 'remaster_ghost_look', 'remaster_guide', 'remaster_cloak_look',
+                               'remaster_stealth_veil', 'remaster_wrecks_once_seen', 'remaster_wreck_poses',
+                               'remaster_allies_pause_marks' } },
+    { "Picture & Camera", { 'remaster_photo_look', 'remaster_sharpen', 'remaster_lens' } },
+}
+local function Header(title)  -- (the game's header row: its box unseen, only its title; "expected everywhere": FAF's)
+    return { title = title, type = 'header', default = '', key = '' }
+end
+do
+    local byKey, placed = {}, {}
+    for _, item in looks do byKey[item.key] = item end
+    local items, headerRows, states = {}, {}, {}
+    -- "Go to Section" (Chris's "drop down menus that open up different remaster options"): the game's own drop-down,
+    -- its choice scrolls the tab to that section's header; it hides nothing (the presets and the command palette
+    -- need every row there). Nothing of it is applied (no set); each time the tab is made it shows the first section.
+    local gotoItem = {
+        title = "Go to Section",
+        key = 'remaster_goto_section',
+        tip = "Scrolls this tab to the chosen section.",
+        type = 'toggle',
+        default = 1,
+        remasterNotSearched = true,  -- (the command palette leaves it out: ui/data/lua/palette.lua)
+        custom = { states = states },
+        update = function(control, value)
+            local row = headerRows[value]
+            -- the combo's group, the row's box, the dialog's grid (FAF's CreateOption)
+            local grid = row and control:GetParent() and control:GetParent():GetParent()
+            grid = grid and grid:GetParent()
+            if grid and grid.ScrollSetTop then grid:ScrollSetTop('Vert', row) end
+        end,
+    }
+    gotoItem.init = function()
+        if gotoItem.change and gotoItem.control then gotoItem.change(gotoItem.control, 1, true) end
+    end
+    table.insert(items, gotoItem)
+    local function Section(title, keys)
+        table.insert(items, Header(title))
+        table.insert(states, { text = title, key = table.getn(states) + 1 })
+        headerRows[table.getn(states)] = table.getn(items)
+        for _, item in keys do
+            table.insert(items, item)
+            placed[item.key] = true
+        end
+    end
+    for _, section in remasterSections do
+        local keys = {}
+        for _, key in section[2] do
+            if byKey[key] and not placed[key] then table.insert(keys, byKey[key]) end
+        end
+        Section(section[1], keys)
+    end
+    local more = {}
+    for _, item in looks do
+        if not placed[item.key] then table.insert(more, item) end
+    end
+    if table.getn(more) > 0 then Section("More", more) end
+    options.remaster = { title = "Remastered", key = 'remaster', items = items }
+    local at = table.getn(optionsOrder) + 1
+    for i, key in optionsOrder do
+        if key == 'video' then at = i + 1 end
+    end
+    table.insert(optionsOrder, at, 'remaster')
+end
+
+-- The tab the Options dialog shows chosen, as a click on its button chooses it (Video's "Show" button; the command
+-- palette finds the buttons the same way). A frame later: the button that asks is a row of the page this replaces.
+function RemasterShowOptionsTab(key)
+    local tabData = options[key]
+    ForkThread(function()
+        WaitFrames(1)
+        local tab = false
+        GetFrame(0):ApplyFunction(function(control)
+            if not tab and control.tabData == tabData and control.OnClick and not control:IsHidden() then tab = control end
+        end)
+        if tab then tab:OnClick() end
+    end)
 end
 
 -- Colour Vision (ours, the Interface tab; Chris, 2026-10-23): the armies' colours, where the player sees them, from a
@@ -885,6 +1202,8 @@ function RemasterRecolourScoreBoard()  -- (also for the tests)
         end
     end
 end
+-- (ours under a header of their own: after FAF's last header, "Casting tools", they looked as if they belonged to it)
+table.insert(options.ui.items, Header("FA Remastered"))
 table.insert(options.ui.items, {
     title = "Colour Vision",
     key = 'remaster_color_vision',
@@ -966,6 +1285,91 @@ table.insert(options.ui.items, {
     },
 })
 
+-- The settings as a file (Chris, 2026-11-27, the ideas' number 9; /moho64ui/lua/settingsfile.lua): two buttons (the
+-- dialog's 'button' type: no value kept). Save writes the options as the dialog shows them now onto the Desktop as
+-- plain text; Load lists the settings files on the Desktop and puts the picked one's values into the dialog, to be
+-- applied by its own Apply or OK.
+table.insert(options.ui.items, {
+    title = "Save Settings",
+    key = 'remaster_settings_save',
+    tip = "Writes your settings, as this window shows them now, as a small text file onto your Desktop (FA_Remastered_settings_<date>.txt). Keep it as a copy, or put it on another PC's Desktop and load it there. The screen's resolution and the key bindings are not in it: they belong to a PC.",
+    type = 'button',
+    default = 0,
+    update = function(control, value)
+        import('/moho64ui/lua/settingsfile.lua').Save()
+    end,
+    set = function(key, value, startup) end,
+    custom = {
+        text = "To Desktop...",
+    },
+})
+table.insert(options.ui.items, {
+    title = "Load Settings",
+    key = 'remaster_settings_load',
+    tip = "Shows the settings files that lie on your Desktop and puts the one you pick into this window. Nothing is kept until you press Apply or OK; Cancel leaves everything as it was. A setting this build does not know is left out.",
+    type = 'button',
+    default = 0,
+    update = function(control, value)
+        import('/moho64ui/lua/settingsfile.lua').Choose()
+    end,
+    set = function(key, value, startup) end,
+    custom = {
+        text = "From Desktop...",
+    },
+})
+
+-- What plays behind the main menu (Chris approved the flight on 2026-11-08: docs/ui-menuflight.md; the ui chat's lead
+-- put both here, on the Interface tab, until the Remaster options are laid out anew): the live flight over a staged
+-- battle on Seton's Clutch Remastered (the default; without that map: Dusk), the evening flight over the stock map as
+-- before, or one still picture. Live: the main menu changes at once. And the battle's sound: none (the original's menu
+-- played music only, the default) or heard from afar.
+-- The automatic crash report (ours; ui/user/report.cpp AutoCrashReport; Chris, 2026-11-15: "a background thing that
+-- can be disabled in settings"). Read by the main menu's hook when the menu is made (the profile's value: nothing is
+-- sent to the program by `set`).
+table.insert(options.ui.items, {
+    title = "Crash Reports",
+    key = 'remaster_crash_reports',
+    tip = "On: when the game stopped with a fault or did not close properly (a freeze, a forced close), its next start writes a report as one zip onto your Desktop (the logs, the fault's dump with your user name hidden, the replay, your settings) and says so on the main menu. Nothing is sent anywhere: you decide whether to pass it on. Off: no report is written by itself; the console's remaster_report still writes one.",
+    type = 'toggle',
+    default = 1,
+    set = function(key, value, startup) end,
+    custom = {
+        states = {
+            { text = "<LOC _Off>", key = 0 },
+            { text = "<LOC _On>", key = 1 },
+        },
+    },
+})
+table.insert(options.ui.items, {
+    title = "Menu Background",
+    key = 'remaster_menu_background',
+    tip = "What plays behind the main menu: a cinematic flight over a staged battle on Seton's Clutch Remastered, the earlier evening flight over the original map, or a still picture (the lightest).",
+    type = 'toggle',
+    default = 'flight',
+    set = Look("remaster_menu_background"),
+    custom = {
+        states = {
+            { text = "Remastered Flight", key = 'flight' },
+            { text = "Original Dusk", key = 'dusk' },
+            { text = "Still", key = 'still' },
+        },
+    },
+})
+table.insert(options.ui.items, {
+    title = "Menu Battle Sound",
+    key = 'remaster_menu_sound',
+    tip = "The menu flight's battle heard from afar under the music, or not at all (the original's menu played music only). From the battle's next start.",
+    type = 'toggle',
+    default = 'off',
+    set = Look("remaster_menu_sound"),
+    custom = {
+        states = {
+            { text = "<LOC _Off>", key = 'off' },
+            { text = "Distant", key = 'distant' },
+        },
+    },
+})
+
 -- The game's own graphics settings drive the renderer (Fidelity, Shadow Fidelity, Anti-Aliasing,
 -- Level Of Detail, Texture Detail; ui/user/keymap.cpp) and mean what they say (Chris, 2026-10-15), so a player
 -- who has never chosen starts at the full look: their defaults are raised to the highest. The
@@ -974,12 +1378,29 @@ table.insert(options.ui.items, {
 -- to ui request 24, 2026-10-16): Shadow Resolution (Shadow Fidelity sets the shadows' size),
 -- Shadow render distance (the shadows cover every zoom) and Render Sky (the sky lights the scene;
 -- without it the picture is wrong, not faster).
-local leftOut = { shadow_resolution = true, shadow_render_distance = true, render_skydome = true }
+-- Vertical Sync and Frametime as well (2026-11-09, the review): they and the Remastered tab's Frame Rate set the
+-- same frame pacing (ui/user/keymap.cpp, SC_VERTICALSYNC / SC_FRAMETIMECLAMP / REMASTER_FRAME_RATE). The game's two
+-- send only on OK, ours also at the start, so a change on the Video tab held until the next start and then fell
+-- back to Frame Rate's. Frame Rate has both (Vertical Sync; Uncapped or a limit), so it is the one place.
+local leftOut = { shadow_resolution = true, shadow_render_distance = true, render_skydome = true, vsync = true, frametime = true }
 for i = table.getn(options.video.items), 1, -1 do
     if leftOut[options.video.items[i].key] then
         table.remove(options.video.items, i)
     end
 end
+-- Video is the game's own again; where our looks were, a signpost to their tab (the game's 'button' row)
+table.insert(options.video.items, Header("FA Remastered"))
+table.insert(options.video.items, {
+    title = "Picture options: the Remastered tab",
+    key = 'remaster_show_tab',
+    tip = "FA Remastered's own picture options (the Remastered Preset, sky, water, effects, units and more) are in the Remastered tab, next to this one.",
+    type = 'button',
+    default = 0,
+    remasterNotSearched = true,
+    set = function(key, value, startup) end,
+    update = function(control, value) RemasterShowOptionsTab('remaster') end,
+    custom = { text = "Show" },
+})
 
 -- The Fidelity Presets as the game's, but without Render Sky (left out above), and with Bloom
 -- Render on at High and Ultra: the glow belongs to the full modern look (the game's presets turn
@@ -1023,6 +1444,8 @@ end
 -- The simulation's order for a new game that has no lobby (a campaign operation; the lobby's own option
 -- "Simulation Order" decides for a skirmish or a network game): Chris, 2026-10-31, multicore option 2, our own order for
 -- new games by default. Read at the launch (ui/app/game_session.cpp LaunchSinglePlayer). Replays play in their own.
+-- (under a header of its own, as ours in the Interface tab: after FAF's "Cursor features" it looked as one of them)
+table.insert(options.gameplay.items, Header("FA Remastered"))
 table.insert(options.gameplay.items, {
     title = "Simulation Order for New Games",
     key = 'remaster_sim_order',
@@ -1036,3 +1459,58 @@ table.insert(options.gameplay.items, {
         },
     },
 })
+
+-- A look of the Remastered Preset changed by hand: the preset shows Custom once that look is no longer its level's (the
+-- design's optional step, docs/ui-options-layout.md 4.2; as the game's own Fidelity, Shadow Fidelity and Render Sky set
+-- Fidelity Presets to Custom from their `update`: FAF's /lua/options/options.lua, with optionslogic.SetValue(key, 4, true)).
+-- The dialog calls an item's `update` when the player chooses in its drop-down (combo.OnClick without skipUpdate) or lets
+-- go of / drags its slider (OnValueSet, OnScrub: FAF's /lua/ui/dialogs/options.lua); the preset's own setting goes through
+-- SetValue with skipUpdate, or for a slider through OnValueSet (SetRemasterPreset), which `presetSetting` lets pass. A look
+-- set back to the level's value leaves the preset as it is then (Custom stays Custom, as the game's).
+function RemasterPresetLookChanged(key, value)  -- (also for the tests)
+    if presetSetting then return end
+    local logic = import("/lua/options/optionslogic.lua")
+    local preset = logic.FindOptionItem('remaster_preset')
+    local combo = preset and preset.control
+    if not combo or IsDestroyed(combo) or not combo.keyMap then return end
+    local level = combo.keyMap[combo:GetItem()]
+    local values = RemasterPresetValues(level)
+    if values and values[key] ~= nil and values[key] ~= value then
+        logic.SetValue('remaster_preset', 5, true)
+    end
+end
+do
+    local levelKeys = remasterPresets[4]
+    for _, tabKey in optionsOrder do
+        for _, item in (options[tabKey] and options[tabKey].items) or {} do
+            if type(item.key) == 'string' and levelKeys[item.key] ~= nil and not item.remasterPresetWatched then
+                local own, key = item.update, item.key
+                item.remasterPresetWatched = true
+                item.update = function(control, value)
+                    if own then own(control, value) end
+                    RemasterPresetLookChanged(key, value)
+                end
+            end
+        end
+    end
+end
+
+-- Our options' tips in the game's tooltip table: FAF's dialog shows only Tooltips["options_" .. key]
+-- (/lua/ui/help/tooltips.lua; its CreateOption, Tooltip.CreateMouseoverDisplay) and never an item's `tip`, so until
+-- 2026-11-08 hovering one of ours showed its key and "No Description". An entry already there (a later FAF's) is kept.
+do
+    local ok, tips = pcall(import, '/lua/ui/help/tooltips.lua')
+    tips = ok and tips and tips.Tooltips
+    if tips then
+        for _, tabKey in optionsOrder do
+            for _, item in (options[tabKey] and options[tabKey].items) or {} do
+                if item.tip and type(item.key) == 'string' and string.find(item.key, '^remaster_')
+                    and not tips['options_' .. item.key] then
+                    tips['options_' .. item.key] = { title = item.title, description = item.tip }
+                end
+            end
+        end
+    else
+        WARN("FA Remastered: the options' tips: no tooltip table")
+    end
+end

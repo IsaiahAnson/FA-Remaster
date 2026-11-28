@@ -1,4 +1,5 @@
 #include "ray_scene.h"
+#include "marks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include "mesh_renderer.h"
 #include "models.h"
 #include "scmap.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -187,7 +189,7 @@ static_assert(RayScene::kInstanceRows == 128 && RayScene::kTableRow == 256, "kRa
 
 RayScene::~RayScene() {
   if (refitted + rebuilt > 0)  // [cardcost] (refit)
-    fprintf(stderr, "render: the ray tracing scene: %llu frames refitted, %llu built to be refitted\n",
+    printf("render: the ray tracing scene: %llu frames refitted, %llu built to be refitted\n",  // ([logsink] information)
             static_cast<unsigned long long>(refitted), static_cast<unsigned long long>(rebuilt));
   for (auto& [serial, level] : levels_) device_->Destroy(level.structure);
   for (gfx::Structure s : {scene_, ground_, water_}) device_->Destroy(s);
@@ -456,6 +458,7 @@ void RayScene::Build(const MeshRenderer& meshes) {
     device_->SetTexture(0, {});
     device_->SetTexture(1, {});
   }
+  Mark("ray scene: instances", instances_.size(), kMostInstances);
   if (instances_.size() > kMostInstances) {  // (what is past the picture's room is left out of the scene)
     instances_.resize(kMostInstances);
     info_.resize(static_cast<size_t>(kMostInstances) * 4);

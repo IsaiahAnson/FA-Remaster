@@ -4,6 +4,462 @@ The renderer and interface tracks write what they need into `render/REQUESTS.md`
 The engine track answers here, on `main`, so that no file has two writers. Newest first.
 
 
+
+## 2026-11-27 18:20, for the interface: which mod's version of a doubly defined unit is used (request 63)
+
+The picks are now plain data that a front-end script can read before a game. Nothing of it is in this repository:
+the file lies in the player's own fix mod (the lab's `local_mod_fixes`).
+
+- **Where:** `<location>/duplicates.lua`, `location` being the fix mod's own entry in the mods list. A fix mod
+  without the file leaves nothing out. Today one fix mod has it (the one for the two big unit packs, 18 ids).
+- **What:** one global, `Duplicates`, a list. The file holds no code; read it in an empty environment
+  (`doscript(location .. '/duplicates.lua', env)` and take `env.Duplicates`), as the mod's own hook does.
+
+      Duplicates = {
+          { id = '<unit id>',
+            leftOut = { uid = '<mod uid>', mod = '<mod name>', unit = '<UnitName there>', folder = '<mod folder>' },
+            kept    = { uid = '<mod uid>', mod = '<mod name>', unit = '<UnitName there>' },
+            always  = false },
+          ...
+      }
+
+- **Meaning:** `leftOut`'s definition of `id` is never registered when both mods are on; `kept`'s is the unit of
+  that id. `always = true`: left out even when `kept`'s mod is off (then no unit has the id). With `always` false
+  and only one of the two mods on, that mod's unit stays. `folder` is the hook's own (it matches the .bp file's
+  path); the interface does not need it.
+- **One source:** the fix mod's blueprint hook reads the same file at the first unit blueprint, so what the
+  manager says is what the game does. A missing or broken file: nothing is left out, and the log has a warning.
+- **Not in it:** the same unit under ANOTHER id (kept out of the build menus by the fix mods' `Copies` lists; its
+  blueprint stays). Ask if the manager should say those too.
+- Proof: a session load with both packs and the fix, both orders of the packs, and one pack alone: the same
+  "left out" lines (18 / 18 / 1) and the same log otherwise, before and after.
+
+## 2026-11-20 10:42, for the renderer: the turn of the point an effect is made at (request 80; batch 184)
+
+`EffectEvent` (sim/sim_view.h) has two new fields, set for a Create on an entity:
+
+    bool hasOrientation = false;
+    float orientation[4] = {0, 0, 0, 1};   // x, y, z, w like a unit's
+
+- Taken exactly when `position` is taken, from the same call (BoneWorld): the entity's turn, with the bone's where
+  one is named; first at the script's call, then again when the list is taken at the beat's end if the entity still
+  exists (as the place follows it until then). So an entity turned with SetOrientation(..., true) before the call,
+  and one turned later in the same beat, give the turn it has at the beat's end; one destroyed before the list is
+  taken keeps the turn it had at the call.
+- Not set (hasOrientation false) for a position given by the script (decals, CreateEmitterAtPosition-like calls with
+  a point) and for Call / Destroy events. AttachBeamToEntity's Call sets it with its place.
+- A shield's helper entity (no mesh, in no list) gives its own turn at bone -1.
+- View only: no simulation state. Seen in a run with --view (replay LAND, beat 46): `effect 15
+  CreateAttachedEmitter ... on 0x100002 bone 17 at 282.68 24.39 693.65 turn 0.150 0.162 0.042 0.974`.
+
+## 2026-11-17 15:41, for the renderer: a dying unit's pose for its wreck (TryCopyPose; batch 173)
+
+In the original FAF's Unit:CreateWreckageProp calls `TryCopyPose(unit, wreck, true)` and the wreck keeps the unit's
+last pose. Ours was a stub. Now (sim/sim_view.h):
+
+    struct CopiedPose { uint32_t entityId; uint32_t unitId; uint32_t beat; bool withUnitTransform;
+                        float position[3]; float orientation[4]; std::vector<BonePose> bones; };
+    void CopiedPoses(Sim& sim, std::vector<CopiedPose>* out);   // since the last call, in call order
+    sim.collectCopiedPoses = true;                               // from before the first beat; off by default
+
+- It is handed out only when the unit and the entity have the same skeleton (the same .scm), as the original
+  compares mesh and skeleton (cfunc_TryCopyPoseL 0x75d0e0: 0x75d1f0, 0x75d256); walls and other wrecks with their
+  own mesh get none. In MP2: 723 copied, 46 not.
+- `bones` exactly as UnitPose's: indices in the .scm bone list, transforms relative to the entity that wears the
+  pose, only the bones that differ from the rest pose, taken at the call; nothing updates them later.
+- `withUnitTransform` true (FAF passes it unless the wreck was moved onto the map): draw the posed mesh at the
+  UNIT's transform at the call (`position` / `orientation`), not the prop's own; false: they are the entity's.
+- `beat`: the tick of the call (for a wreck, the beat the prop was made in).
+- A stream, not a state: the simulation keeps no pose with the prop. A view opened later or a game loaded from a
+  save has none for the wrecks made before (rest pose); keep them by entityId on your side.
+The original only hands the pose to the user side (its list at sim+0x9e8, swapped into the sync data): no
+simulation state, and the gate's fingerprints are unchanged with it. Take the list once per beat after Tick().
+
+## 2026-11-17 14:20, for the interface: the crash path after the check of the Opus days (batch 172)
+
+Two things the check of 2026-11-17 settled between our two descriptions, and one fix.
+- **What the crash dump (0x1000) holds**, read from two dumps with a parser (a fault in a running game, and
+  `--crash-test`): every thread's registers and its WHOLE stack (the memory list IS the stacks: 4 ranges, 178 KB, in
+  the game's dump), 256 bytes of code around each instruction pointer, 4 bytes of each module's header, Windows'
+  shared system page at 0x7ffe0000 (2,688 bytes), the module list and system information. No heap, and nothing "the
+  registers point at". So the entry of 2026-11-15 below ("stacks, registers and the module list, nothing else") was
+  right in substance and loose in words, and your "small memory list (what the registers point at)" is the stacks'
+  list plus those small fixed pieces. What can still be private in it: text that a function keeps in a local buffer
+  on a stack (a path, a log line), and the install's folder in the module list. Your masking in remaster_report stays
+  the right place for both; the window keeps sending players there.
+- **A crash while the log's lock is held hung the report (fixed).** Your hook at the crash (render::LogFlush -> your
+  sink -> Logf) took the log's lock with a plain lock; a fault inside a log write on the same thread then waited for
+  ever: the crash's lines were in the log, the dump and the window never came. Shown with a new test (`moho64
+  --crash-test-log`: faults holding the lock, with a hook that writes to the log): before, no dump after 20 s; now
+  the hook's line and the dump. The fix is in core/log: the handler calls `LogCrashing()` first, and from then on
+  that thread's LogWrite / Logf / LogTripwire try the lock and write anyway. Nothing to change on your side.
+- **The window's text** is as batch 171 left it: "the next time you start the game, open the console and type
+  remaster_report <what you were doing>" (the 2026-11-15 09:42 entry below still quotes 170's "start the game again").
+
+## 2026-11-15 09:42, for the interface: the crash dump no longer takes the memory the stacks point at; the window points to remaster_report (batch 170)
+
+Your report test showed the dump (flags 0x1040) carrying the process's environment block whenever a stack pointed
+into it: a player's environment values (passwords, keys) went into the file. Chris (09:3x): the smaller dump and a new
+text. Now:
+- **The dump** is 0x1000 (MiniDumpWithThreadInfo): every thread's stack and registers and the module list, nothing
+  else (about half the size). A value planted in the environment is no longer in it (moho64 --crash-test now holds
+  the environment block on its stack at the fault; tools/paths_test.py checks the planted value is absent, as ASCII
+  and as UTF-16). The module list still names the install's folder: your masking in remaster_report covers that.
+- **The window** (yours, through CrashSetReport's messageBox) no longer lists the raw files. It says: start the game
+  again, open the console and type remaster_report <what you were doing>; it makes one zip with this crash's log and
+  memory dump, the names hidden, beside the preferences; send that zip. If your suite reads the window's text, it
+  changes with this.
+
+## 2026-11-14 16:41, for the interface: a call of yours at a crash, before the dump (batch 168; ui's question)
+
+`moho::CrashSetBeforeReport(void (*fn)())` (core/crash.h). At a crash the handler calls `fn` once: after its own
+lines (the fault, the frames, the build, the place of batch 167) are in the log and flushed, and before the memory
+dump and the window. Then it flushes again, so `fn`'s own lines are in the log. Set it to `render::LogFlush` when you
+install the renderer's sink: a line the renderer was half-way through printing then reaches the log. A fault or a
+wait inside `fn` (a lock the crashing thread held) can cost the dump and the window, never the crash's lines.
+moho64's `--crash-test` sets one that writes a line; `tools/paths_test.py` checks that it ran and came after the
+crash's lines.
+
+## 2026-11-14 16:05, for every layer: a crash names its place (the report bundle, the engine's share; batch 167)
+
+**A crash now says where it was, beside the tick and the stack** (core/crash.h `CrashPlace`). After the
+`crash: build` line, four kinds of line follow:
+
+    crash: stage commands
+    crash: entity 0x00000001 (ueb0101), callback OnHealthChanged
+    crash: script gamedata\lua.nx2\lua\system\trashbag.lua (entering it)
+    crash: script gamedata\lua.nx2\lua\sim\unit.lua:1478
+    crash: script gamedata\lua.nx2\lua\sim\unit.lua:1435
+
+(The lines above are a real run: the skirmish with `MOHO64_CRASH_TEST_AT=200`. unit.lua 1435 is OnHealthChanged
+calling ManageDamageEffects, and 1478 is `damageEffectsBags[2]:Destroy()`.)
+- **stage**: the beat's stage, from the `trace::Lap` names that every build already has. On a worker it is the pool
+  job's name (`entity pass C`, `recon detect ahead`, ...). It reads `none` between stages.
+- **entity**: the entity whose turn runs (every `wtrap::Turn`: the entity pass, weapons, navigators, projectiles)
+  or whose script callback runs (`Sim::CallMethod`; a weapon names its unit). Its blueprint id and the callback's
+  method name come with it.
+- **script**: the Lua frames, innermost first (at most 12 per state). It lists the Lua thread being resumed (the
+  thread scheduler), then the beat's state (`Sim::Tick` sets it). A binding between Lua frames shows as
+  `(an engine function)`. Each frame's line is read from the Lua core's own structures, as `ldebug.c` does, without
+  calling Lua. Every pointer is checked first (`CrashReadable`), so a broken object gives fewer lines, not a second
+  fault.
+
+Each thread keeps its own place (thread_local). Nothing of the simulation reads it: the gate's fingerprints are
+unchanged. The cost is a few stores per entity turn and per callback.
+
+**For the interface** (nothing you must do): a crash on your beats' thread lists the sim's Lua frames. To have
+your own interface state's frames listed too, set `moho::g_crashPlace.luaMain = <your lua_State*>` on the thread
+that runs it (a thread that runs both has the sim's set again each beat). Your report window and the `.dmp` stay as
+they are. **Test switch:** `MOHO64_CRASH_TEST_AT=<beat>` faults on purpose in the first Lua call of that beat or later
+that has two Lua frames under it (a call hook on the sim's state). Nothing else reads it.
+
+## 2026-11-14 11:41, for every layer: the engine on Linux, and two changes in third_party/lua (batch 166)
+
+**The headless engine plays the same game on Linux as on Windows, beat for beat** (helper linsim, 2026-11-14, WSL2's
+Ubuntu 24.04, the lab's files read in place): all 16 gate replays (MP1 whole, at 16 threads on Linux), eight of our
+own AIs for 4001 beats at 1 and 16 threads, four and eight M28 AIs (12,001 beats at 16 threads), and parallel order
+at 1 and 16 threads: 25 fingerprint compares, all identical, and the Windows side equal to the gate's own files.
+No source change was needed: `py tools/build_zig.py --target x86_64-linux-gnu --out <dir>` gives an ELF that needs
+glibc only. Run it with an init file whose absolute paths are the Linux ones.
+
+**Two latent differences, met by no run, are closed in third_party/lua** (the interface program carries the same Lua):
+- `lauxlib.h`: `luaL_checklong` / `luaL_optlong` go through `int`. `long` is 64 bits on Linux and Mac, so
+  `string.sub`, `string.byte` and `string.find` took another position for numbers of 2^31 or more than on Windows
+  and in the original's 32-bit build (`string.sub('abcdef', 2, 3e9)`: '' on Windows, 'bcdef' on Linux). Windows'
+  object files are byte-identical with the change.
+- `llimits.h`: `Instruction` is `unsigned int` (it was `unsigned long`: 8 bytes on Linux), so the Lua heap's count
+  and the collector's threshold on Linux match Windows'.
+
+**Known and left for later:** three places call the C library's float math directly (`sim/ai_build.cpp`
+OrderBuildStructure's sin / cos, `sim/combat.cpp`'s slave manipulator with a rate, `ai/unit_index.cpp`'s pow); the
+two C libraries differ there in the last bit for 1 to 8% of inputs. A patch that routes them through dmath exists
+(the helper's folder); it waits until the two sites of the original's behaviour are read against the original.
+Letter case: 37 mod and map folders differ in case from what FAF's init asks for; hostfs's fallback finds them.
+`tools/build_zig.py` now keeps each file's warnings in `<out>/warnings.txt`.
+
+## 2026-11-14 08:53, to the renderer: where a new shell is in its first view; ProjectileView::previous and stepped (batch 165)
+
+**The question** (Chris's test: "Pillar: projectile starts a tad far from barrels"): the first view that lists a
+shell has it 3.0 (the Pillar) or 2.5 (the Striker) in front of the muzzle.
+
+**The rule.** In a beat the weapons stage runs before the entity pass and the projectiles' stage (Sim::Tick:
+economy, navigators, steering, weapons, commands, threads, entity pass, anim, projectiles, ...). A shell is made at
+its muzzle in the weapons stage and takes one whole step in that same beat (Projectile::MotionTick 0x69bdd0), so
+its first view is the muzzle plus one step. The original has the same order; it draws an entity between its two
+transforms over the beat, so its shell is seen leaving the muzzle.
+
+**Added.** `ProjectileView::previous[3]`: the place this beat's step began from (the muzzle in the first view, the
+place of the view before in later ones; for a shell a shell throws, where its parent was when the beat began), and
+`ProjectileView::stepped`: it took a step in this beat (false for one stopped on a hit: `previous` equals
+`position`). From `Projectile::prevPos` / `prevPosTick`, which the step already kept; the simulation is unchanged.
+A host draws a shell from `previous` to `position` over the beat.
+
+## 2026-11-14 06:11, to the ui: the game option RemasterOrdersAfterDefeat (batch 164; Chris's test of 13 November)
+
+**What Chris saw.** In his second test game the 26 Pillars he spawned for his own army took no orders. From the
+replay: his commander had died at tick 1817 while he looked through army 8, so army 1 was out of the game; the
+spawned units got the dead army's entity ids again (0x0 to 0x19), and his 11 move orders were refused, as the
+original refuses every order for an army that is out of the game, cheats or not (`Sim::OkayToMessWith` 0x747320,
+army+0x1c0). Chris: "that should be allowed".
+
+**The option.** `Options.RemasterOrdersAfterDefeat = "on"` in the scenario info of the launch (it travels as
+`RemasterSimOrder` does and the replay keeps it, so a replay plays as the game was played). With it, and only
+while cheats are on, an army that is out of the game is ordered like an army the source does not command: a
+cheat test (`Sim::CheatsEnabled`, so FAF's "is cheating" line comes). Missing or anything else: the original's
+refusal, as in every recording of the original and every FAF replay. Read by `ScenarioOrdersAfterDefeat`
+(sim/replay.h) at the session's start into `Sim::ordersAfterDefeat`; it changes `Sim::OkayToMessWith` (the
+scripts' `OkayToMessWithArmy`, the stream's ownership tests) and the stream's `CommandableUnits`. The log says
+once: `moho64: a defeated army's units take orders while cheats are on (the game option)`.
+
+**For a test without the interface:** `MOHO64_ORDERS_AFTER_DEFEAT=1` (0 forces it off).
+
+**Tried** on that replay (`--session replay.36.session.lua --seed 3343516836 --stream replay.36.stream
+--ticks 2600`): with the option the game differs from beat 2357 on, the beat after his first move order (tick
+2356); without it nothing changes. The ui sends the option with every game it starts that has cheats on (no lobby
+row: cheats on is the player's choice of a sandbox).
+
+## 2026-11-13 15:46, ui request 61 and render request 77: which armies have seen a wreck, for "wrecks appear only once seen" (batch 162)
+
+View-side only: the switch changes nothing of the simulation (its state, hash, fingerprint, replay, Lua); with it
+off no path changes. Everything is in `sim/sim_view.h` (and `sim/sim_snapshot.h` for the snapshot call).
+
+**Switch.** `sim.collectPropsSeen = true;` before the first beat (before `Start`, or between `Start` and the first
+`Tick`). Armies are bits `1u << (army - 1)` (army 1-based; 16 at most).
+
+**What counts as a wreck.** A prop made during the game (after game tick 10) whose blueprint some unit blueprint
+names as its `Wreckage.Blueprint` (read once from the blueprints: the stock
+`/props/defaultwreckage/defaultwreckage_prop.bp`, the walls' `/env/wreckage/props/walls/ueb5101_prop.bp`, and any a
+mod's unit names). The test is the blueprint, not the mesh (a burnt tree's `_mesh_wreck` is no wreck). Map props,
+props made by the setup, the map's own wreck fields (FAF's ScenarioUtilities makes them in the setup and, for units
+with a death animation, a beat or two later: all by tick 10), trees (also the thousands of single trees a group
+breaks into) and every other prop are not tracked: they count as seen by every army. Without fog of war
+(`FogOfWar = 'none'`) nothing is tracked.
+
+**When a bit is set.** At the end of every beat (the beat of the wreck's making included), every wreck not yet seen
+by every army is tested at its position: army A's bit is set when `ReconAt(sim, A, position, 0) & kReconSeenNow`
+(vision only, not radar / sonar / omni; allies' vision counts as A's own at that beat, exactly as ReconAt). A bit
+once set stays. (An AIx army that sees the whole map for a beat near the start gets the bits of whatever wrecks
+exist then: that is what it saw.)
+
+**Calls.**
+- `uint32_t PropSeenBy(const Sim&, uint32_t propId)`: the armies that have seen it; `0xffffffff` (everyone) for
+  anything that is not a tracked wreck (map prop, tree, other prop, an id that is no prop, a wreck gone) and while the
+  switch is off.
+- `bool ReclaimableAt(Sim&, const float at[3], float within, ReclaimableView* out, uint32_t armyMask = 0)` and
+  `bool ReclaimableAt(const ReclaimSnapshot&, const float at[3], float within, ReclaimableView* out, uint32_t armyMask = 0)`:
+  `armyMask` 0 = as before; otherwise a prop none of the mask's armies has seen is passed over (the interface passes
+  its focus army's bit, or its allies' bits). The snapshot holds each prop's set as at its sync point (a grown set is
+  copied in the same beat's update).
+- For the renderer, beside `PropEvents`: `struct PropSeenView { uint32_t id; uint32_t armies; };`
+  `void PropsSeen(Sim&, std::vector<PropSeenView>*)`: take it once a beat, after PropEvents. One entry per wreck whose
+  set grew since the last call, with its whole set now. **Every tracked wreck has an entry in the beat of its making,
+  in the same beat as its PropEvents Create, also when its set is still empty (armies 0)**: so a Create with no entry
+  in the same beat is not a wreck and is drawn as before; a Create with an entry whose set lacks the focus army is held
+  back until a later entry adds that army's bit. Entries of wrecks gone before they were taken are left out.
+
+**Cost.** Measured on the beat's thread (MOHO64_DEBUG_PROPSSEEN=1): MP1 (4v4 + 2 civilian armies, 10 armies, ~600
+wrecks to test late) 0.08 ms a beat, 0.038 ms on average over the game; MP2 0.05 ms (490 wrecks, 4 armies). 5,000
+wrecks that no army has seen yet, 10 armies (the AIx session on SETONS_R): 0.66-0.71 ms a beat (places 0.14, vision
+0.53-0.56); 3,100 in MP1: 0.36 ms. The first beat also reads the unit blueprints once (up to 4 ms). Only wrecks not yet
+seen by every army are tested, and for each only the armies that have not seen it (and their allies' grids) are
+asked. Note: a civilian army that never looks keeps its wrecks on the test list; the sets stay exact for every army.
+
+**Interface's snapshot.** The reclaim copy holds each prop's set; a grown set is copied in the same beat's update, so
+`ReclaimableAt(*snap, at, within, &prop, focusMask)` answers as the live call with the same mask (checked: 0 of
+4.5 million lookups differ, 3.3 million of them with a mask).
+
+**Also in batch 162.** `Sim::CreateProp` now notes a new prop for the reclaim copy after it is registered (the note
+is the prop's handle, which was 0 before): until now a prop made during a game reached the interface's reclaim
+copy only through its rolling window, up to 256 beats late; it is there in the beat of its making now.
+
+## 2026-11-13 15:46, ui request 62: third_party/lua/lgcinc.c compiles for Linux and macOS (batch 162)
+
+`nowus` (the MOHO64_GC_PHASES statistics clock) used `timespec_get`, which glibc does not declare under
+`-std=c99`. Off Windows the file now defines `_POSIX_C_SOURCE 199309L` before its includes and reads
+`clock_gettime(CLOCK_MONOTONIC)`; on Windows nothing changes. Checked: the file compiles with
+`zig cc -target x86_64-linux-gnu -std=c99` and `-target aarch64-macos`.
+
+
+## 2026-11-10 15:38, ui request 60: IsOverchargePaused and IsStunned for the interface (batch 135, ddfe8536)
+
+`UnitStateView` (sim/sim_view.h, beside paused / repeatQueue / autoMode) has two more booleans:
+- `overchargePaused`: the last value the unit's script gave `Unit:SetOverchargePaused` (kept on the unit by the
+  setter, as the shield ratio is, so the view does not ask the script state);
+- `stunned`: the unit's stun count is running (`Unit:SetStunned`'s beats above 0).
+Gate 135 passed (34 runs, 20 fingerprint compares identical). View only: no game state changes.
+
+## 2026-11-10 15:00, the stream's RemoveCommandFromQueue also serves a factory's rally queue (batch 134, 2f06bb79)
+
+Sim::RemoveCommandFromQueue 0x749970's second branch: when the unit's own queue does not hold the command, its
+builder's rally queue is asked (ContainsCommand, vt+0x2c) and the command removed there (RemoveFactoryCommand
+0x59f580, vt+0x34). An emptied rally queue gets the initial rally back at the end of the factory's beat. A command
+neither queue holds is nothing, as in the original (the old "factory queue not carried out" warning is gone).
+## ui request 59: hostfs::ReplaceFile did not link from a file without windows.h (2026-11-09) - renamed, with a caller
+
+`ReplaceFile` is a macro under `<windows.h>` (ReplaceFileA / ReplaceFileW). `core/hostfs.cpp` has the header, so the
+function was compiled as `hostfs::ReplaceFileA`, and a caller without the header asked for `hostfs::ReplaceFile`.
+
+- **New name: `hostfs::RenameOver(from, to)`** (core/hostfs.h; the same function: `to` is replaced in one step, both
+  on one drive, false when it failed and `from` then stays). None of hostfs.h's other 15 names is a macro under
+  windows.h (ReadFile and WriteFile are functions there, with no A / W pair).
+- **A caller in the engine's own build**, so the link proves it from a file without the header:
+  `moho64 --files-selftest <folder>` writes selftest.txt ("old") and selftest.tmp ("new") in the folder, renames the
+  second over the first, reads it back and checks the .tmp is gone. Exit 0 and "files self-test in <folder>: ok", or
+  exit 1 and "FAILED". Run in a folder with a non-ASCII name: ok; in a missing folder: FAILED.
+- Through the full gate (133). The ui's prefs.cpp can take `hostfs::RenameOver` in place of std::filesystem::rename.
+
+## ui request 58: after a defeat, does the original's exe free the view by itself? (2026-11-09) - no; read, not run
+
+Read in the stock exe's disassembly (3839). FAF's added code (0x128xxxx) is not part of this read, apart from the
+sim-side SetFocusArmy (0x128ce81) of the answer to ui 29.
+
+**1. Nothing in the exe changes the focus army by itself.** The player keeps the defeated army's view until a
+SetFocusArmy comes.
+- The only path to a focus change is `CWldSession::RequestFocusArmy` (0x8965e0): range check, then
+  `ValidateFocusArmyRequest` (0x896670), then the driver's vt+0x30 (SetArmyIndex). Its only callers are the user
+  Lua's SetFocusArmy (0x842fc1), the console's (0x865a06) and CON_UI_CreateHead1Map (0x834f04).
+- `CWldSession::DoBeat` (0x894530..0x895700) touches neither the driver global (0x10c4f50) nor the local command
+  source (session+0x480), and none of the 70 functions that use the driver is a beat or army-out-of-game path that
+  sets the focus.
+- Session+0x480 (the local command source) is written once, in the constructor, from the launch info (+0x2c):
+  losing the army does not change it.
+
+`ValidateFocusArmyRequest` in full (eax = the army asked, -1 = none). True when:
+- the local source is 0xff; or
+- session+0x4d4 is set; or
+- the army is not -1 and the local source is in that army's command-source set (army+0x128); or
+- session+0x48c is set (written to 1 once in DoBeat at 0x89548a; taken to be "game over", not confirmed); or
+- session+0x487 (observing allowed) is set AND the local source is in NO army's set (the loop 0x8966bf..0x89671f
+  over all armies; found in any army gives false; the compare of army+0x1b8 at 0x896713 is dead, its flags are not
+  used).
+
+Else false. So once FAF's ToObserver has taken the source off every army, and the user side's army sets have
+followed by the sync, every army and -1 are valid requests; but someone has to ask.
+
+**2. SessionIsObservingAllowed** (0x8980c0) returns the byte session+0x487. It is set once, in CWldSession's
+constructor (0x8935ee..0x8936b4), and nothing writes it later:
+- 1 when session+0x484 is set (launch info +0x25; taken to be "a replay", not confirmed);
+- else the boolean of the launch scenario's `Options.AllowObservers` (strings 0xe3e2a0, 0xe4aa6c), when the
+  scenario has an Options table and the key;
+- else false.
+
+## ui request 57 + audit B2 / B3: file names in any language, safer file writes, build stamp, crash dump, default log (2026-11-09) - done in the engine's part; two lines for each build script
+
+Built from the request's wording as the ui gave it in his message (the entry was not yet in `ui/REQUESTS.md`).
+No simulation code changed.
+
+**1. File names with letters outside the PC's code page.** `src/app/utf8.manifest` sets the program's active code
+page to UTF-8 (Windows 10 1903 and later), linked through `src/app/utf8.rc`. With it the command line, `fopen`,
+`getenv` and `fs::u8path` all take the same UTF-8 names, whatever the PC's language. `tools/build_zig.py` links it
+into `moho64.exe`; CMake too. **The ui's and the renderer's programs need the same one line in their own build
+scripts** (the link command gets the `.rc` file as one more input):
+
+    if windows: link.append(os.path.join(ROOT, "src", "app", "utf8.rc"))
+
+Without it a program started from a folder such as `C:\Users\Müller\...` on a PC whose code page lacks the letter
+does not find its files (this PC's is the Japanese one, 932: `ü` and Cyrillic both fail there without the manifest).
+
+**2. `hostfs::WriteFile`** is false also when the data was not written whole or the file could not be closed (a
+full disk shows only there). **`hostfs::ReplaceFile(from, to)`** (new) renames `from` onto `to`, replacing an
+existing `to`, as one step on every system (both on one drive): write `x.tmp`, then `ReplaceFile("x.tmp", "x")`,
+and a crash or a full disk mid-write leaves the old file whole.
+
+**3. `LogOpenFile`** returns false when the file could not be made. The headless program then says so on stderr and
+plays on; a `--mods` file that cannot be read stops it with exit code 1 and the file's name.
+
+**4. The build's stamp** (`core/build_stamp.h`): `BuildStamp()` gives e.g.
+`a7b6d44f+changes, built 2026-11-09 15:02, x86-64-v2` (the commit, "+changes" with uncommitted changes, the time,
+the processor level). `tools/build_zig.py` passes it as `-DMOHO64_BUILD_STAMP="..."` to `src/core/build_stamp.cpp`
+alone and compiles that file on every build; a build script that does not pass it gets "unstamped build". For the
+other two build scripts: copy `build_stamp()` from `tools/build_zig.py`, add the flag for that one file, and put
+that file in the list to compile every time. `moho64 --version` prints it.
+
+**5. The crash report** (`core/crash.h`): every crash now also writes `crash: build <stamp>`. New
+`CrashSetReport(logFile, dumpFile, messageBox)`, called after `InstallCrashHandler`:
+- `dumpFile` (UTF-8, "" = none): a crash writes a small memory dump there (all threads' stacks and registers, a
+  few MB; `dbghelp.dll` of Windows, loaded at the call and not at the crash) and the log says
+  `crash: dump written to <file>`;
+- `messageBox` true: a crash then shows one window, "The game has stopped because of a fault in the program. To
+  report it, please send:" with the log's and the dump's names. For the programs with a window; the headless
+  program passes false (a test run must not wait for a click) and writes `<log>.dmp` when it has a `--log`.
+On Linux and Mac the call does nothing (the crash lines and the build line are written as before).
+
+**6. A default log** (`core/log.h`): `std::string LogOpenDefault(folder, program, keep = 10)` opens
+`<folder>/<program>_YYYYMMDD_HHMMSS.log` (the folder is made if missing), writes
+`info: <program>: build <stamp>` as the first line, and keeps only the newest `keep` logs of that program there
+(an older one goes with its `.dmp`; a file of any other name is never touched; two starts in one second get two
+names). It returns the file's name, "" on failure. Meant for the ui's and the viewer's programs when no `--log` is
+given: the folder is the caller's choice (the ui's preferences folder is the natural one), then
+
+    std::string log = LogOpenDefault(folder, "moho64ui");
+    InstallCrashHandler();
+    if (!log.empty()) CrashSetReport(log.c_str(), (log.substr(0, log.size() - 4) + ".dmp").c_str(), true);
+
+(the dump's name must be the log's with `.dmp` for the clean-up to take it along). The headless program opens no
+default log.
+
+**Tested:** `py tools/paths_test.py` (permanent; 9 checks, about 1.5 minutes, needs the lab's layout): the bench
+replay's first 300 ticks from a folder named `Müller` and from one named `Игрок` (log and fingerprint written
+there too) end with the reference's fingerprint; a missing `--mods` file stops with exit 1; a `--log` into a
+missing folder is said and the game plays; `--crash-test` (new: a fault on purpose after start-up) leaves the
+fault, the build and the dump's name in the log and a valid dump beside it, in the Cyrillic folder.
+`LogOpenDefault` was tried with a throwaway program (not committed): naming, first line, the newest three kept,
+other files left alone.
+**Not tested:** `moho64ui` and `moho64view` with such names (they need the link line first); an install or
+preferences folder with such letters; the message window (no program asks for it yet); Windows older than 1903
+(the manifest is ignored there, names then work only inside the PC's code page, as before).
+
+
+## ui request 52: the init file's `protocols` table out of MountFromInitFile (2026-11-09) - done
+
+`MountFromInitFile` (`script/mount.h`) has one more optional parameter after `skip`:
+`std::vector<std::string>* protocols = nullptr`. When set, every string value of the init file's `protocols` table is
+appended, read after `hook` in the same run of the init file, as the original reads it
+(`StartupHelpers::DISK_SetupDataAndSearchPaths` 0x459de0, "protocols" at 0x45a45f). The values are taken with a
+table walk, as the original's table iterator takes them (a list comes in its order); a value that is not a string is
+left out; no table, nothing appended. The engine's own host passes nothing.
+
+Checked with a throwaway print in the engine's host (not committed): the lab's `init_lab.lua` and FAF's
+`init_faf.lua` both give 7: http https mailto ventrilo teamspeak daap im. Gate scenes LAND, AIR, Skirmish pass on the
+build (6 runs, 3 compares identical); no simulation code changed.
+
+For the ui: drop `InitProtocols` and pass `&cfg.protocols`.
+
+
+## ui request 56 E1: the menu's live battle as a sandbox session (2026-11-09) - yes on all three
+
+The ui's headless run (2026-11-09, main 28dfeee3 era) answers it:
+1. **A normal session:** two Human armies, no command source, Victory "sandbox", an empty command stream runs as an
+   ordinary session (as a game with `--session ui/data/menuflight/menu_session.lua --seed 1108`, and in the menu
+   runner with focus army -1). Fingerprints equal over 2453 lines on 1 and 8 sim threads; markers first loss 266,
+   nuke launch 1729, impact 2047, end 2400.
+2. **A scenario script outside /maps** loads (`/moho64ui/menuflight/menu_battle.lua`).
+3. **The calls** (InitializeArmies, ForkThread, CreateUnitHPR, IssueAggressiveMove, IssueNuke, GiveNukeSiloAmmo) behave
+   as in any game: they are the same sim functions the replays prove against the original; nothing in our sim treats
+   a sandbox session differently. So the menu runs a real sim: it costs a sim's CPU while the menu is up.
+
+Two things the ui found, both on the engine's list:
+- (a) A scenario script's globals live in `ScenarioInfo.Env` (FAF's simInit `doscript`), so a host `lua_getglobal`
+  of one hit the sim's unknown-global guard as an UNPROTECTED error: exit code 1 with nothing in the log. The ui reads
+  through `_G` with a raw get now. Engine to do: make that guard's error reach the log (and protected where the host
+  calls in), so a mistake there is never a silent exit.
+- (b) A GameConfig whose ScenarioFile lies outside /maps makes CurrentMapDir that file's folder, so the map's own
+  prop blueprints (SETONS_R's tree groups) were not found. The ui sets CurrentMapDir = '/maps/SETONS_R' before each
+  load, which is right for now; the engine checks how the original derives it.
+
+E2 (a restart that keeps the loaded rules, ~1.2 s a loop) stays open and optional; ask when the menu needs it.
+
+**Both closed (2026-11-09 12:25).**
+- (a) Done in batch 120 (039c6bf1): `ScriptState` installs a panic handler
+  (`src/script/script_state.cpp`, `lua_atpanic`), so an unprotected Lua error writes its message and the Lua
+  traceback to the log before the program ends. A host call that can fail should still be a protected call.
+- (b) No engine change: ours is the original's rule. The original has no rule of its own for the map folder; the
+  lobby writes `PreGameData.CurrentMapDir = Dirname(GameOptions.ScenarioFile)` (lobby.lua 2449) and the rules load
+  that folder's *.bp. `SessionMapFolder` (src/sim/session.cpp) does the same: the folder of Options.ScenarioFile,
+  else the folder of the map file. A session whose scenario file lies outside the map's folder would lose the
+  map's own blueprints in the original too. So the menu flight naming `/maps/SETONS_R` itself is the right and
+  lasting answer, not a workaround to remove.
+
 ## 2026-11-05 16:13, visuals: the duplicate unit id wes0401 (Antares Gemini vs Wyvern Ultimina)
 
 Done in the local Antares mod fix (outside the repository, it carries other people's mod data): Antares Unit Pack's
@@ -244,9 +700,9 @@ Ours does the same with a pending flag (`Entity::refreshUI`) and the beat's copy
 FAF calls RequestRefreshUI when an enhancement finishes, so read `refreshUI` in the beat's views and rebuild the unit's
 panel then.
 
-## visuals (by message, 2026-10-21): the Izanagi holding still while Divine Judgment fires — answered
+## visuals (by message, 2026-10-21): a private mod's air experimental holding still while its main weapon fires — answered
 
-Chris's design: the Izanagi (MIA0401, a winged air unit) stops and holds in the air for the bow opening, the 3 s
+Chris's design: a private mod's air experimental (a winged air unit) stops and holds in the air for the bow opening, the 3 s
 charge and the beam (about 9 s), preferably CZAR-like, then flies on as a bomber. Helper ct read the exe and tested in
 ours (headless, with mod_r2 read in place).
 
@@ -326,7 +782,7 @@ Helper ct read each item in the exe. Only item 1 needed engine code.
     `Writer.WarpEntity(id, q.w, q.x, q.y, q.z, cursorX, cursorY, cursorZ)` with its current orientation (any y).
   - Show the sim's prints, and let UserSync's `print` reach the screen as the console overlay does.
 
-**2. The Izanagi's area of effect: its blueprint.** DamageRadius was 0 on its guns and missiles, and FAF's
+**2. The private air experimental's area of effect: its blueprint.** DamageRadius was 0 on its guns and missiles, and FAF's
 Projectile.DoDamage calls DamageArea only above 0. Visuals' mod_r2 sets 2.5 / 2 / 1 / 0.5, and our DamageArea (as
 0x737680) hits units in each radius. Measured against 98 enemy tanks: 0.5 PD 431 hits, 1 Rippers 2912, 2 missiles
 320, 2.5 casemates 322.
@@ -491,7 +947,7 @@ cause. The interface now writes the build's commit into every game's .seed file.
   answered the default. New in the views (13a6e16): `UnitStateView::stats`, every number stat a unit's scripts set,
   sorted by name. The original's GetStat (0x8c3160) reads an object kept on the user unit (+0x148); that it is
   the synced copy of the sim unit's stats is inferred. The interface's GetStat reads `stats` now.
-- Chris's Mitsurugi drones cost 0 mass, so every kill was a full level for them; on Chris's choice they are now
+- The drones of Chris's private mod cost 0 mass, so every kill was a full level for them; on Chris's choice they are now
   excluded from veterancy (visuals: General.ExcludeFromVeterancy).
 
 **2. The T2 missile launcher: the original's behaviour.**

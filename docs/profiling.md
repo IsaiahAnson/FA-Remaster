@@ -304,7 +304,7 @@ later cycles would start almost at once and run behind on most beats); never low
 
     moho64 gc: ceiling raised: alive after the cycle <n>, at or above half the cap (<cap>% of the ceiling <old>); ceiling now <new>[, tick <t>]
 
-The switches (environment, read at start-up; docs/deviations.md 14):
+The switches (environment, read at start-up; docs/deviations.md 15):
 
 | Switch | Default | Effect | Off |
 | --- | --- | --- | --- |

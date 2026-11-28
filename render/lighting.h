@@ -7,6 +7,7 @@
 // A shader computes its surface (colour, normal, material) and asks one of the two for the result,
 // by the `look` value of the View block.
 #pragma once
+#include "light_shade.h"  // [lightshade]
 
 namespace render {
 
@@ -54,6 +55,7 @@ TextureCube environmentSky : register(t29);
 #ifndef SMALL_LIGHTS_DECLARED  // (ray_scene.h's block declares it too, when it comes first)
 #define SMALL_LIGHTS_DECLARED 1
 StructuredBuffer<float4> lightData : register(t1, space1);  // the small lights and their grid (lights.h)
+)hlsl" RENDER_LIGHT_SHADE_BLOCK R"hlsl(
 #endif
 
 // Soft shadows (the view's softShadows): the sun is not a point, so a shadow's edge is the sharper the
@@ -90,25 +92,52 @@ float SoftSunShadow(float3 s, int i, float texel, float step) {
 
 // 1 in sunlight, 0 in shadow, by the shadow maps alone. `normal` is the surface's (the lookup is moved a little
 // along it, which keeps a lit surface from shadowing itself).
+// The first of the sun's maps from `first` on that holds the place (-1: none), and the place in it (`s`: x, y in the map, z
+// its depth).
+int CascadeOf(float3 world, float3 normal, int first, out float3 s) {
+  for (int i = first; i < int(cascadeCount); ++i) {
+    float texel = cascadeTexel[i];
+    s = mul(shadowMatrix[i], float4(world + normal * (texel * 1.5) + sunDirection * (texel * 1.0), 1)).xyz;
+    if (all(s.xy > 0.02) && all(s.xy < 0.98) && s.z > 0 && s.z < 1) return i;
+  }
+  s = 0;
+  return -1;
+}
+// The shadow at a place in map `i`.
+float CascadeShadow(float3 s, int i) {
+  uint mapWidth, mapHeight, mapLayers;  // (the maps' size is a setting)
+  shadowMaps.GetDimensions(mapWidth, mapHeight, mapLayers);
+  float step = 1.0 / float(mapWidth);
+  [branch] if (softShadows.x > 0.5) return SoftSunShadow(s, i, cascadeTexel[i], step);
+  float lit = 0;
+  for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x)
+      lit += shadowMaps.SampleCmpLevelZero(samplerShadow, float3(s.xy + float2(x, y) * step, i), s.z);
+  return lit / 9.0;
+}
+// (cascade fade) A map's texel and its filters' width are 3.2 times the one's before it: where a map ended and the next
+// began, a line lay across the shadows (sharp on its near side, blurred on its far side), and past the last map the
+// shadows ended at a line. So over the outer tenth of a map (kCascadeBand of its picture; shadows.cpp draws what casts
+// there into the next map too) its shadow `lit` goes over into the next map's, read there as well, and the last map's
+// into sunlight.
+static const float kCascadeBand = 0.048;
+float CascadeFaded(float3 world, float3 normal, int i, float3 s, float lit) {
+  float own = (min(min(s.x, 1 - s.x), min(s.y, 1 - s.y)) - 0.02) / kCascadeBand;
+  [branch] if (own < 1) {
+    float3 q;
+    int j = CascadeOf(world, normal, i + 1, q);
+    float next = 1;
+    [branch] if (j >= 0) next = CascadeShadow(q, j);
+    lit = lerp(next, lit, own * own * (3 - 2 * own));
+  }
+  return lit;
+}
 float SunShadowMaps(float3 world, float3 normal) {
   if (shadowsOn < 0.5) return 1;
-  for (int i = 0; i < int(cascadeCount); ++i) {
-    float texel = cascadeTexel[i];
-    float3 p = world + normal * (texel * 1.5) + sunDirection * (texel * 1.0);
-    float3 s = mul(shadowMatrix[i], float4(p, 1)).xyz;
-    if (all(s.xy > 0.02) && all(s.xy < 0.98) && s.z > 0 && s.z < 1) {
-      float lit = 0;
-      uint mapWidth, mapHeight, mapLayers;  // (the maps' size is a setting)
-      shadowMaps.GetDimensions(mapWidth, mapHeight, mapLayers);
-      float step = 1.0 / float(mapWidth);
-      [branch] if (softShadows.x > 0.5) return SoftSunShadow(s, i, texel, step);
-      for (int y = -1; y <= 1; ++y)
-        for (int x = -1; x <= 1; ++x)
-          lit += shadowMaps.SampleCmpLevelZero(samplerShadow, float3(s.xy + float2(x, y) * step, i), s.z);
-      return lit / 9.0;
-    }
-  }
-  return 1;
+  float3 s;
+  int i = CascadeOf(world, normal, 0, s);
+  if (i < 0) return 1;
+  return CascadeFaded(world, normal, i, s, CascadeShadow(s, i));
 }
 
 // Smoke's shadow (smoke.h; World::litSmoke, smokeShadows): what of the sun's light comes through the smoke on
@@ -182,6 +211,20 @@ float3 OriginalLight(float sunDotN, float shadow) {
 
 float3 ToLinear(float3 c) { return pow(max(c, 0), 2.2); }
 
+// A model's frame as it comes to a pixel, made safe to normalize (a pixel shader's first step). A vertex can carry a
+// normal, tangent or binormal of no length (stock and mod models do); between vertices that have one it does no harm,
+// but where a whole triangle's are without, normalize makes not-a-number of it: black or flickering specks on the
+// model and in whatever is blurred from them. Such a normal becomes the triangle's own, toward the eye; such a tangent
+// or binormal a direction across the normal. A frame that has its lengths is not touched.
+void SafeFrame(inout float3 normal, inout float3 tangent, inout float3 binormal, float3 world, float3 eye) {
+  float3 flat = cross(ddx(world), ddy(world));
+  flat = dot(flat, flat) > 0 ? flat : float3(0, 1, 0);
+  flat = dot(flat, eye - world) < 0 ? -flat : flat;
+  normal = dot(normal, normal) > 1e-12 ? normal : flat;
+  tangent = dot(tangent, tangent) > 1e-12 ? tangent : cross(normal, abs(normal.y) < 0.9 * length(normal) ? float3(0, 1, 0) : float3(1, 0, 0));
+  binormal = dot(binormal, binormal) > 1e-12 ? binormal : cross(normal, tangent);
+}
+
 // How much sky a rough surface reflects, without a lookup table (after Karis, "Physically Based
 // Shading on Mobile").
 float3 EnvironmentBrdf(float3 f0, float roughness, float nDotV) {
@@ -232,7 +275,8 @@ float LampShadow(float3 world, float3 N, uint map) {
 // One light of a square at a place, as SmallLights' loop works it out: its place and radius, colour, fourth row
 // (lights.h: its shadow map's number, or -1; -2 and where the model it rides on stands), the way toward it, how
 // the place faces it, and its fade in two parts: what a shadow takes (all of a light to all sides; a beam within
-// its cone) and what none does (a beam's glow round its lamp). Both 0 where it does not reach.
+// its cone) and what none does (a beam's glow round its lamp). Both 0 where it does not reach. `ground`: with the
+// ground's shadow on a larger light ([lightshade], lights.h; not asked for where only its place is wanted).
 struct SmallLight {
   float4 where;
   float4 tint;
@@ -242,8 +286,9 @@ struct SmallLight {
   float lit;
   float glow;
   bool beam;
+  float ball;  // [hullshade] (a light to all sides: the most its own ball is for the rays; 0: no most)
 };
-SmallLight SmallLightAt(uint light, float3 world, float3 N) {
+SmallLight SmallLightAt(uint light, float3 world, float3 N, bool ground) {
   SmallLight L;
   L.where = lightData[uint(lightGridSize.z) + light * 4];
   float3 toLight = L.where.xyz - world;
@@ -251,6 +296,7 @@ SmallLight SmallLightAt(uint light, float3 world, float3 N) {
   L.tint = 0;
   L.more = float4(-1, 0, 0, 0);
   L.beam = false;
+  L.ball = 0;
   L.l = 0;
   L.nl = 0;
   L.lit = 0;
@@ -260,6 +306,7 @@ SmallLight SmallLightAt(uint light, float3 world, float3 N) {
   float4 beam = lightData[uint(lightGridSize.z) + light * 4 + 2];
   L.more = lightData[uint(lightGridSize.z) + light * 4 + 3];
   L.beam = beam.w > -1.5;
+  L.ball = L.beam ? 0 : -(beam.w + 2);  // [hullshade] (lights.h: -2 less the most)
   L.l = normalize(toLight);
   L.nl = saturate(dot(N, L.l));
   float fade = (1 - far2) * (1 - far2) / (1 + 4 * far2);
@@ -270,6 +317,11 @@ SmallLight SmallLightAt(uint light, float3 world, float3 N) {
     L.lit = (1 - far2) * (1 - far2) / (1 + 1.5 * far2) * inside;
     L.glow = fade * L.tint.w * saturate(1 - far2 * 25);
     L.nl = saturate(dot(N, L.l) + 0.6 * inside);
+  } else if (ground && L.nl > 0) {
+    // [lightshade] (a larger light behind a ridge: the ground's shadow by its table, before the rays; they then find
+    // what stands on the ground, and are spent on the lights that reach the place. Not read for a surface that faces
+    // away from the light: it takes none of it anyway)
+    L.lit *= LightShade(beam, world);
   }
   return L;
 }
@@ -304,6 +356,9 @@ float RayLightSeen(float3 p, float3 N, SmallLight L) {
   float3 to = L.where.xyz - o;
   float far = length(to);
   float ball = L.where.w * (L.beam ? rayLights.w : rayLights.z);
+  // [hullshade] (a large light's ball: a fifth of a nuke's reach of 320 is 64 world units, in which no hull shadowed it;
+  // Lights::rayBallMost)
+  if (L.ball > 0.5) ball = min(ball, L.ball);
   float end = far - ball;
   if (end <= 0.03) return 1;
   RayDesc ray;
@@ -379,7 +434,7 @@ float3 SmallLightsTraced(float3 world, float3 N, float3 V, float3 diffuseColor, 
   [branch] if (most <= 4 && !everyOne) {
     for (uint s = 0; s < n; ++s) {
       uint at = first + s;
-      float w = SmallLightShare(SmallLightAt(uint(lightData[at >> 2][at & 3]), world, N));
+      float w = SmallLightShare(SmallLightAt(uint(lightData[at >> 2][at & 3]), world, N, true));
       total += w;
       [branch] if (w > topW.w) {
         if (w > topW.x) {
@@ -418,7 +473,7 @@ float3 SmallLightsTraced(float3 world, float3 N, float3 V, float3 diffuseColor, 
   for (uint s = 0; s < n; ++s) {
     uint at = first + s;
     uint light = uint(lightData[at >> 2][at & 3]);
-    SmallLight L = SmallLightAt(light, world, N);
+    SmallLight L = SmallLightAt(light, world, N, true);
     if (L.lit + L.glow <= 0) continue;
     float3 h = normalize(V + L.l);
     float nh = saturate(dot(N, h));
@@ -472,7 +527,7 @@ float3 SmallLightsTraced(float3 world, float3 N, float3 V, float3 diffuseColor, 
   for (uint t = 0; t < taken; ++t) {
     uint light = t == 0 ? l0 : t == 1 ? l1 : t == 2 ? l2 : l3;
     float3 stands = t == 0 ? c0 : t == 1 ? c1 : t == 2 ? c2 : c3;
-    shadowed += stands * (1 - RayLightSeen(world, N, SmallLightAt(light, world, N)));
+    shadowed += stands * (1 - RayLightSeen(world, N, SmallLightAt(light, world, N, false)));
   }
   return small + max(shadowable - shadowed, 0);
 }
@@ -510,6 +565,14 @@ float4 AirOver(float3 world) {
 // [weather] The dimming and the line along the edge are the ground's, not the air's before it: what the air adds (fog, mist,
 // the haze) is taken off first and laid again after, as on the map (they darkened the fog past the edge: seams down the
 // strategic view at the map's sides, Chris's snapshot test, 2026-10-25).
+// [edgesea] BEYOND_BAND: over how many world units past the edge the soft edge's dimming comes in: the land's, beyondLand.y,
+// unless a shader defines it before this block (the water's pipelines with their own band, water.cpp's EDGE_SEA: beyondMore.x).
+#ifndef BEYOND_BAND
+#define BEYOND_BAND beyondLand.y
+#endif
+// [farform] 1: what is drawn is land whose form the far distance keeps (the sculpted surround's shaders set it before
+// BeyondMap; view.h's beyondMore.y says how much). Everything else: 0, as before.
+static float beyondForm = 0;
 float3 BeyondFar(float3 color, float3 world, float outside, float pixel) {
   float t = saturate(outside * beyond.z);
   float3 airAdds = 0;
@@ -525,11 +588,11 @@ float3 BeyondFar(float3 color, float3 world, float outside, float pixel) {
     // over beyondLand.y world units, and a soft shadow lies along the edge itself, fading out over beyondLand.x
     // pixels at any zoom (`pixel`: how much of the way out one pixel is), so where the playable ground ends stays
     // plain from all the way up without a hard line
-    float grow = smoothstep(0, beyondLand.y, outside);
+    float grow = smoothstep(0, BEYOND_BAND, outside);
     color = lerp(color, dot(color, float3(0.3, 0.6, 0.1)), beyondLand.w * grow) * lerp(1, abs(beyond.w), grow);
     // (sky) the shadow only from far up, while the dimming's band is too narrow in the picture to show the edge by itself;
     // close in, over a band many pixels wide, it read as a seam cut through the land and the sea
-    float shadow = beyondLand.z * (1 - smoothstep(6, 24, beyondLand.y / max(pixel, 1e-5)));
+    float shadow = beyondLand.z * (1 - smoothstep(6, 24, BEYOND_BAND / max(pixel, 1e-5)));
     if (pixel > 0) color *= 1 - shadow * exp(-outside / max(pixel * beyondLand.x, 1e-4));
   } else {
     // just outside: dimmer and with a third of its colour gone, behind a thin dark line along the
@@ -541,7 +604,18 @@ float3 BeyondFar(float3 color, float3 world, float outside, float pixel) {
   }
   color += airAdds;  // ([weather] the air before it again)
   [branch] if (beyondSea.x > 0.5 && t <= 0) return color;  // ((sky) the far sea is dearer: what it is lost in only where it is)
-  return lerp(color, BeyondBack(normalize(world - cameraPosition)), t * t * (3 - 2 * t));
+  float3 back = BeyondBack(normalize(world - cameraPosition));
+  // [farform] (the map scan of 2026-11-11: "far mountains a flat cut-out") Land far out went over into the far
+  // distance's one tone by how far out it lies, and its light and shade went with its colour: a ridge near the end
+  // was a paper outline. Hills far off lose their colour to the haze, not their form: the tone they go over into is
+  // darker where the land is in shade and lighter where the sun is on it, by how the land's own light stands to that
+  // tone (held between a half and a little over it), less and less toward the very end, where the land must be gone
+  // without a rim.
+  [branch] if (beyondForm > 0 && beyondMore.y > 0 && t > 0) {
+    float form = clamp(dot(color, float3(0.3, 0.6, 0.1)) / max(dot(back, float3(0.3, 0.6, 0.1)), 1e-4), 0.5, 1.15);
+    back *= lerp(1, form, beyondMore.y * beyondForm * (1 - smoothstep(0.8, 1.0, t)));
+  }
+  return lerp(color, back, t * t * (3 - 2 * t));
 }
 float3 BeyondMap(float3 color, float3 world) {
   float outside = OutsideMap(world);
@@ -597,6 +671,10 @@ float3 SmallLights(float3 world, float3 N, float3 V, float3 diffuseColor, float3
           // (a lamp low on a unit shines along the ground, which by the angle alone would hardly be lit:
           // within the beam the ground takes light as if the air scattered some of it down)
           nl = saturate(dot(N, l) + 0.6 * inside);
+        } else if (nl > 0) {
+          // [lightshade] (a larger light behind a ridge: the ground's shadow; [hullshade] here, where no ray is cast,
+          // through what stands on the ground too)
+          fade *= LightShadeHulls(beam, world);
         }
         float3 h = normalize(V + l);
         float nh = saturate(dot(N, h));
@@ -629,6 +707,8 @@ float3 LeafLight(float3 albedo, float through, float3 world, float shadow, float
   return deep * falls * (through * shadow * CloudShadow(world) * thin * leaves.y);
 }
 
+// [puddlesun] The roughness the sun's highlight takes on still water on the ground at the least (ModernLight, below).
+static const float kStillSun = 0.35;
 // The modern light on a surface. `albedo` is linear; `occlusion` dims the sky's light (1: open).
 // Returns linear colour, unbounded.
 float3 ModernLight(float3 albedo, float metallic, float roughness, float occlusion, float3 emission, float3 N, float3 world, float shadow) {
@@ -636,6 +716,7 @@ float3 ModernLight(float3 albedo, float metallic, float roughness, float occlusi
   shadow *= cloudHere;  // (a computed sky's clouds)
   float snowLyingHere = 0;  // [snowlamps] how much snow lies here (for the small lights on it, below)
   float snowShadeHere = 0;  // [snowshade] how much of the shade on lying snow this surface takes (view.h's snowShade, as snow lies)
+  float stillHere = 0;  // [puddlesun] how much of the surface is still water (a puddle), for the sun's highlight on it, below
 #ifdef GROUND_MATT
   // [leftover] (the ground's shaders: Terrain::mattGrazing) how much of the sun's highlight the ground loses here: how low the
   // sun stands over the ground's own slope (groundGraze, the ground's shader's), where it is dry (groundDry: the ground's own
@@ -658,6 +739,10 @@ float3 ModernLight(float3 albedo, float metallic, float roughness, float occlusi
       albedo *= 1 - 0.45 * puddle;
       roughness = lerp(roughness, 0.07, puddle);
     }
+    stillHere = puddle;  // [puddlesun]
+#ifdef GROUND_STILL
+    stillHere = max(stillHere, groundStill);  // [puddlesun] (the ground's shader's: the still water in the mud's low places)
+#endif
     roughness = lerp(roughness, 0.6, SURFACE_WET * (0.35 + 0.5 * upward) * (1 - puddle));  // [unit dirt] (SURFACE_WET; not over still water: the puddles keep their mirror, Chris 2026-10-20)
 #ifdef SURFACE_DEEP_TRACKS
     roughness = lerp(roughness, deepGloss.x, deepGloss.y * (1 - puddle));  // [mud ruts] (wet mud in the ruts keeps its own gloss, terrain.cpp; still water over it its own)
@@ -825,6 +910,29 @@ float3 ModernLight(float3 albedo, float metallic, float roughness, float occlusi
   float k = a * 0.5;
   float Vis = 0.25 / ((nDotL * (1 - k) + k) * (nDotV * (1 - k) + k));
   float3 F = f0 + (1 - f0) * pow(1 - vDotH, 5);
+  // [puddlesun] The sun's (or the moon's) highlight on still water on the ground (a rain puddle, the water in a rut, on a
+  // pad or in the mud's low places: stillHere). A puddle is drawn as a mirror, roughness 0.07, for the sky it shows. Taken
+  // for the sun's highlight as well, that is a lobe some 13000 times the falling light at its middle and under two degrees
+  // wide: where the eye looked at a puddle along the sun's mirrored ray (the sun ahead of the camera and as high over the
+  // ground as the eye looks down on it) the puddle's fill blazed white, in the rain clouds' shadow too (which leaves a
+  // fifth of the sun and more); and round it, where the ground's normal goes over to the water's level one, the one
+  // normal on the way that mirrored the sun exactly drew a white line a pixel wide and dotted, an outline (the map scan of
+  // 2026-11-11, the west start's foot at 15 h in rain: "glowing stickers"). No puddle out of doors is that still for the
+  // sun: wind ruffles it and the drops' rings cross it, and a pixel takes in many such ripples (as the sea's glint does,
+  // water_glint.h), so the sun's image in it is a soft sheen. There the highlight's lobe is no sharper than roughness
+  // kStillSun (ripples' slopes of about a tenth; at its middle about as strong as the sea's own glint); the sky the puddle
+  // mirrors is as sharp as it was, and so are the small lights' highlights. groundLook.x 0: as before.
+  [branch] if (stillHere > 0 && groundLook.x > 0.5) {
+    float aSun = max(a, kStillSun * kStillSun), a2Sun = aSun * aSun, kSun = aSun * 0.5;
+    float dSun = nDotH * nDotH * (a2Sun - 1) + 1;
+    D = a2Sun / (3.14159265 * dSun * dSun);
+    // and under the clouds no image of the sun at all: what comes through an overcast comes from the whole sky, not from
+    // one place in it, and the sky is what the puddle mirrors already. The clouds' shadow leaves a fifth of the sun as
+    // light on the ground; taken as a beam, that fifth still made a rain puddle a flat pale patch, four times its
+    // ground's brightness. From a sun half covered on, its image comes back.
+    D *= lerp(1, smoothstep(0.3, 0.8, cloudHere), saturate(stillHere * 4));  // (whole from a quarter of water on: the rim)
+    Vis = 0.25 / ((nDotL * (1 - kSun) + kSun) * (nDotV * (1 - kSun) + kSun));
+  }
 #ifdef GROUND_MATT
   // [leftover] dry ground is matt at grazing light: a scan's roughness (soil some 0.5) says how glossy its grains are seen from
   // above; with the sun skimming the ground, the light reaches only their tops and the clods' and blades' shade takes the

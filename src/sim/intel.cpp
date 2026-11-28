@@ -324,13 +324,21 @@ bool FlagOn(const Entity* e, int type) {
   return e->intel && e->intel->has[type] && e->intel->on[type];
 }
 
-// ReconCanDetect 0x5c18f0 + GetReconFlags 0x5c9600 + ApplyReconCounters 0x5cb460 (mask 0xF)
-uint8_t CanDetect(Sim& sim, int a, const Entity* e, Vec3 p) {
+// ReconCanDetect 0x5c18f0 + GetReconFlags 0x5c9600 + ApplyReconCounters 0x5cb460. `mask` is ReconCanDetect's second
+// argument: the kinds of intel asked about. GetReconFlags hands it to each army's recon (0x5cb360 tests it bit by bit,
+// 0x5cb3a6 / 0x5cb3fd / 0x5cb41e / 0x5cb438, before it looks at a grid), and an ally's unit answers the mask itself
+// (0x5c194d). So a question about line of sight alone (mask 8: ReconTick's gone tests 0x5c0d17 / 0x5c0f73, ReconGetBlips
+// 0x5c1835) never sees the omni bit, and the counters' "omni sees through everything" return (0x5cb47c) cannot keep the
+// sight bit that a counter takes away. Seen (probe v3840j_64_blip): 6v6_4 6725, army 5's gone test of the blip
+// 0x30400043 of army 4's destroyed water structure: the original's answers "not seen" (the blip stays MaybeDead, army 6's
+// DestroyIfUnused at 6726 keeps it and army 5's torpedoes go on homing on it); ours, asked with every kind, had omni
+// there, returned before the counters and let go of the blip, which army 6's pass then destroyed.
+uint8_t CanDetect(Sim& sim, int a, const Entity* e, Vec3 p, uint8_t mask) {
   const auto& armies = sim.armies();
   const Army* us = armies[static_cast<size_t>(a)].get();
   // 0x5c18fd: nothing outside the playable rect (margin 0; the whole map if our army may use it, vt+0xb8)
   if (sim.map() && !sim.IsWithin(p.x, p.z, 0.0f, Sim::UseWholeMap(us))) return 0;
-  if (e->army && combat::Relation(e->army, us) == 2) return 0xF;
+  if (e->army && combat::Relation(e->army, us) == 2) return mask;
   bool under = Underwater(e);
   const bool sonar = SonarCounts(e, under);
   PointCells pc(p);
@@ -340,6 +348,7 @@ uint8_t CanDetect(Sim& sim, int a, const Entity* e, Vec3 p) {
   for (size_t j = 0; j < armies.size() && j < dbs.size(); ++j)
     if (static_cast<int>(j) != a && combat::Relation(armies[j].get(), us) == 2)
       f |= NewReconFor(dbs[j], pc, under, sonar);
+  f &= mask;
   if (f == 0) return 0;
   if (f & 4) return f;
   bool unit = e->kind == Entity::Kind::Unit;
@@ -398,7 +407,7 @@ ReconBlip* MakeBlip(Sim& sim, lua_State* L, Unit* u, bool fake = false) {
   bool ok = lua_pcall(L, 1, 1, top + 1) == 0 && lua_istable(L, -1);
   if (ok) {
     lua_pushstring(L, "Blip");
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     lua_pushcfunction(L, ScriptTraceback);
     lua_insert(L, -2);
     ok = lua_pcall(L, 0, 1, lua_gettop(L) - 1) == 0 && lua_istable(L, -1);
@@ -526,7 +535,7 @@ void UpdateFake(Sim& sim, lua_State* L, int a, ReconBlip* b) {
     const Vec3& c = sim.coordsPending && s->lastPosTick == sim.tick() ? s->lastPosition : s->position;
     at = Vec3{b->offset.x + c.x, b->offset.y + c.y, b->offset.z + c.z};
   }
-  uint8_t flags = CanDetect(sim, a, b, at);
+  uint8_t flags = CanDetect(sim, a, b, at, 0xF);
   flags |= old & 0x30;
   if (flags & 8) flags |= 0x30;
   const Army* us = sim.armies()[static_cast<size_t>(a)].get();
@@ -563,7 +572,7 @@ void ReconTick(Sim& sim, lua_State* L, int a) {
     bool mobile = b ? b->mobile : true;
     bool allied = u->army && combat::Relation(u->army, sim.armies()[static_cast<size_t>(a)].get()) == 2;
     Vec3 p = b ? b->position : u->position;
-    if (mobile || allied || (CanDetect(sim, a, b ? static_cast<Entity*>(b) : u, p) & 8)) {
+    if (mobile || allied || (CanDetect(sim, a, b ? static_cast<Entity*>(b) : u, p, 8) & 8)) {
       if (!mobile && b) ThreatRemoveEntry(sim, a, b->id);  // a structure confirmed gone (0x5c0da6 / 0x5c0f91)
       DeleteEntry(sim, L, a, u);
       if (b) DestroyIfUnused(sim, b);
@@ -584,17 +593,34 @@ void ReconTick(Sim& sim, lua_State* L, int a) {
       if (army.get() == us) continue;
       const std::vector<Unit*> list = army->units;
       for (Unit* u : list) {
-        if (!u->destroyQueued || !(u->recon[a] & kReconInUse)) continue;
-        ReconBlip* b = u->blip;
-        bool mobile = b ? b->mobile : true;
-        bool allied = u->army && combat::Relation(u->army, us) == 2;
-        Vec3 p = b ? b->position : u->position;
-        if (mobile || allied || (CanDetect(sim, a, b ? static_cast<Entity*>(b) : u, p) & 8)) {
-          if (!mobile && b) ThreatRemoveEntry(sim, a, b->id);
-          DeleteEntry(sim, L, a, u);
-          if (b) DestroyIfUnused(sim, b);
-        } else {
-          u->recon[a] |= 0x40;
+        if (!u->destroyQueued) continue;
+        const bool allied = u->army && combat::Relation(u->army, us) == 2;
+        if (u->recon[a] & kReconInUse) {
+          ReconBlip* b = u->blip;
+          bool mobile = b ? b->mobile : true;
+          Vec3 p = b ? b->position : u->position;
+          if (mobile || allied || (CanDetect(sim, a, b ? static_cast<Entity*>(b) : u, p, 8) & 8)) {
+            if (!mobile && b) ThreatRemoveEntry(sim, a, b->id);
+            DeleteEntry(sim, L, a, u);
+            if (b) DestroyIfUnused(sim, b);
+          } else {
+            u->recon[a] |= 0x40;
+          }
+        }
+        // The jammer's fakes this army holds are map entries of the same source (intel.md 3.1 step 2: every entry
+        // whose source is DestroyQueued is erased), so they go in the same pass, not at the next recon tick from the
+        // gone list. Seen: FAF 3839 pro replay setons_2, army 7's 0x700093 (fakes 0x30700206..9) is destroy-pending
+        // at 13896, army 6's recon beat: ours kept army 6's four fakes until 13906, so their ids came back at 14011,
+        // and the new 0x700093's real blip at 14001 took 0x30700210, not 0x30700206 (probe P5S2: the original's
+        // 0x30700206 is that real blip at 14400; every army-7 blip id after it was off by that, 14427).
+        // (A structure's fake out of sight is kept, as before: ours has no MaybeDead orphan for a fake.)
+        const std::vector<ReconBlip*> fakes = u->fakeBlips;
+        for (ReconBlip* f : fakes) {
+          if (!(f->rflags[a] & kReconInUse)) continue;
+          if (f->mobile || allied || (CanDetect(sim, a, f, f->position, 8) & 8)) {
+            if (!f->mobile) ThreatRemoveEntry(sim, a, f->id);
+            DropFake(sim, L, a, f);
+          }
         }
       }
     }
@@ -671,11 +697,11 @@ void ReconTick(Sim& sim, lua_State* L, int a) {
     }
     if (parRecon.Pool(ahead.size())) {
       sim.workers().ParallelFor("recon detect ahead", ahead.size(), 64, [&](size_t i0, size_t i1, int) {
-        for (size_t i = i0; i < i1; ++i) ahead[i].f = CanDetect(sim, a, ahead[i].u, ahead[i].at);
+        for (size_t i = i0; i < i1; ++i) ahead[i].f = CanDetect(sim, a, ahead[i].u, ahead[i].at, 0xF);
       });
       useAhead = true;
     } else if (snapshot) {
-      for (IntelState::Ahead& x : ahead) x.f = CanDetect(sim, a, x.u, x.at);
+      for (IntelState::Ahead& x : ahead) x.f = CanDetect(sim, a, x.u, x.at, 0xF);
       useAhead = true;
     }
   }
@@ -698,15 +724,15 @@ void ReconTick(Sim& sim, lua_State* L, int a) {
       const Vec3& at = sim.coordsPending && u->lastPosTick == sim.tick() ? u->lastPosition : u->position;
       uint8_t f;
       if (snapshot) {
-        f = snapAnswer ? ahead[next - 1].f : CanDetect(sim, a, u, at);
+        f = snapAnswer ? ahead[next - 1].f : CanDetect(sim, a, u, at, 0xF);
       } else if (useAhead && st.luaCalls == luaMark && next < ahead.size() && ahead[next].u == u &&
           vm::SameBits(ahead[next].at, at)) {
         f = ahead[next++].f;
-        if (parRecon.mode == ParMode::kVerify && f != CanDetect(sim, a, u, at))
+        if (parRecon.mode == ParMode::kVerify && f != CanDetect(sim, a, u, at, 0xF))
           IntelParMismatch("RECON", sim.tick(), "unit (main loop index)", next - 1);
       } else {
         useAhead = false;
-        f = CanDetect(sim, a, u, at);
+        f = CanDetect(sim, a, u, at, 0xF);
       }
       bool inUse = (u->recon[a] & kReconInUse) != 0;
       if (f && !inUse) {
@@ -872,6 +898,89 @@ void ReconGridPoints(const Sim& sim, int a, int w, int h, int water, std::vector
       if (pz[z] < 0 || px[x] < 0 || px[x] > m->width() || pz[z] > m->height()) o[z * uw + x] = 0;
 }
 
+// ReconAtPoint(sim, a, p, 0) & 8 for every army a at once, point by point. In ReconAtPoint bit 8 comes from GridsSay of
+// the army and of each ally (vision g[0], or set everywhere without fog or without the grid); CounterIntel then
+// clears it where the army's own vision counter-intel (g[7]) is set, unless the result has omni (bit 4, from any of
+// them: g[4]). (Its early return for f == 0 changes nothing for bit 8: f has bit 8 then.) So per point: v = the
+// armies whose own vision says seen, o = those whose omni grid is set, c = those whose g[7] is set; army a sees it
+// when v meets a's set (a and its allies) and (o meets it or a is not in c).
+void ArmiesSeeingPoints(const Sim& sim, const std::vector<Vec3>& pts, std::vector<uint32_t>* out,
+                        const std::vector<uint32_t>* known) {
+  out->assign(pts.size(), 0);
+  const auto& armies = sim.armies();
+  const std::vector<ArmyIntel>& dbs = IS(sim).armies;
+  const size_t n = std::min<size_t>(std::min(armies.size(), dbs.size()), 32);
+  if (n == 0) return;
+  const size_t all = std::min(armies.size(), dbs.size());
+  if (all > 64) {  // (more armies than a mask holds: never in a game of 16; the plain calls)
+    for (size_t i = 0; i < pts.size(); ++i)
+      for (size_t a = 0; a < n; ++a)
+        if (ReconAtPoint(sim, static_cast<int>(a), pts[i], 0) & 8) (*out)[i] |= 1u << a;
+    return;
+  }
+  // a's set: a and every army j with Relation(j, a) == 2, as ReconAtPoint's loop takes them, at this beat
+  std::vector<uint64_t> sees(n, 0);
+  for (size_t a = 0; a < n; ++a) {
+    sees[a] = uint64_t{1} << a;
+    for (size_t j = 0; j < all; ++j)
+      if (j != a && combat::Relation(armies[j].get(), armies[a].get()) == 2) sees[a] |= uint64_t{1} << j;
+  }
+  const TerrainMap* m = sim.map();
+  const uint64_t everyone = all >= 64 ? ~uint64_t{0} : (uint64_t{1} << all) - 1;
+  uint32_t lastKnown = 0;
+  uint64_t lastNeed = 0;
+  bool needMade = false;
+  for (size_t i = 0; i < pts.size(); ++i) {
+    const Vec3 p = pts[i];
+    if (m && (p.x < 0 || p.z < 0 || p.x > m->width() || p.z > m->height())) continue;  // (0 outside the map)
+    // the armies to ask (not yet known), and the grids that can answer for them: theirs and their allies'
+    const uint32_t kn = known ? (*known)[i] : 0;
+    if (!needMade || kn != lastKnown) {
+      lastNeed = 0;
+      for (size_t a = 0; a < n; ++a)
+        if (!(kn & (1u << a))) lastNeed |= sees[a];
+      lastKnown = kn;
+      needMade = true;
+    }
+    const uint64_t need = lastNeed & everyone;
+    if (!need) continue;
+    uint64_t v = 0;
+    for (uint64_t left = need; left; left &= left - 1) {
+      const size_t j = static_cast<size_t>(__builtin_ctzll(left));
+      const ArmyIntel& d = dbs[j];
+      if (!d.fog || !d.g[0] || d.g[0]->Visible(p)) v |= uint64_t{1} << j;
+    }
+    if (!v) continue;
+    uint64_t o = 0;
+    bool omniRead = false;
+    uint32_t r = 0;
+    for (size_t a = 0; a < n; ++a) {
+      if (kn & (1u << a)) continue;
+      if (!(v & sees[a])) continue;
+      if (!dbs[a].g[7] || !dbs[a].g[7]->Visible(p)) {
+        r |= 1u << a;
+        continue;
+      }
+      if (!omniRead) {  // (the omni grids, once per point, only when an army's counter-intel is set there)
+        omniRead = true;
+        for (uint64_t left = need; left; left &= left - 1) {
+          const size_t j = static_cast<size_t>(__builtin_ctzll(left));
+          if (dbs[j].g[4] && dbs[j].g[4]->Visible(p)) o |= uint64_t{1} << j;
+        }
+      }
+      if (o & sees[a]) r |= 1u << a;
+    }
+    (*out)[i] = r;
+  }
+}
+
+bool FogOfWarOn(const Sim& sim) {
+  const std::vector<ArmyIntel>& dbs = IS(sim).armies;
+  for (const ArmyIntel& d : dbs)
+    if (d.fog) return true;
+  return false;
+}
+
 uint32_t ReconOfEntity(const Sim& sim, int a, const Entity* e) {
   const auto& armies = sim.armies();
   if (!e || a < 0 || static_cast<size_t>(a) >= armies.size() || a >= 16) return 0;
@@ -955,6 +1064,17 @@ void CreateUnitIntel(Sim& sim, lua_State* L, Unit* u) {
     e.jamMax = jmax > 0 ? static_cast<uint32_t>(jmax) : 0;
   }
   lua_settop(L, top);
+}
+
+void IntelBlipFreed(Sim& sim, Entity* e) {
+  if (e->kind != Entity::Kind::Blip) return;
+  ReconBlip* b = static_cast<ReconBlip*>(e);
+  std::vector<ReconBlip*>& blips = IS(sim).blips;
+  blips.erase(std::remove(blips.begin(), blips.end(), b), blips.end());
+  if (Unit* u = b->source) {  // (a purged unit stays allocated: units are not deleted during a game)
+    if (u->blip == b) u->blip = nullptr;
+    u->fakeBlips.erase(std::remove(u->fakeBlips.begin(), u->fakeBlips.end(), b), u->fakeBlips.end());
+  }
 }
 
 void ReleaseEntityIntel(Sim& sim, Entity* e) {
@@ -1064,6 +1184,21 @@ void IntelExactUpdate(Sim& sim, Unit* u) {
   const Vec3& c = sim.coordsPending && u->lastPosTick == sim.tick() ? u->lastPosition : u->position;
   const Vec3 p{c.x, c.y + 1, c.z};
   for (int s = 1; s <= 8; ++s) UpdatePos(IS(sim), u->intel->h[s], s, p, sim.tick(), true);
+}
+
+// The Unit ctor calls Entity::AdvanceCoords 0x678f10 twice (0x6a5c59, 0x6a5c5f) after SetCurrentLayer (0x6a5b6e, whose
+// OnLayerChange from 'None' runs FAF's EnableIntel('Vision')) and after its CIntel was made (0x6a5860); AdvanceCoords
+// runs CIntel::ForceUpdate 0x76e490 (0x67907e..0x6790cb): UpdatePos 0x76f1e0 for every handle at the unit's place, 1 up,
+// with the 6-tick test. A handle already on (lastTick 0) takes its clock phase here, in the beat the unit is made (the
+// raster itself was made by EnableIntel at the same place). Seen (probe v3840j_64_iu + v3840j_64_blip): 6v6_4, army 5's
+// torpedo bombers made at 6364 by ChangeUnitArmy (a sim callback at the beat's end, after AdvanceCoords): the original's
+// vision clock of 0x500031 runs 6364 + 6k (its circle moved at 6724 and was 37.8 from army 4's dead water structure at
+// 6725, so army 5's gone test let its blip be MaybeDead and the torpedoes kept homing on it); ours took its phase at the
+// next beat's AdvanceIntelCoords (6365 + 6k: the circle stood 30.1 from it, army 5 saw it gone and dropped the blip).
+void IntelCtorForceUpdate(Sim& sim, Unit* u) {
+  if (!u || !u->intel) return;
+  const Vec3 p = SourcePos(u);
+  for (int s = 1; s <= 8; ++s) UpdatePos(IS(sim), u->intel->h[s], s, p, sim.tick(), false);
 }
 
 namespace {
@@ -1280,6 +1415,7 @@ int TypeArg(lua_State* L, int idx) { return EnumValue(L, kEnumIntel, luaL_checks
 // at 18050.
 static void IntelRelink(Sim& sim, Entity* e) {
   if (e->kind == Entity::Kind::Unit) sim.MarkDirty(static_cast<Unit*>(e));
+  else sim.LinkThird(e, true);  // (the third list's entities the same: Sim::LinkThird)
 }
 int l_InitIntel(lua_State* L) {
   Entity* e = CheckObject<Entity>(L, 1);

@@ -213,6 +213,17 @@ moho64ui_Key("k", "Shift Ctrl")
 check("IN_RemoveKeyMapTable unbinds the table's keys", table.concat(keyRan, " "), "f5true csk csk")
 ConExecute("UI_Lua table.insert(keyRan, 'console')")
 check("ConExecute runs a console command", keyRan[4], "console")
+-- mouse buttons 4 and 5 (ours, Chris 2026-11-13): keys with Windows' codes 5 and 6, which the game's own key names
+-- call XButton1 and XButton2, so a binding can name them (the window sends them so: app/window.cpp)
+IN_AddKeyMapTable({
+    ["XButton1"] = {action = "UI_Lua table.insert(keyRan, 'x1')"},
+    ["Ctrl-XButton2"] = {action = "UI_Lua table.insert(keyRan, 'cx2')"},
+})
+moho64ui_Key(5, "", "", 5)
+moho64ui_Key(6, "Ctrl", "", 6)
+moho64ui_Key(6, "", "", 6)
+check("mouse buttons 4 and 5 are keys a binding can name", tostring(keyRan[5]) .. " " .. tostring(keyRan[6]) .. " " .. tostring(keyRan[7]), "x1 cx2 nil")
+IN_RemoveKeyMapTable({["XButton1"] = {action = ""}, ["Ctrl-XButton2"] = {action = ""}})
 check("an unknown console command is no error", pcall(ConExecute, "no_such_command 1 2"), true)
 check("key codes: Windows to the engine's", KeycodeMSWToMaui(35) .. " " .. KeycodeMSWToMaui(46) .. " " .. KeycodeMSWToMaui(112) .. " " .. KeycodeMSWToMaui(65), "314 127 342 0")
 check("key codes: the engine's to Windows", KeycodeMauiToMSW(314) .. " " .. KeycodeMauiToMSW(127) .. " " .. KeycodeMauiToMSW(342) .. " " .. KeycodeMauiToMSW(65), "35 46 112 65")
@@ -233,7 +244,7 @@ check("'_' comes before letters: the ai_ names, then Air...", ai[table.getn(ai)]
 check("no text, no names", table.getn(ConTextMatches("")), 0)
 check("our own commands are among them", names(ConTextMatches("remaster_s")), "remaster_scorch remaster_sea_sparkle remaster_season remaster_sharpen remaster_shield_bend remaster_shore_soak remaster_snow_tracks remaster_soft_shadows remaster_stats remaster_stealth_veil remaster_storm_clouds")
 check("the cinematic camera's, Colour Vision's, the glow colour's, the lens's, the palette's, the photo's, the photo mode's and Low Latency's too", names(ConTextMatches("remaster_c")) .. " " .. names(ConTextMatches("remaster_l")) .. " " ..
-    names(ConTextMatches("remaster_p")), "remaster_cinecam remaster_cloak_look remaster_cloud_layout remaster_color_vision remaster_lamp_colour remaster_lens remaster_look remaster_low_latency remaster_palette remaster_photo remaster_photo_look remaster_photo_mode")
+    names(ConTextMatches("remaster_p")), "remaster_cinecam remaster_cloak_look remaster_cloud_layout remaster_color_vision remaster_contrail_vapour remaster_lamp_colour remaster_land_mirror remaster_lens remaster_look remaster_low_latency remaster_palette remaster_photo remaster_photo_look remaster_photo_mode")
 check("one argument, no more", pcall(ConTextMatches), false)
 
 parent:Destroy()

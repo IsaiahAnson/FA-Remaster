@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "fx_mirror.h"
 #include "json.h"
 #include "lighting.h"
 #include "ocean.h"
@@ -13,6 +14,7 @@
 #include "surf.h"
 #include "water_glint.h"
 #include "winter_water.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -99,7 +101,7 @@ float4 PS(VOut i) : SV_Target {
   through *= 1 - c;
   // the modern look works in linear light: the same water for now, its colours converted
   if (look > 0.5) rgb = ThroughAirTo(pow(max(rgb, 0), 2.2) * (lightMultiplier * modern.x * 0.55 * daylight), i.world);
-  return float4(BeyondMap(rgb, i.world), 1 - through);
+  return float4(BeyondMap(rgb, i.world), 1 - through);  // ([edgesea] with EDGE_SEA over the water's own band: BEYOND_BAND)
 }
 )hlsl";
 
@@ -128,7 +130,10 @@ cbuffer WaterConstants : register(b1) {
   float4 cameraRight;     // w: tan(half the field of view)
   float4 cameraUp;        // w: aspect
   float4 cameraBack;      // w: near distance
-  float4 groundInfo;      // [floatfoam] x the ground's height unit (0: the ground's heights not bound, Water::SetGround); y [bigtest] 1 the bed soaked (Water::shoreSoak)
+  float4 groundInfo;      // [floatfoam] x the ground's height unit (0: the ground's heights not bound, Water::SetGround); y [bigtest] 1 the bed soaked (Water::shoreSoak); w [seamirror] 1 the stronger mirror without rays (Water::strongMirror)
+  float4 fxMirror;        // [fxmirror] the effects' mirror image (fx_mirror.h): x 1 = its picture is bound; y how far off what it
+                          // shows is taken to be (world units: the waves' tilt moves it by that); z its strength looked down on;
+                          // w 1 = a view for checking: the picture itself in place of the water (Water::fxMirrorView)
 #if RIPPLES || SURF
   float4 rippleArea;      // the ripples' field (ripples.h): x, y its first cell's corner (world x, z); z 1 / its side; w a cell's size
   float4 rippleLook;      // x how much its slopes tilt the surface; y the slope from which its crests foam; z how much of its height the waterline takes
@@ -138,13 +143,15 @@ cbuffer WaterConstants : register(b1) {
   float4 surfLook;        // x the waves' height near the shore; y their phase (cycles); z their length at sea; w the run-up's height
   float4 surfLook2;       // x how rough the sea is; y the depth a wave breaks at, by its height; z the run-up's share of a period; w the white water's strength
   float4 surfLook3;       // x a view for checking (Surf::view: 1 the field, 2 the waves; 0 off); y [shore] how much of the beach's
-                          // wetness the surf lays (Surf::WetShare; read with World::waterDetail alone)
+                          // wetness the surf lays (Surf::WetShare; read with World::waterDetail alone); z [surshore] how much of
+                          // the water's own foam stays along the shores past the map's edge (Surf::outsideLap; 0: all, as before)
 #endif
 };
 Texture2D waterMap : register(t0);
 Texture2D waves[4] : register(t1);
 TextureCube sky : register(t5);
 Texture2D behind : register(t6);
+Texture2D fxMirrorPicture : register(t21);  // [fxmirror] the effects drawn mirrored about the water's level (kFxMirrorSlot)
 #if RIPPLES
 Texture2D rippleSurface : register(t8);  // the field's height, and its slope along x and along z
 #endif
@@ -295,6 +302,30 @@ float3 WorldAt(float2 pixel, float depth) {
   float2 ndc = float2(pixel.x * viewport.z * 2 - 1, 1 - pixel.y * viewport.w * 2);
   return cameraPosition + (cameraRight.xyz * (ndc.x * cameraRight.w * cameraUp.w) + cameraUp.xyz * (ndc.y * cameraRight.w) - cameraBack.xyz) * away;
 }
+
+#if RAYS && MIRROR_FINE
+// [mirrorfine] The way a line of sight goes on mirrored off water that leans by `lean` (how far its upward face tips, along
+// x and z, for each unit up), never below the horizon (as the mirror's rays always were kept).
+float3 MirrorOff(float3 toPixel, float2 lean) {
+  float3 d = reflect(toPixel, normalize(float3(lean.x, 1, lean.y)));
+  d.y = max(d.y, 0.02);
+  return normalize(d);
+}
+// [mirrorfine] Whether a ray meets anything at all (ray_scene.h's RayTrace without what it met: the search ends at the
+// first thing in the way, leaves by their chance as there).
+bool RayMeets(float3 from, float3 d, float tMin, float tMax, uint mask, uint seed) {
+  RayDesc ray;
+  ray.Origin = from;
+  ray.Direction = d;
+  ray.TMin = tMin;
+  ray.TMax = tMax;
+  RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+  q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+  while (q.Proceed())
+    if (RayTakesLeaf(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), seed)) q.CommitNonOpaqueTriangleHit();
+  return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+}
+#endif
 
 #if !LIFT
 // [floatfoam] The map's ground (Terrain::HeightTexture, one a grid point; Water::SetGround), for telling what stands off it
@@ -560,6 +591,10 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     if (oceanLook.w < 1.5) return float4(saturate(ocean.slope * 4 + 0.5), 0, 1);
     if (oceanLook.w < 2.5) return float4(saturate(ocean.foam), saturate(ocean.foam), saturate(ocean.foam) * 0.5 + 0.2, 1);
     if (oceanLook.w < 3.5) return float4(saturate(sqrt(ocean.spread.xy) * 5), 0, 1);
+#if FOAM_GRID
+    // ([foamgrid] 7: the regions the foam reads the largest square shifted by in a far view, each its own colour: FoamShift)
+    if (oceanLook.w > 6.5) return float4(FoamShift(xz, oceanCascade[0].y) / oceanCascade[0].y, 0.3, 1);
+#endif
     if (oceanLook.w > 5.5) {  // ([whitecaps] 6: the whitecaps' parts, red the crest, green the fresh foam, blue the residue)
       OceanCaps c = OceanWhitecapsParts(ocean, xz, ddx(xz), ddy(xz), Lace(xz, grain));
       return float4(c.crest, c.laid, c.residue, 1);
@@ -589,6 +624,19 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // the horizon, where the water is seen at a low angle, the waves show by themselves, and overdone
   // they stood as ruled stripes across the far sea)
   N = normalize(N + float3(-swell.y, 0, -swell.z) * lerp(1.0, 2.5, saturate(-toPixel.y * 2.5)));
+#endif
+#if MIRROR_CALM_N
+  // [mirrorgrain] (Water::mirrorGrain 2, 4 and 8) the surface the Fresnel term goes by: the waves and the swell, without the fine
+  // ripples and the rain's rings and roughening below (the ripples' field and the surf's waves are added to it too)
+  float3 calmN = N;
+#if OCEAN && MIRROR_TRUE_SLOPES
+  {
+    // (4 and 8: the ocean's waves by their true slopes, not the steeper ones drawn for their shading: as the glint, below, takes
+    // them; seen low, the steeper faces turned the Fresnel term from mirror to water and back from one pixel to the next)
+    float trueTilt = max(oceanLook2.z * lerp(1.0, 2.0, saturate(-toPixel.y * 2.5)), 0.05);
+    calmN = normalize(float3(-ocean.slope.x / trueTilt, 1, -ocean.slope.y / trueTilt));
+  }
+#endif
 #endif
   // near the eye: fine ripples, two sizes of them crossing, which the game's wave textures are too
   // coarse to show (Chris, 2026-10-13: "if you go up close it looks very pixelated"). Each size is
@@ -620,9 +668,18 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     float2 from = g - (cell + 0.2 + 0.6 * float2(CloudHash(float3(cell, 6.7)), CloudHash(float3(cell, 11.3))));
     float away = length(from);
     float ring = saturate(1 - abs(away - age * 0.5) * 7) * (1 - age) * step(h, 0.08 + 0.3 * falling.x) * saturate(1 - distance / 220);
+#if RAIN_FADE
+    // [mirrorgrain] (Water::mirrorGrain 1) the rings (a band about a fifteenth of a unit wide) and the roughening (a noise of
+    // nine to a unit) left out where they are finer than about two pixels, as the fine ripples above are: there each pixel
+    // took a tilt of its own, a point of mirror or of water at random
+    ring *= saturate(1.5 - grain * 2.2 * 7 * 2);
+    float roughShown = saturate(1.5 - grain * 9 * 2);
+#else
+    float roughShown = 1;
+#endif
     N = normalize(N + float3(from.x, 0, from.y) * (ring * 0.9 / max(away, 0.05)));
     rings = ring;
-    N = normalize(N + float3(CloudNoise(float3(xz * 9, time * 3)) - 0.5, 0, CloudNoise(float3(xz * 9 + 5, time * 3)) - 0.5) * (0.25 * falling.x));
+    N = normalize(N + float3(CloudNoise(float3(xz * 9, time * 3)) - 0.5, 0, CloudNoise(float3(xz * 9 + 5, time * 3)) - 0.5) * (0.25 * falling.x * roughShown));
   }
 #if RIPPLES
   // ripples (ripples.h, World::waterRipples): the field's slopes tilt the surface where it lies (fading out
@@ -644,6 +701,9 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
       // crater turned toward the horizon and mirrored the bright sky as a white ring)
       rippleTilt = -r.yz * (rippleLook.x * shown / (1 + length(r.yz) * rippleLook.x * 2.5));
       N = normalize(N + float3(rippleTilt.x, 0, rippleTilt.y));
+#if MIRROR_CALM_N
+      calmN = normalize(calmN + float3(rippleTilt.x, 0, rippleTilt.y));  // [mirrorgrain]
+#endif
       rippleHeight = r.x * shown;
       rippleFoam = smoothstep(rippleLook.y, rippleLook.y * 2.5, length(r.yz)) * shown;
     }
@@ -657,6 +717,9 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // (its tilt is overdone for the view from above, as the swell's; seen at a low angle, toward the horizon, the waves
   // show by themselves, and overdone they lay as dark ruled bands along the shore)
   N = normalize(N + float3(surf.tilt.x, 0, surf.tilt.y) * lerp(0.4, 1.0, saturate(-toPixel.y * 2.5)));
+#if MIRROR_CALM_N
+  calmN = normalize(calmN + float3(surf.tilt.x, 0, surf.tilt.y) * lerp(0.4, 1.0, saturate(-toPixel.y * 2.5)));  // [mirrorgrain]
+#endif
   [branch] if (surfLook3.x > 0.5 && surfLook3.x < 2.5) return float4(SurfView(still.xz, surf, surfArea, surfLook3.x), 1);  // (Surf::view; [shore] 3: WetBeach)
 #endif
 #if OCEAN
@@ -675,6 +738,18 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     float2 sx = ddx(seen), sy = ddy(seen);
     glintWide = float3(sx.x * sx.x + sy.x * sy.x, sx.y * sx.y + sy.y * sy.y, sx.x * sx.y + sy.x * sy.y) * kGlitterFootprint;
     glintWide *= min(1, kGlitterMost / max(max(glintWide.x, glintWide.y), 1e-8));  // (scaled whole: it stays a spread)
+  }
+#endif
+#if RAYS && MIRROR_FINE
+  // [mirrorfine] (Water::mirrorFine, built in as MIRROR_FINE; the rays' mirror image, below) How much the mirrored ray's
+  // height over the horizon changes from this pixel to the next, as a lean of the surface toward the eye: the calmed lean's own change (the waves
+  // from row to row of the picture: mirrorStep.x) and half the line of sight's (a mirror raises the ray by twice its lean:
+  // mirrorStep.y). Taken here, before any pixel can be left out.
+  float2 mirrorToEye = normalize(-toPixel.xz + 1e-6);
+  float2 mirrorStep = 0;
+  {
+    float2 lean = float2(0.3 * dot(N.xz, mirrorToEye) / max(N.y, 0.05), 0.5 * asin(saturate(-toPixel.y)));
+    mirrorStep = abs(ddx(lean)) + abs(ddy(lean));
   }
 #endif
 
@@ -754,15 +829,29 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // winter water (winter_water.h): slush and thin ice along the shore, on which the waves are stilled
   WinterIce ice = WinterShore(xz, bed.y, water.r, grain, lace);
   N = normalize(lerp(N, float3(0, 1, 0), ice.calm));
+#if MIRROR_CALM_N
+  calmN = normalize(lerp(calmN, float3(0, 1, 0), ice.calm));  // [mirrorgrain]
+#endif
 #endif
   float2 uv = i.position.xy * viewport.zw;
   float2 bent = uv + N.xz * (0.035 * saturate(deep * 1.5) / (1 + distance * 0.02));
-  float depthBent = SCENE_DEPTH(int2(bent * viewport.xy), 0);
-  if (depthBent > i.position.z || any(bent < 0) || any(bent > 1)) {
+  // (above water) The bent place is given up where it is off the picture, where something stands in front of the water
+  // there, and where what the picture shows there is above the water: the far shore's sand, a hull's side over its
+  // waterline, a pier. That was taken for the bed and laid under the water, a fringe of the shore's or the hull's colour
+  // in the water beside it, moving with the waves. (The picture's edge is tested before the depth is read.)
+  float depthBent = depthBehind;
+  float3 bedBent = bed;
+  bool bends = all(bent >= 0) && all(bent < 1);
+  if (bends) {
+    depthBent = SCENE_DEPTH(int2(bent * viewport.xy), 0);
+    bedBent = WorldAt(bent * viewport.xy, depthBent);
+    bends = depthBent <= i.position.z && bedBent.y <= i.world.y + level;
+  }
+  if (!bends) {
     bent = uv;
     depthBent = depthBehind;
+    bedBent = bed;
   }
-  float3 bedBent = WorldAt(bent * viewport.xy, depthBent);
   float through = min(length(bedBent - i.world), 80);
   float deepBent = max(i.world.y + level - bedBent.y, 0);
   float3 under = behind.SampleLevel(samplerLinearClamp, bent, 0).rgb;
@@ -882,6 +971,15 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
   // waterline only what the last wave left stays (surf.lap: little where the water is calm or sheltered); round what
   // stands in the water (higher than the map's ground) it stays as it was
   float shoreLap = lerp(surf.lap, 1, smoothstep(0.3, 0.8, bed.y - surf.ground));
+  // [surshore] past the map's edge the surf's field does not reach: its lap goes back to 1 over sixteen units and the
+  // field's ground there is not the ground's, so the water's own even band of foam stood whole along a sculpted
+  // surround's shores, a hard white ribbon along the stepped waterline beside the map's soft surf (the scan of
+  // 2026-11-11: the west lake's rim white in its outside half). With a sculpted surround (surfLook3.z, Surf::outsideLap)
+  // the shores out there keep a sheltered shore's lap.
+  [branch] if (surfLook3.z > 0) {
+    float2 within = min(still.xz, mapSize.xy - still.xz);
+    shoreLap = lerp(shoreLap, surfLook3.z, saturate(-min(within.x, within.y) / 16));
+  }
   much *= shoreLap;
 #endif
   // (open water, away from every shore: only wisps of it are left, soft at their edges, on the
@@ -1004,6 +1102,81 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     // many facets of real ripples give, not a hard dash.)
     uint seed = RayHash(asuint(i.world.x * 37.0) ^ RayHash(asuint(i.world.z * 53.0)));
     float3 mirrored = 0;
+#if MIRROR_FINE
+    {
+      // [mirrorfine] (the scan of 2026-11-11, finding 13: "mirror images of islands in the sea break into flat horizontal
+      // bars". They were these two rays': each met the island or the sky, all or nothing, by the lean of the one pixel's
+      // water; seen low across the sea a row of the picture takes in the water of several world units, each row other
+      // waves, so that a row mirrored the island, the next the sky: runs of one tone a pixel high and dozens long, with a
+      // third tone where one ray met and the other did not. The picture's march, below, draws next to nothing that far
+      // off: without the rays the sea shows no island at all.)
+      // One mirror image now, off the lean kept at 30% (between the two), with a soft edge: a pixel's water is taken to
+      // lean toward the eye by a spread about that (a bell curve: the two rays' leans apart, 15% of the lean either way;
+      // the lean's change to the next pixel, mirrorStep, above, as a footprint a pixel wide; the ocean's waves too small
+      // for the pixel, calmed as much), and it mirrors the island with the share of those leans whose rays meet it. A ray
+      // off a surface leaning more toward the eye rises higher, and passes over what a lower one meets: the lean from which
+      // the rays pass over (the island's skyline as the water sees it) is found by halving between a ray that meets and one
+      // that does not, two spreads to either side of the kept lean; the share is the bell curve's below that lean. Where
+      // both rays agree it is all or nothing as before. Rays: two a pixel that say what they met, as before (what both
+      // met is averaged, as it was), and in the edge's pixels three more that only say whether they met anything.
+      // (And where the lean changes from one row of the picture to the next by as much as it is, the rows no longer show
+      // the waves but pick one each at random: by that share the lean is not kept but counted into the spread. Far off
+      // the image then stands as off calm water, drawn out toward the eye and soft, where it was torn row by row.)
+      float2 kept = 0.3 * N.xz / max(N.y, 0.05);
+      float along = dot(kept, mirrorToEye);
+      float leanStep = mirrorStep.x;
+#if WINTER
+      leanStep *= 1 - ice.calm;  // (taken before the ice stilled the waves)
+#endif
+      float shown = along * along / max(along * along + 4 * leanStep * leanStep, 1e-12);
+      float pixelStep = leanStep + mirrorStep.y;
+      float spread2 = (0.25 + (1 - shown) * (1 - shown)) * along * along + 0.36 * pixelStep * pixelStep;
+      kept *= shown;
+#if OCEAN
+      {
+        float3 s = ocean.spread / (glintTilt * glintTilt);  // (the waves' own slopes, not the steeper ones drawn)
+        spread2 += 0.09 * max(mirrorToEye.x * mirrorToEye.x * s.x + mirrorToEye.y * mirrorToEye.y * s.y + 2 * mirrorToEye.x * mirrorToEye.y * s.z, 0);
+      }
+#endif
+      float spread = min(sqrt(spread2), 0.25);
+      float3 from = i.world + float3(0, 0.05, 0);
+      float3 way[2];
+      RayHit met[2];
+      bool meets[2];
+      way[0] = MirrorOff(toPixel, kept);
+      meets[0] = RayTrace(from, way[0], 0.05, rayEffects.y, 0x01, seed, met[0]);
+      meets[1] = meets[0];
+      way[1] = way[0];
+      met[1] = met[0];
+      float share = meets[0] ? 1 : 0;
+      [branch] if (spread > 1e-5) {
+        // (the other side: two spreads higher where the kept lean's ray meets something, two lower where it does not)
+        float reach = meets[0] ? 2 * spread : -2 * spread;
+        way[1] = MirrorOff(toPixel, kept + mirrorToEye * reach);
+        meets[1] = RayTrace(from, way[1], 0.05, rayEffects.y, 0x01, seed + 1, met[1]);
+        [branch] if (meets[1] != meets[0]) {
+          float inside = meets[0] ? 0 : reach, outside = meets[0] ? reach : 0;  // (leans whose rays meet something / pass over)
+          for (int half = 0; half < 3; ++half) {
+            float middle = (inside + outside) * 0.5;
+            if (RayMeets(from, MirrorOff(toPixel, kept + mirrorToEye * middle), 0.05, rayEffects.y, 0x01, seed + 2 + half)) inside = middle; else outside = middle;
+          }
+          // (the bell curve's share below the lean found; a logistic curve stands in for it, within a hundredth)
+          share = 1 / (1 + exp(-1.702 * (inside + outside) * 0.5 / spread));
+        }
+      }
+      float3 lit = 0;
+      float count = 0;
+      for (int ray = 0; ray < 2; ++ray) {
+        [branch] if (meets[ray] && (ray == 0 || spread > 1e-5)) {
+          float3 hit = from + way[ray] * met[ray].t, hitAlbedo, n;
+          RaySurfaceAt(met[ray], hit, way[ray], rayEffects.zw, hitAlbedo, n);
+          lit += ThroughAirTo(RayLitAt(hit, n, hitAlbedo, seed + ray, 8), hit);  // (8 of the small lights at most: all would be dear)
+          count += 1;
+        }
+      }
+      mirrored = count > 0 ? lerp(mirror, lit / count, share) : mirror;
+    }
+#else
     for (int ray = 0; ray < 2; ++ray) {
       float3 calm = reflect(toPixel, normalize(lerp(N, float3(0, 1, 0), ray == 0 ? 0.55 : 0.85)));
       calm.y = max(calm.y, 0.02);
@@ -1017,6 +1190,7 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
       }
       mirrored += c * 0.5;
     }
+#endif
     mirror = mirrored;
   }
 #endif
@@ -1044,6 +1218,45 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 #else
     float3 marchR = R;
 #endif
+    // [seamirror] (Water::strongMirror, groundInfo.w; on by default since Chris's word of 2026-11-17) Without rays this march is the whole mirror, and
+    // it is a weak one: a hit's weight falls with the step it was found at (a cliff 50 units off is met at step 8 or 9
+    // and mirrored at 40 %, the sky showing through), the march ends at the first thing the picture has in front of the
+    // ray even where the ray only passes behind it (the sky stays there, with a hard edge), and a ray that leaves the
+    // picture over its top is the sky. With the switch, and only where no rays make the mirror: a hit weighs by the
+    // ray's length (whole to 120 units, nought at 200); the march goes on where the ray passes behind something; the
+    // plain water's march goes off the calmer surface, as the ocean's; a ray over the picture's top mirrors the land
+    // standing at that edge; and what is met is read softly (nine taps, six pixels of a 1080-line picture apart): read
+    // at one place its fine detail jumped with the waves (a film's flicker 11 % of pixels against the rays' 2.6 %;
+    // softly 4.6 %; and with the march made twice, below, 2.5 %). Seen low over the sea the mirror then has the rays'
+    // level (102.8 against 99.2; stock 116.9); from the game's height the picture looks the same. Softer patches of
+    // sky remain in it, and it costs half a millisecond of a fast card (_scratch/render/t1117/seamirror/NOTES.md,
+    // 2026-11-17). Switched off: every branch as it was before.
+    bool marchAlone = groundInfo.w > 0.5;
+#if RAYS
+    marchAlone = marchAlone && rayEffects.x <= 0.5;
+#endif
+#if !OCEAN
+    if (marchAlone) {
+      marchR = reflect(toPixel, normalize(lerp(N, float3(0, 1, 0), 0.55)));
+      marchR.y = max(marchR.y, 0.02);
+      marchR = normalize(marchR);
+    }
+#endif
+    // [seamirror] (with the switch: the march twice, the second off a surface calmed further, and the two mirrors'
+    // mean: an edge between what one ray met and the sky the other saw is half as hard. The march below is not indented
+    // for it, to leave its lines as they were.)
+    const float3 mirrorWas = mirror, pWas = p;
+    const float strideWas = stride;
+    const int marches = marchAlone ? 2 : 1;
+    float3 mirrorSum = 0;
+    for (int march = 0; march < marches; ++march) {
+    if (march > 0) {
+      mirror = mirrorWas, p = pWas, stride = strideWas;
+      marchR = reflect(toPixel, normalize(lerp(N, float3(0, 1, 0), 0.85)));
+      marchR.y = max(marchR.y, 0.02);
+      marchR = normalize(marchR);
+    }
+    float2 atBefore = i.position.xy * viewport.zw;
     for (int k = first; k < 14; ++k) {
 #if OCEAN
       if (k == 0) stride = 1.2;
@@ -1054,7 +1267,21 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
       float4 c = mul(viewProj, float4(p, 1));
       if (c.w <= 0) break;
       float2 at = float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
-      if (any(at < 0) || any(at > 1)) break;
+      if (any(at < 0) || any(at > 1)) {
+        if (marchAlone && at.y < 0 && atBefore.y > 0) {  // (over the picture's top: where it crossed the edge)
+          float2 edgeAt = float2(lerp(atBefore.x, at.x, atBefore.y / (atBefore.y - at.y)), 0.5 * viewport.w);
+          float thereEdge = SCENE_DEPTH(int2(edgeAt * viewport.xy), 0);
+          // (only land that stands CLOSE ahead of the ray where it leaves, against how far the ray has come: a cliff
+          // rising out of the picture before a low eye. Land far beyond the edge, a low island at the picture's top
+          // behind a far sea, is not what the ray meets: taken for it, the sea got pale blocks with upright edges)
+          float gone = length(p - i.world), ahead = cameraBack.w / max(thereEdge, 1e-6) - cameraBack.w / max(c.z / c.w, 1e-6);
+          if (edgeAt.x > 0 && edgeAt.x < 1 && thereEdge > 0 && ahead > -1)
+            mirror = lerp(mirror, behind.SampleLevel(samplerLinearClamp, edgeAt, 0).rgb,
+                          saturate(min(edgeAt.x, 1 - edgeAt.x) * 10) * saturate((200 - gone) / 80) * saturate(1 - ahead / (0.5 * gone + 1)));
+        }
+        break;
+      }
+      atBefore = at;
       float there = SCENE_DEPTH(int2(at * viewport.xy), 0);
       float here = c.z / c.w;
       if (there > here) {  // the picture has something nearer than this place on the way: it is what is mirrored
@@ -1083,15 +1310,86 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 #endif
         if (gap < slack) {
           float2 edge = min(at, 1 - at);
-          float seen = saturate(min(edge.x, edge.y) * 10) * (1 - max(k, 0) / 14.0);  // ([reflblot] its short steps first)
-          mirror = lerp(mirror, behind.SampleLevel(samplerLinearClamp, at, 0).rgb, seen);
+          float seen = saturate(min(edge.x, edge.y) * 10) * (marchAlone ? saturate((200 - length(p - i.world)) / 80) : 1 - max(k, 0) / 14.0);  // ([reflblot] its short steps first)
+          float3 met = behind.SampleLevel(samplerLinearClamp, at, 0).rgb;
+          [branch] if (marchAlone) {  // [seamirror] (read softly: eight more taps round the place)
+            float2 r = (6.0 / 1080.0) * float2(viewport.y * viewport.z, 1);
+            met += behind.SampleLevel(samplerLinearClamp, at + r * float2(1, 0), 0).rgb + behind.SampleLevel(samplerLinearClamp, at + r * float2(-1, 0), 0).rgb +
+                   behind.SampleLevel(samplerLinearClamp, at + r * float2(0, 1), 0).rgb + behind.SampleLevel(samplerLinearClamp, at + r * float2(0, -1), 0).rgb +
+                   behind.SampleLevel(samplerLinearClamp, at + r * float2(0.7, 0.7), 0).rgb + behind.SampleLevel(samplerLinearClamp, at + r * float2(-0.7, 0.7), 0).rgb +
+                   behind.SampleLevel(samplerLinearClamp, at + r * float2(0.7, -0.7), 0).rgb + behind.SampleLevel(samplerLinearClamp, at + r * float2(-0.7, -0.7), 0).rgb;
+            met /= 9;
+          }
+          mirror = lerp(mirror, met, seen);
+          break;
         }
-        break;
+        if (!marchAlone) break;  // ([seamirror] with the switch: on, where the ray only passed behind it)
       }
     }
+    mirrorSum += mirror;
+    }
+    mirror = mirrorSum / marches;
   }
+  // [fxmirror] the effects' mirror image (World::waterFxMirror; fx_mirror.h): what is drawn after the water (fire, flashes,
+  // smoke, beams, tracers, blasts, shields), drawn mirrored about the water's level into a picture of its own before it.
+  // Flat water shows that picture at the pixel's own place. A wave shows it from where the ray mirrored off its tilt has
+  // got to, a set way out, against the ray off flat water: read at four tilts along the wave's own (two fifths of it to
+  // eight fifths), which draws a light out into a streak along the tilt as a wavy surface does (from a low eye mostly up
+  // and down the picture: a tilt toward the eye moves the image far more than one across). Laid over what the march and
+  // the rays found (fire adds, smoke covers by its alpha), and so under the Fresnel term and the foam with them.
+  [branch] if (fxMirror.x > 0.5) {
+#if OCEAN
+    float3 fxN = normalize(lerp(N, float3(0, 1, 0), 0.25));  // (calmer than drawn, as the march above goes off; less so: a soft image may break up)
+#else
+    float3 fxN = N;
+#endif
+    float4 fx = 0;
+    for (int tap = 0; tap < 4; ++tap) {
+      float3 r = reflect(toPixel, normalize(lerp(float3(0, 1, 0), fxN, 0.4 + 0.4 * tap)));
+      r.y = max(r.y, 0.02);
+      float3 q = i.world + normalize(r) * fxMirror.y;
+      float4 c = mul(viewProj, float4(q.x, 2 * i.world.y - q.y, q.z, 1));  // (its mirror image: where the picture has it)
+      float2 at = c.w > 1e-4 ? float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5) : i.position.xy * viewport.zw;
+      fx += fxMirrorPicture.SampleLevel(samplerLinearClamp, at, 0);
+    }
+    fx *= 0.25;
+    // (Water::fxMirrorStrength, 1: as light mirrors. More: looked down on, where water mirrors only a fiftieth of what is
+    // over it and a tracer's image is lost in the water's own light, the image of what glows is that many times as
+    // strong, as if the water never mirrored less than that many fiftieths. Toward a low eye, where it mirrors more
+    // than that anyway, nothing changes; nor for what covers, smoke, by its alpha.)
+    {
+      float flatFresnel = 0.02 + 0.98 * pow(1 - saturate(-toPixel.y), 5);
+      fx.rgb *= lerp(max(1, 0.02 * fxMirror.z / flatFresnel), 1, saturate(fx.a));
+    }
+    if (fxMirror.w > 0.5) return float4(fxMirrorPicture.SampleLevel(samplerLinearClamp, i.position.xy * viewport.zw, 0).rgb, 1);
+    mirror = mirror * (1 - saturate(fx.a)) + fx.rgb;
+  }
+#if MIRROR_FRESNEL
+  // [mirrorgrain] (Water::mirrorGrain 2 and 4) how much the water mirrors, by the calmer surface: seen low, the share goes as the
+  // fifth power of how near the line of sight lies to the surface, and the rain's roughening and the fine ripples, which far
+  // off change from one pixel to the next, turned it from mirror to water and back pixel by pixel
+  float facing = saturate(dot(-toPixel, calmN));
+#else
   float facing = saturate(dot(-toPixel, N));
+#endif
   float fresnel = 0.02 + 0.98 * pow(1 - facing, 5);
+#if MIRROR_FOOTPRINT
+  // [mirrorgrain] (Water::mirrorGrain 8) by the drawn surface where a pixel is small against the waves, by the calm one of
+  // their true slopes (calmN) where it takes in a wave's face or more: blended by the water one pixel covers along the line of
+  // sight (`grain`, from xz's change to the next pixel: a pixel's own width in the world over the sine of the angle it meets
+  // the water at), against a length of the waves that turn the term (MIRROR_FOOT: from a to b of that length, the length,
+  // and 1 to show the share in red and the footprint over the length in green instead of the water). Low over the sea the
+  // far water's pixels are drawn out toward the eye many times their width: there the term went from mirror to water and
+  // back pixel by pixel, while near the eye a wave's face covers many pixels and its contrast is the sea's look. Only for a
+  // low line of sight (MIRROR_GRAZE: from that sine of the angle it meets the water at the share lets go, by the second it is
+  // gone): looked down on, the term hardly turns with the tilt, and from the game's height a pixel takes in so much water
+  // that the far sea would lose the sky's light on the steeper faces drawn for it, which is what shows of the waves there.
+  {
+    float wide = smoothstep(MIRROR_FOOT.x, MIRROR_FOOT.y, grain / MIRROR_FOOT.z) * (1 - smoothstep(MIRROR_GRAZE.x, MIRROR_GRAZE.y, -toPixel.y));
+    if (MIRROR_FOOT.w > 0.5) return float4(wide, saturate(grain / MIRROR_FOOT.z), 0, 1);
+    fresnel = lerp(fresnel, 0.02 + 0.98 * pow(1 - saturate(dot(-toPixel, calmN)), 5), wide);
+  }
+#endif
 #if OCEAN
   [branch] if (oceanMore.z > 0) {  // [sparkle] the steepest faces looked down on catch the sky (Ocean::nearSparkle)
     float steep = saturate((1 - N.y) * 8);
@@ -1138,7 +1436,7 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 #endif
   // at its very edge the water thins out to nothing over what is behind it
   color = lerp(behind.SampleLevel(samplerLinearClamp, uv, 0).rgb, ThroughAirTo(color, i.world), saturate(deep / 0.035));
-  return float4(BeyondMap(color, i.world), 1);
+  return float4(BeyondMap(color, i.world), 1);  // ([edgesea] with EDGE_SEA over the water's own band: BEYOND_BAND)
 }
 )hlsl";
 
@@ -1153,6 +1451,7 @@ struct WaterConstants {
   float movement[4][4];
   float cameraRight[4], cameraUp[4], cameraBack[4];  // (the modern water's)
   float groundInfo[4];                                // [floatfoam] (the modern water's: x the ground's height unit, 0 none)
+  float fxMirror[4];                                  // [fxmirror] (the modern water's: x 1 = the mirrored effects' picture is bound)
   float rippleArea[4], rippleLook[4];                // (the modern water's with ripples: given only to it)
   float surfArea[4], surfLook[4], surfLook2[4], surfLook3[4];  // [surf] (the modern water's with the surf: given only to it)
 };
@@ -1163,6 +1462,23 @@ constexpr float kRippleTilt = 2.0f, kRippleFoamSlope = 0.8f, kRippleWaterline = 
 
 }  // namespace
 
+// The classic look's water ([edgesea] with the water's own band past the edge built in: EDGE_SEA, KeepVariants).
+gfx::Pipeline Water::PlainPipeline(std::string* error) {
+  std::string source = std::string(ownEdgeBandBuilt_ ? "#define EDGE_SEA 1\n#define BEYOND_BAND (beyondMore.x > 0 ? beyondMore.x : beyondLand.y)\n" : "") + kViewShaderBlock + kLightingShaderBlock + kShader;
+  gfx::PipelineDesc pd;
+  pd.name = "water";
+  pd.vertexSource = pd.pixelSource = source;
+  pd.attrs = {{"POSITION", 0, gfx::AttrType::Float2, 0}};
+  pd.stride = 8;
+  pd.cull = gfx::Cull::None;
+  pd.depthWrite = false;
+  pd.blend = gfx::Blend::Premultiplied;
+  pd.colorFormat = kSceneFormat;
+  pd.samples = gSceneSamples;
+  pd.alphaWrite = false;
+  return device_->CreatePipeline(pd, error);
+}
+
 gfx::Pipeline Water::ModernPipeline(bool ripples, std::string* error, bool winter, bool surf, bool wet, bool ocean, bool lift) {
   // (the modern look's water reads the scene's depth: several samples a pixel, or one. Without ripples, winter and the
   // surf its source is the same as it ever was, but for [shore] the glint's block, water_glint.h, read only with
@@ -1171,7 +1487,19 @@ gfx::Pipeline Water::ModernPipeline(bool ripples, std::string* error, bool winte
                        (surf && wet ? "#define SURF_WET 1\n" : "") +  // [shore]
                        (ocean ? "#define OCEAN 1\n" : "") +           // [ocean]
                        (ocean && lift ? "#define LIFT 1\n" : "") +    // [lift]
+                       (ocean && foamGridBuilt_ ? "#define FOAM_GRID 1\n" : "") +  // [foamgrid] (PrepareOcean)
                        "#define AIR_SMOOTH 1\n" +  // [weather] (view.h, AirAt)
+                       (mirrorFineBuilt_ ? "#define MIRROR_FINE 1\n" : "") +  // [mirrorfine] (KeepVariants)
+                       ((mirrorGrainBuilt_ & 1) ? "#define RAIN_FADE 1\n" : "") +       // [mirrorgrain] (trials, KeepVariants)
+                       ((mirrorGrainBuilt_ & 6) ? "#define MIRROR_FRESNEL 1\n" : "") +
+                       ((mirrorGrainBuilt_ & 14) ? "#define MIRROR_CALM_N 1\n" : "") +
+                       ((mirrorGrainBuilt_ & 12) ? "#define MIRROR_TRUE_SLOPES 1\n" : "") +
+                       ((mirrorGrainBuilt_ & 8) ? "#define MIRROR_FOOTPRINT 1\n#define MIRROR_FOOT float4(" + std::to_string(mirrorFootBuilt_[0]) + ", " +
+                                                      std::to_string(mirrorFootBuilt_[1]) + ", " + std::to_string(mirrorFootBuilt_[2]) + ", " +
+                                                      std::to_string(mirrorFootBuilt_[3]) + ")\n#define MIRROR_GRAZE float2(" +
+                                                      std::to_string(mirrorFootBuilt_[4]) + ", " + std::to_string(mirrorFootBuilt_[5]) + ")\n"
+                                                : "") +
+                       (ownEdgeBandBuilt_ ? "#define EDGE_SEA 1\n#define BEYOND_BAND (beyondMore.x > 0 ? beyondMore.x : beyondLand.y)\n" : "") +  // [edgesea] (lighting.h; KeepVariants)
                        "#define SAMPLES " + std::to_string(gSceneSamples) + "\n" + kViewShaderBlock + RayShaders() + kLightingShaderBlock +
                        kGlintShaderBlock + (winter ? kWinterWaterShaderBlock : "") + (surf ? kSurfShaderBlock : "") + (ocean ? kOceanShaderBlock : "") +
                        kModernShader;
@@ -1195,8 +1523,59 @@ gfx::Pipeline Water::ModernPipeline(bool ripples, std::string* error, bool winte
   return device_->CreatePipeline(pd, error);
 }
 
+// [mirrorfine] [edgesea] The modern pipelines are made with the mirror's way and the edge's band built in (MIRROR_FINE,
+// EDGE_SEA: so that, off, they are the very shaders they were before; a run-time branch changed Direct3D 12's pictures
+// by a level here and there): when mirrorFine or ownEdgeBand has changed since, all of them are dropped and made again
+// (the ones of the variants made the first time they are wanted: when next wanted). Called first by every Prepare and
+// by DrawWith.
+void Water::KeepVariants() {
+  if (!modern_ || (mirrorFine == mirrorFineBuilt_ && ownEdgeBand == ownEdgeBandBuilt_ && mirrorGrain == mirrorGrainBuilt_ &&
+                   std::equal(mirrorFoot, mirrorFoot + 6, mirrorFootBuilt_)))
+    return;
+  const bool wasFine = mirrorFineBuilt_, wasBand = ownEdgeBandBuilt_;
+  const int wasGrain = mirrorGrainBuilt_;  // [mirrorgrain]
+  float wasFoot[6];
+  std::copy(mirrorFootBuilt_, mirrorFootBuilt_ + 6, wasFoot);
+  std::copy(mirrorFoot, mirrorFoot + 6, mirrorFootBuilt_);
+  mirrorFineBuilt_ = mirrorFine;
+  ownEdgeBandBuilt_ = ownEdgeBand;
+  mirrorGrainBuilt_ = mirrorGrain;
+  std::string why;
+  gfx::Pipeline again = ModernPipeline(false, &why);
+  if (!again) {
+    fprintf(stderr, "render: the water's mirror / edge band cannot be changed (%s)\n", why.c_str());
+    mirrorFine = mirrorFineBuilt_ = wasFine;  // (kept as they were made)
+    ownEdgeBand = ownEdgeBandBuilt_ = wasBand;
+    mirrorGrain = mirrorGrainBuilt_ = wasGrain;
+    std::copy(wasFoot, wasFoot + 6, mirrorFoot);
+    std::copy(wasFoot, wasFoot + 6, mirrorFootBuilt_);
+    return;
+  }
+  auto drop = [&](gfx::Pipeline& p) {
+    if (p) device_->Destroy(p);
+    p = {};
+  };
+  drop(modern_);
+  modern_ = again;
+  if (ownEdgeBand != wasBand) {  // (the classic look's too)
+    gfx::Pipeline plain = PlainPipeline(&why);
+    if (plain) {
+      drop(pipeline_);
+      pipeline_ = plain;
+    } else {
+      fprintf(stderr, "render: the classic water's edge band cannot be changed (%s)\n", why.c_str());
+    }
+  }
+  drop(modernRipples_);
+  ripplesTried_ = false;
+  for (int k = 0; k < 2; ++k) drop(modernWinter_[k]), winterTried_[k] = false;
+  for (int k = 0; k < 8; ++k) drop(modernSurf_[k]), surfTried_[k] = false;
+  for (int k = 0; k < 32; ++k) drop(oceanPipes_[k]), oceanTried_[k] = false;
+}
+
 void Water::PrepareRipples() {
   if (!map_ || !map_->water.present || !modern_) return;
+  KeepVariants();
   ripples.Ready();
   if (ripplesTried_) return;
   ripplesTried_ = true;
@@ -1207,6 +1586,7 @@ void Water::PrepareRipples() {
 
 void Water::PrepareSurf(bool ripples, bool winter, bool wet) {
   if (!map_ || !map_->water.present || !modern_) return;
+  KeepVariants();
   for (int k = 0; k < 8; ++k) {
     // (the variants the options on now may want: with the ripples' field or without it, in winter or not)
     // ([shore] and, 4, the wet beach's: World::waterDetail on)
@@ -1232,6 +1612,17 @@ gfx::Pipeline Water::OceanPipeline(int key) {
 
 void Water::PrepareOcean(bool ripples, bool winter, bool surf, bool wet, bool lift) {
   if (!map_ || !map_->water.present || !modern_) return;
+  KeepVariants();
+  // ([foamgrid] the ocean's variants made with the foam grid's code while Ocean::foamGrid is on, and made again when it
+  // is switched: off, the very shaders they were)
+  if (ocean.foamGrid != foamGridBuilt_) {
+    foamGridBuilt_ = ocean.foamGrid;
+    for (int k = 0; k < 32; ++k) {
+      if (oceanPipes_[k]) device_->Destroy(oceanPipes_[k]);
+      oceanPipes_[k] = {};
+      oceanTried_[k] = false;
+    }
+  }
   // (the variants the options on now may want: with the ripples' field or without it, in winter or not, with the surf;
   // [lift] lifted, or flat while the lift is off; [prebuild] with the lift on, the flat ones too: Draw takes them the frames
   // the lifted grid has no patch (Ocean::Lifted false: none of its patches placed), and Chris's second test froze 3.1 s an hour in, the
@@ -1244,6 +1635,7 @@ void Water::PrepareOcean(bool ripples, bool winter, bool surf, bool wet, bool li
 
 void Water::PrepareWinter(bool ripples) {
   if (!map_ || !map_->water.present || !modern_) return;
+  KeepVariants();
   const int k = ripples ? 1 : 0;
   if (winterTried_[k]) return;
   winterTried_[k] = true;
@@ -1259,19 +1651,11 @@ bool Water::Load(const MapData* map, std::string* error) {
   ocean.SetMap(map);  // [ocean]
   if (!map->water.present) return true;
   if (!pipeline_) {
-    std::string source = std::string(kViewShaderBlock) + kLightingShaderBlock + kShader;
-    gfx::PipelineDesc pd;
-    pd.name = "water";
-    pd.vertexSource = pd.pixelSource = source;
-    pd.attrs = {{"POSITION", 0, gfx::AttrType::Float2, 0}};
-    pd.stride = 8;
-    pd.cull = gfx::Cull::None;
-    pd.depthWrite = false;
-    pd.blend = gfx::Blend::Premultiplied;
-    pd.colorFormat = kSceneFormat;
-    pd.samples = gSceneSamples;
-    pd.alphaWrite = false;
-  pipeline_ = device_->CreatePipeline(pd, error);
+    mirrorFineBuilt_ = mirrorFine;  // [mirrorfine]
+    ownEdgeBandBuilt_ = ownEdgeBand;  // [edgesea]
+    mirrorGrainBuilt_ = mirrorGrain;  // [mirrorgrain]
+    std::copy(mirrorFoot, mirrorFoot + 6, mirrorFootBuilt_);
+    pipeline_ = PlainPipeline(error);
     if (!pipeline_) return false;
     const float corners[12] = {0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1};
     gfx::BufferDesc bd;
@@ -1311,6 +1695,7 @@ void Water::DrawModern(const View& view, const Camera& camera, gfx::Texture behi
 
 void Water::DrawWith(const View& view, const Camera* camera, gfx::Texture behind, gfx::Texture sceneDepth) {
   if (!map_ || !map_->water.present || !pipeline_) return;
+  KeepVariants();  // [mirrorfine]
   const MapWater& w = map_->water;
   WaterConstants c = {};
   c.mapSize[0] = static_cast<float>(map_->width);
@@ -1351,6 +1736,13 @@ void Water::DrawWith(const View& view, const Camera* camera, gfx::Texture behind
     std::memcpy(c.cameraRight, axes, sizeof axes);
     if (ground_) c.groundInfo[0] = groundUnit_;  // [floatfoam]
     c.groundInfo[1] = shoreSoak ? 1.0f : 0.0f;    // [bigtest]
+    c.groundInfo[3] = strongMirror ? 1.0f : 0.0f;  // [seamirror]
+    if (fxMirror) {  // [fxmirror]
+      c.fxMirror[0] = 1;
+      c.fxMirror[1] = fxMirrorReach;
+      c.fxMirror[2] = fxMirrorStrength;
+      c.fxMirror[3] = fxMirrorView ? 1.0f : 0.0f;
+    }
   }
   // with ripples on the water this frame (ripples.h): the modern water that reads their field
   if (modern && ripples.Active()) PrepareRipples();
@@ -1393,9 +1785,9 @@ void Water::DrawWith(const View& view, const Camera* camera, gfx::Texture behind
         for (size_t k = 0; k < 8 && k < list.size(); ++k)
           ocean.patchTurn[k] = static_cast<float>(list[k]["main_direction_deg"].NumberOr(0)) * 3.14159265f / 180;
       }
-      ocean.wake = textures_->Get("/remastered/env/remaster/sea_foam/foam_wake.dds", textures_->Black());  // [foamwake]
-      ocean.crest = textures_->Get("/remastered/env/remaster/sea_foam/foam_crest.dds", gfx::Texture{});  // [foamloop]
-      ocean.churn = textures_->Get("/remastered/env/remaster/sea_foam/foam_wake_churn.dds", gfx::Texture{});
+      ocean.wake = textures_->GetOptional("/remastered/env/remaster/sea_foam/foam_wake.dds", textures_->Black());  // [foamwake]
+      ocean.crest = textures_->GetOptional("/remastered/env/remaster/sea_foam/foam_crest.dds", gfx::Texture{});  // [foamloop]
+      ocean.churn = textures_->GetOptional("/remastered/env/remaster/sea_foam/foam_wake_churn.dds", gfx::Texture{});
       int found = 0;
       for (bool b : present) found += b;
       printf("render: the sea's foam patches: %d of 8%s\n", found, ocean.patches ? "" : " (none: the whitecaps' own pattern)");
@@ -1422,6 +1814,7 @@ void Water::DrawWith(const View& view, const Camera* camera, gfx::Texture behind
   if (modern) {
     device_->SetTexture(6, behind);
     device_->SetTexture(7, sceneDepth);
+    device_->SetTexture(kFxMirrorSlot, fxMirror ? fxMirror : textures_->Black());  // [fxmirror]
     if (ground_) device_->SetTexture(kWaterGroundSlot, ground_);  // [floatfoam]
   }
   if (surfing) device_->SetTexture(kSurfFieldSlot, surf.Field());
@@ -1439,6 +1832,7 @@ void Water::DrawWith(const View& view, const Camera* camera, gfx::Texture behind
   if (surfing) device_->SetTexture(kSurfFieldSlot, {});
   if (oceanic) ocean.Unbind();  // [ocean] (its field too)
   if (modern && ground_) device_->SetTexture(kWaterGroundSlot, {});  // [floatfoam]
+  if (modern) device_->SetTexture(kFxMirrorSlot, {});                // [fxmirror] (drawn into again next frame: not left bound)
 }
 
 }  // namespace render

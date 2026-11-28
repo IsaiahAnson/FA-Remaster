@@ -92,10 +92,34 @@ local kT1FactoriesWithHQ = kTuning.t1FactoriesWithHQ  -- T1 land factories T1 bu
 local kTechEngineersHQ = kTuning.techEngineersHQ  -- engineers of T2 or above kept at most with a T2 land HQ (13)
 local kUpgradeIncome = 60                     -- mass a second per extra factory upgrade at once (phase 10)
 local kEnergyPerMass = kTuning.energyPerMass  -- energy income kept ahead per mass income after the opening (11)
+local kAllyBase = 150                         -- land travel from an ally's start: its base, whose mass points are its own
 local kNavalAirShare = 1.5                    -- anti-ship aircraft kept per mass of enemy ships shelling our coast (10)
 local kNavalAirFactory = 1500                 -- one air factory more per this much enemy ship mass there
 local kNavalPendingTicks = 600                -- a naval factory ordered counts as under way this long before it starts
 local kMassNear = 120                         -- world units: a free mass point this near an engineer comes before reclaim
+-- (R2, 2026-11-20) rebuilding a lost extractor near the base (RebuildUnsafe): the rings by distance from the start and how
+-- long an enemy that shoots ground, known in the point's own zone, holds the rebuild back
+local kRebuild = { home = 60, homeTicks = 100, near = 200, nearTicks = 300 }
+-- (2026-11-04, the early army) THE PROS' CURVE. The scoreboard against 1v1 pro replays (procurve.py, the army-stats
+-- sampler): our army 0 at minute 5 against the pros' ~800 mass and M28's 174, and 0-675 at minute 10 against the
+-- pros' 4,230 and M28's 4,025 - the window where M28 took the last free mass points and began its raids - while our
+-- extractors and income stood ahead (160-209%, 122-237%). In Seton's duels we had 1 land factory until minute 4 with
+-- the mass bar full (pros: 6 factories at minute 5), every factory making engineers (the army's floor began at minute 5).
+-- So, in parallel with the opening's economy (the extractors-first rules unchanged):
+-- - factories: from minute kEarly.from, 1 + kEarly.factoryRate a minute (6-7 at minute 5), within the income's cap
+--   (one per ~6 mass a second) and the opening's energy rule;
+-- - the army kept: from minute kEarly.from on the pros' curve, kEarly.army = {minute, mass} points (x the personality's
+--   armyMatch / 0.8), so that while it is short most land factories make units (map control, phase 6).
+local kEarly = { from = 1.5, factoryRate = 1.2, army = { { 2, 0 }, { 5, 800 }, { 10, 4000 } }, piling = 0.3 }
+local function EarlyArmy(minutes)
+    local pts = kEarly.army
+    if minutes <= pts[1][1] then return 0 end
+    for i = 2, table.getn(pts) do
+        local a, b = pts[i - 1], pts[i]
+        if minutes <= b[1] then return a[2] + (b[2] - a[2]) * (minutes - a[1]) / (b[1] - a[1]) end
+    end
+    return pts[table.getn(pts)][2]
+end
 -- (2026-11-04, item 1: the mass sinks) the T1 land factories' upgrade to support factories once an HQ stands: from:
 -- minutes; income: mass a second per extra upgrade at once (1 + ...); share: at most this share of the land factories
 -- upgrading at once; stored: the mass bar share from which they go while the army is short
@@ -200,14 +224,40 @@ AIBrain = Class(StandardBrain) {
         local R = self.Remaster
         local list = {}
         local info = Remastered.AIMapInfo()
+        -- (2026-11-10, Chris's rule of 2026-11-04, design goal 31: "with allies present, the AI does not build in its
+        -- allies' bases". An ally's base: the zones within kAllyBase of land travel of its start that are nearer to its
+        -- start than to ours. Their mass points are the ally's: left out of our list, so no engineer of ours is sent
+        -- there. With no ally the list is as before.)
+        local allyStarts = {}
+        for i, b in ipairs(ArmyBrains) do
+            if i ~= R.army and IsAlly(R.army, i) and not ArmyIsCivilian(i) then
+                local ax, az = b:GetArmyStartPos()
+                local zone = Remastered.AIZoneAt(ax, az)
+                if zone > 0 then table.insert(allyStarts, zone) end
+            end
+        end
+        local left = 0
         for z = 1, info.zones do
             local d = R.startZone > 0 and Remastered.AIZoneDistance(R.startZone, z, 'land') or -1
+            local allied = false
+            for _, az in ipairs(allyStarts) do
+                local da = Remastered.AIZoneDistance(az, z, 'land')
+                if da >= 0 and da <= kAllyBase and da < d then allied = true end
+            end
             if d >= 0 then
                 local zone = Remastered.AIZone(z)
                 for i, p in ipairs(zone.massPoints) do
-                    table.insert(list, { x = p[1], z = p[2], zone = z, i = i, dist = d })
+                    if allied then
+                        left = left + 1
+                    else
+                        table.insert(list, { x = p[1], z = p[2], zone = z, i = i, dist = d })
+                    end
                 end
             end
+        end
+        if allyStarts[1] then
+            LOG(string.format('aimex %d %d allies: %d mass points in %d allies\' bases are left to them', R.army, R.tick or 0,
+                left, table.getn(allyStarts)))
         end
         table.sort(list, function(a, b)
             if a.dist ~= b.dist then return a.dist < b.dist end
@@ -295,12 +345,45 @@ AIBrain = Class(StandardBrain) {
             local dx, dz = p.x - q[1], p.z - q[3]
             local d = dx * dx + dz * dz
             local t = (not bestD or d < bestD) and claims[p.key]
-            if (not bestD or d < bestD) and not self:Unsafe(p.zone) and not (t and R.tick - t < kClaimTicks) and
+            if (not bestD or d < bestD) and not self:RebuildUnsafe(p) and not (t and R.tick - t < kClaimTicks) and
                 self:CanBuildStructureAt(bp, Pos(p.x, p.z)) then
                 best, bestD = p, d
             end
         end
         return best
+    end,
+
+    -- (R2, 2026-11-20, helper aieco's probe of the base's 16 M28 games: from minute 10, 70% of the samples of free mass
+    -- points in our home ring (<= 60 of the start) and near ring (60-200) were Unsafe - an enemy seen within
+    -- kEngineerAvoid in the zone or a land neighbour - so a lost T1 extractor (36 mass, back in about 20 s) stayed
+    -- unbuilt for the whole raid. For REBUILDING a point where an extractor of ours stood (R.mexHad), home and near:
+    -- unsafe only while an enemy that shoots ground was known in that same zone within kRebuild.homeTicks /
+    -- kRebuild.nearTicks (R.groundSeen, operations.lua); neighbours do not count. Other points, the far ring and the
+    -- enemy's side: Unsafe as before.)
+    RebuildUnsafe = function(self, p)
+        local R = self.Remaster
+        if not (R.mexHad and R.mexHad[string.format('%.0f:%.0f', p.x, p.z)]) then return self:Unsafe(p.zone) end
+        local dx, dz = p.x - R.startX, p.z - R.startZ
+        local d = math.sqrt(dx * dx + dz * dz)
+        if not R.rebuildEnemyStarts then  -- (the enemies' starts, once: the near ring is our side of the map only)
+            R.rebuildEnemyStarts = {}
+            for i, b in ipairs(ArmyBrains) do
+                if i ~= R.army and IsEnemy(R.army, i) and not ArmyIsCivilian(i) then
+                    local ax, az = b:GetArmyStartPos()
+                    table.insert(R.rebuildEnemyStarts, { ax, az })
+                end
+            end
+        end
+        local nearer = true
+        for _, e in ipairs(R.rebuildEnemyStarts) do
+            if math.sqrt((p.x - e[1]) * (p.x - e[1]) + (p.z - e[2]) * (p.z - e[2])) < d then nearer = false end
+        end
+        local hold
+        if d <= kRebuild.home then hold = kRebuild.homeTicks
+        elseif d <= kRebuild.near and nearer then hold = kRebuild.nearTicks
+        else return self:Unsafe(p.zone) end
+        local t = R.groundSeen and R.groundSeen[p.zone]
+        return t ~= nil and R.tick - t < hold
     end,
 
     -- A zone an engineer should not walk into (phase 7): the enemy is known there now, or was seen there or in a land
@@ -839,6 +922,23 @@ AIBrain = Class(StandardBrain) {
         -- back in 18 s), so in the opening an engineer takes the nearest free mass point within kOpeningMexRange before
         -- power and factories, while energy is not empty. The opening probe: our extractors were 3 at minute 3 and 8 at
         -- minute 5 (M28 7 and 15) while power, factories and the air factory came first.
+        -- (2026-11-04, the early army's second form) MASS PILING BUILDS THE FLOOR'S FACTORIES FIRST. ea1 asked for 6
+        -- land factories at minute 5 and got 3: the commander was at its own extractors and power, the engineers took
+        -- the opening's extractors first, and a factory in the opening waited for energy - the mass bar stood full at
+        -- minute 7 with 4 factories. Now in the opening, with kEarly.piling of the mass bar and fewer land factories than
+        -- the floor, a builder builds one before the opening's extractors - the commander first, as its job is given
+        -- before the engineers' (energy allowing at 10% stored); one a step.
+        if ctx.minutes < kOpening and ctx.minutes >= kEarly.from and self:GetEconomyStoredRatio('MASS') >= kEarly.piling and
+            self:GetEconomyStoredRatio('ENERGY') >= 0.1 and not ctx.factoryPushed then
+            local want = math.min(kMaxFactories, 1 + math.floor(self:GetEconomyIncome('MASS') * 10 / 6))
+            local floor = math.min(want, 1 + math.floor(kEarly.factoryRate * ctx.minutes))
+            local landBp = ctx.landFactories < floor and self:LandFactoryBp(u, ctx)
+            if landBp and self:BuildAt(u, landBp, 8) then
+                ctx.landFactories = ctx.landFactories + 1
+                ctx.factoryPushed = true
+                return
+            end
+        end
         if not isCommander and ctx.minutes < kOpening and self:GetEconomyStoredRatio('ENERGY') >= 0.2 then
             local m = self:NextMassPoint(u)
             if m then
@@ -924,6 +1024,10 @@ AIBrain = Class(StandardBrain) {
         -- at minute 10 to our 9-10; the cap stays the income's)
         local floorFactories = ctx.minutes >= 3 and math.min(wantFactories, 1 + math.floor(ctx.minutes / 1.5) +
             math.floor(math.max(0, ctx.minutes - kOpening) / kFactoryEvery)) or 1
+        -- (2026-11-04, the early army: from minute kEarly.from at the pros' pace, kEarly above)
+        if ctx.minutes >= kEarly.from then
+            floorFactories = math.max(floorFactories, math.min(wantFactories, 1 + math.floor(kEarly.factoryRate * ctx.minutes)))
+        end
         -- (phase 8: in the opening a new factory waits for a sound energy economy: a factory draws energy as it
         -- builds and as it works, and the second one had started the stall)
         local energyOk = ctx.minutes >= kOpening or not ctx.energyShort
@@ -1443,8 +1547,13 @@ AIBrain = Class(StandardBrain) {
             end
         end
         -- upgrades in progress, extractors first (what idle builders assist)
+        R.mexHad = R.mexHad or {}  -- (R2: the points where a finished extractor of ours has stood, RebuildUnsafe)
         for kind, cat in ipairs({ categories.MASSEXTRACTION, categories.FACTORY }) do
             for _, u in ipairs(self:GetListOfUnits(cat * categories.STRUCTURE, false)) do
+                if kind == 1 and not u.Dead and u:GetFractionComplete() >= 1 then
+                    local q = u:GetPosition()
+                    R.mexHad[string.format('%.0f:%.0f', q[1], q[3])] = true
+                end
                 if not u.Dead and u:IsUnitState('Upgrading') then
                     table.insert(ctx.upgrading, u)
                     if kind == 2 and EntityCategoryContains(categories.AIR, u) then ctx.airUpgrading = true end
@@ -1556,8 +1665,11 @@ AIBrain = Class(StandardBrain) {
         local incomeSec = math.min(kArmyIncomeMax, kArmyIncomeRate * math.max(0, ctx.minutes - kOpening)) * K.armyMatch / 0.8
         local armyWanted = math.max(K.armyMatch * R.enemyGroundPeak,
             ctx.minutes >= kArmyFrom and K.armyPerMinute * (ctx.minutes - kArmyFrom + 1) or 0,
+            EarlyArmy(ctx.minutes) * K.armyMatch / 0.8,  -- (2026-11-04, the early army: the pros' curve, kEarly)
             incomeSec * (R.massAvg or 0))
         local armyShort = (R.armyMass or 0) < armyWanted
+        -- (ea2: the operations hold new attacks and pushes while the army is under the pros' curve)
+        R.earlyWanted = ctx.minutes < kEarly.army[table.getn(kEarly.army)][1] and EarlyArmy(ctx.minutes) * K.armyMatch / 0.8 or 0
         if armyShort ~= (R.armyShort or false) and R.tick - (R.armyShortLogged or -10000) >= 600 then
             LOG(string.format('aiarmy %d %d %s army %.0f wanted %.0f (enemy ground %.0f) engineers %d floor %d cap %d',
                 R.army, R.tick, armyShort and 'short' or 'enough', R.armyMass or 0, armyWanted, R.enemyGroundPeak,

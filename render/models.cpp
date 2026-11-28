@@ -19,9 +19,11 @@
 #include "bp_reader.h"
 #include "effect_files.h"
 #include "core/vfs.h"
+#include "sim/effect_aliases.h"
 #include "hitch_log.h"  // [hitches]
 #include "machinery.h"  // [machinery]
 #include "unit_wear.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -63,6 +65,76 @@ void ReadScmBones(const std::string& file, std::vector<ModelBone>* bones) {
       b.position = position;
     }
   }
+}
+
+// [restinverse] (the engine track's reading, 2026-11-20; Chris's tests of 13 and 18 November: Total Mayhem's Totem and Rhyolite
+// drove lying on their side) The original skins a vertex with ITS FILE'S inverse rest matrix of the vertex's bone (the 16
+// floats at the bone's start, a row vector times the matrix), then the bone's pose. ReadScmBones composes the rest pose from
+// the bones' positions and rotations, and the skinning here takes that pose's inverse: the same thing in every file whose
+// two say the same, which is every stock unit's. Some mods' files do not: those two tanks are stored Z-up with an identity
+// root rotation and a root inverse of a quarter turn about x, so by the composed rest they lie as stored and by the file's
+// inverse they stand. So: where a bone's stored inverse, followed by its composed rest, is not the identity (by more than a
+// thousandth of a model unit over ten units), every vertex on that bone is moved through the two (place, normal, tangent and
+// binormal), in a copy of the file. After that the composed rest is right for it, and everything read from the vertices
+// (the bounds, the bones' boxes, the hit shape, the ray scene) stands with it. Bones that agree are not touched: a file
+// that agrees with itself is used as it is, byte for byte. Returns the file to read: `file`, or `stood` when it was made.
+const std::string& StandScm(const std::string& file, std::string* stood) {
+  if (file.size() < 48 || file.compare(0, 4, "MODL") != 0) return file;
+  int32_t h[11];
+  std::memcpy(h, file.data() + 4, sizeof h);
+  const int64_t boneOffset = h[1], total = h[10], vertexOffset = h[3], vertexCount = h[5];
+  if (boneOffset < 48 || total <= 0 || total > 256 || boneOffset + total * 108 > static_cast<int64_t>(file.size()) || vertexOffset < 0 ||
+      vertexCount <= 0 || vertexOffset + vertexCount * 68 > static_cast<int64_t>(file.size()))
+    return file;
+  std::vector<ModelBone> rest;
+  ReadScmBones(file, &rest);
+  if (rest.size() != static_cast<size_t>(total)) return file;
+  // each bone's map: a stored place times the file's inverse (into the bone's own frame), then the composed rest (out again)
+  struct Map {
+    float m[16];
+    bool off = false;
+  };
+  std::vector<Map> maps(static_cast<size_t>(total));
+  const auto into = [](const float* m, Vec3 v, bool place) {  // (a row vector times the matrix; a direction without its last row)
+    return Vec3{v.x * m[0] + v.y * m[4] + v.z * m[8] + (place ? m[12] : 0), v.x * m[1] + v.y * m[5] + v.z * m[9] + (place ? m[13] : 0),
+                v.x * m[2] + v.y * m[6] + v.z * m[10] + (place ? m[14] : 0)};
+  };
+  int off = 0;
+  float worst = 0;
+  std::string first;
+  for (int64_t i = 0; i < total; ++i) {
+    Map& map = maps[static_cast<size_t>(i)];
+    std::memcpy(map.m, file.data() + boneOffset + i * 108, sizeof map.m);
+    const ModelBone& b = rest[static_cast<size_t>(i)];
+    for (const Vec3 p : {Vec3{0, 0, 0}, Vec3{10, 0, 0}, Vec3{0, 10, 0}, Vec3{0, 0, 10}}) {
+      const Vec3 q = b.position + Rotate(b.rotation, into(map.m, p, true));
+      if (!(Length(q - p) <= 1e-3f)) map.off = true;  // (a matrix of no numbers is off too)
+      worst = std::max(worst, Length(q - p));
+    }
+    if (map.off && off++ == 0) first = b.name;
+  }
+  if (off == 0) return file;
+  *stood = file;
+  int64_t moved = 0;
+  for (int64_t i = 0; i < vertexCount; ++i) {
+    char* v = stood->data() + vertexOffset + i * 68;
+    const size_t bone = static_cast<uint8_t>(v[64]);
+    if (bone >= maps.size() || !maps[bone].off) continue;
+    const ModelBone& b = rest[bone];
+    float f[12];  // (the place, the normal, the tangent, the binormal)
+    std::memcpy(f, v, sizeof f);
+    for (int k = 0; k < 4; ++k) {
+      const Vec3 own = into(maps[bone].m, Vec3{f[k * 3], f[k * 3 + 1], f[k * 3 + 2]}, k == 0);
+      const Vec3 out = k == 0 ? b.position + Rotate(b.rotation, own) : Rotate(b.rotation, own);
+      f[k * 3] = out.x, f[k * 3 + 1] = out.y, f[k * 3 + 2] = out.z;
+    }
+    std::memcpy(v, f, sizeof f);
+    ++moved;
+  }
+  printf("render: a mesh's stored inverse rest disagrees with its bones' composed rest on %d of %d bones (the first: %s): %lld of its %lld "
+         "vertices taken through the file's inverse, as the original skins them (off by up to %.3f)\n", off, static_cast<int>(total), first.c_str(),
+         static_cast<long long>(moved), static_cast<long long>(vertexCount), worst);
+  return *stood;
 }
 
 // [machinery] A remastered factory's parts (machinery.h): its finest level's own bones that the skeleton has not (by name)
@@ -249,21 +321,29 @@ struct ScmAhead {
 namespace {
 
 // `ahead` ([spikes]): the buffers prepared into it, not made (on any thread; Build finishes them, TakeScm)
-bool LoadScm(gfx::Device* device, const std::string& file, const std::vector<ModelBone>& skeleton, ModelLod* lod, Vec3* boundsMin,
+bool LoadScm(gfx::Device* device, const std::string& given, const std::vector<ModelBone>& skeleton, ModelLod* lod, Vec3* boundsMin,
              Vec3* boundsMax, std::string* error, std::vector<Model::BoneBox>* boneBoxes = nullptr,
              std::shared_ptr<const HitShape>* hitShape = nullptr, int64_t hitShapeMost = 0, bool trees = false,
-             std::vector<Vec3>* paintSpots = nullptr, ScmAhead* ahead = nullptr, float* deckHeight = nullptr) {
+             std::vector<Vec3>* paintSpots = nullptr, ScmAhead* ahead = nullptr, float* deckHeight = nullptr, bool fileInverse = true) {
   auto fail = [&](const char* what) {
     *error = what;
     return false;
   };
+  // [restinverse] (a file whose stored inverse rest and composed rest disagree: read as the original skins it. Not a
+  // remastered mesh, `fileInverse` false: those are made for this renderer, which has always gone by the composed rest,
+  // and their makers checked them so; some of them carry a stored inverse that is off on a few bones.)
+  std::string stood;
+  const std::string& file = fileInverse ? StandScm(given, &stood) : given;
   if (file.size() < 48 || file.compare(0, 4, "MODL") != 0) return fail("not an .scm file");
   int32_t h[11];
   std::memcpy(h, file.data() + 4, sizeof h);
   const int64_t vertexOffset = h[3], vertexCount = h[5], indexOffset = h[6], indexCount = h[7];
   // version 6 is this project's extension for models of more than 65,535 vertices: version 5 with
   // indices of 32 bits (render/REQUESTS.md, item 4)
-  if (h[0] != 5 && h[0] != 6) return fail("unsupported .scm version");
+  // [scm7] version 7: one mod's file is stamped so (of 400 mod models looked at, 2026-11-27): version 5's layout to the
+  // byte (68 bytes a vertex, indices of 16 bits), with the header's second vertex stream in use (4 bytes a vertex after
+  // the indices, which nothing here reads). Read as version 5; before, the unit was not drawn at all.
+  if (h[0] != 5 && h[0] != 6 && h[0] != 7) return fail("unsupported .scm version");
   const int64_t indexBytes = h[0] == 6 ? 4 : 2;
   if (vertexCount <= 0 || indexCount <= 0 || vertexOffset < 0 || indexOffset < 0 ||
       vertexOffset + vertexCount * static_cast<int64_t>(sizeof(ScmVertex)) > static_cast<int64_t>(file.size()) ||
@@ -308,6 +388,22 @@ bool LoadScm(gfx::Device* device, const std::string& file, const std::vector<Mod
       bone = static_cast<char>(to[static_cast<uint8_t>(bone)]);
     }
     vertices = renumbered.data();
+  } else if (!skeleton.empty() && skeleton.size() < 256) {
+    // (the bytes go to the card as they are, and its shader adds them to the unit's first row unchecked: a vertex that
+    // names a bone past the skeleton's last - a damaged or hand-edited file - would take another unit's bones. Such
+    // vertices are put on the first bone.)
+    const size_t at = offsetof(ScmVertex, bones);
+    bool past = false;
+    for (int64_t i = 0; i < vertexCount && !past; ++i)
+      past = static_cast<uint8_t>(vertices[static_cast<size_t>(i) * sizeof(ScmVertex) + at]) >= skeleton.size();
+    if (past) {
+      renumbered.assign(vertices, static_cast<size_t>(vertexCount) * sizeof(ScmVertex));
+      for (int64_t i = 0; i < vertexCount; ++i) {
+        char& bone = renumbered[static_cast<size_t>(i) * sizeof(ScmVertex) + at];
+        if (static_cast<uint8_t>(bone) >= skeleton.size()) bone = 0;
+      }
+      vertices = renumbered.data();
+    }
   }
   if (boneBoxes) {  // (battle scars, unit_wear.h: which bone's part of the model a hit lies on)
     boneBoxes->assign(std::max<size_t>(skeleton.size(), 1), Model::BoneBox{});
@@ -543,7 +639,8 @@ const Model* ModelCache::DebrisChunks(const std::string& blueprintId, const std:
   ModelLod lod;
   lod.serial = NextLodSerial();
   std::string error;
-  if (m->bones.empty() || !LoadScm(device_, *file, m->bones, &lod, &m->boundsMin, &m->boundsMax, &error, &m->boneBoxes)) {
+  if (m->bones.empty() || !LoadScm(device_, *file, m->bones, &lod, &m->boundsMin, &m->boundsMax, &error, &m->boneBoxes, nullptr, 0, false, nullptr,
+                                   nullptr, nullptr, false)) {  // ([restinverse] a remastered unit's: by the composed rest)
     fprintf(stderr, "render: %s: %s\n", meshPath.c_str(), m->bones.empty() ? "no bones (one a chunk is needed)" : error.c_str());
     return nullptr;
   }
@@ -610,7 +707,8 @@ const Model* ModelCache::DebrisHull(const std::string& blueprintId, const std::s
   ModelLod lod;
   lod.serial = NextLodSerial();
   std::string error;
-  if (!LoadScm(device_, *file, m->bones, &lod, &m->boundsMin, &m->boundsMax, &error, &m->boneBoxes)) {
+  if (!LoadScm(device_, *file, m->bones, &lod, &m->boundsMin, &m->boundsMax, &error, &m->boneBoxes, nullptr, 0, false, nullptr, nullptr, nullptr,
+               false)) {  // ([restinverse] a remastered unit's: by the composed rest)
     fprintf(stderr, "render: %s: %s\n", meshPath.c_str(), error.c_str());
     return nullptr;
   }
@@ -975,6 +1073,26 @@ std::string ModelCache::ShotEffectByUnit(const std::string& blueprintPath, const
   return there->second ? file : std::string();
 }
 
+std::string ModelCache::EmitterByUnit(const std::string& effect, const std::string& unit) {  // [unitfx] (models.h)
+  if (unit.empty() || effect.empty()) return std::string();
+  const std::string named = moho::Vfs::Normalize(effect);
+  const size_t slash = named.rfind('/');
+  if (slash == std::string::npos) return std::string();
+  const std::string file = std::string(kRemasteredEffects) + named.substr(0, slash + 1) + "by_unit/" + Lower(unit) + named.substr(slash);
+  auto there = byUnitFiles_.find(file);
+  if (there == byUnitFiles_.end()) {
+    there = byUnitFiles_.emplace(file, vfs_->Exists(file)).first;
+    if (there->second) printf("render: %s played %s's way (by_unit)\n", named.c_str(), Lower(unit).c_str());
+  }
+  if (there->second) return file;
+  // (a remaster alias of a stock emitter, sim/effect_aliases.h: in a game the scripts name the alias, and the same stock
+  // file has several; the unit's version of the STOCK file serves them all where the alias has none of its own, so that
+  // one file in effects/emitters/by_unit/<unit>/ is that unit's fire in a game and on the stand alike)
+  for (const auto& [alias, stock] : moho::EffectAliases())
+    if (alias == named) return EmitterByUnit(stock, unit);
+  return std::string();
+}
+
 const Model* ModelCache::Blueprint(const std::string& blueprintPath, bool original, const std::string& faction, bool effect) {
   std::string path = moho::Vfs::Normalize(blueprintPath);
   // "/units/uel0201/uel0201_unit.bp": the files beside it are named after the blueprint file
@@ -1007,6 +1125,9 @@ const Model* ModelCache::Blueprint(const std::string& blueprintPath, bool origin
         if (of->ok) {
           *m = *of;  // (the same buffers and textures)
           m->scale = scale;
+          // (a level's number stands for the level AND the model's scale wherever a drawn thing is kept by it: its own here,
+          // as FromDisplay gives a model made from another's levels)
+          for (ModelLod& lod : m->lods) lod.serial = NextLodSerial();
         }
       }
     }
@@ -1408,7 +1529,8 @@ void ModelCache::MeshesWork(const MeshJob& job) {
     } else {
       scm->ok = LoadScm(device_, *file, bones, &scm->lod, first ? &scm->boundsMin : nullptr, first ? &scm->boundsMax : nullptr, &scm->error,
                         first ? &scm->boneBoxes : nullptr, shape ? &scm->hitShape : nullptr, most, sways, spots ? &scm->paintSpots : nullptr,
-                        scm.get(), first && unit ? &scm->deckHeight : nullptr);
+                        scm.get(), first && unit ? &scm->deckHeight : nullptr,
+                        s.mesh.compare(0, 9, "/preview/") != 0);  // ([restinverse] not a remastered mesh)
     }
     if (scm->ok && shape && scm->hitShape) shaped = true;
     const bool stop = i == 0 && !scm->ok;  // (Build makes nothing more of a model whose finest level failed)
@@ -1668,6 +1790,7 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
       light.direction = light.bone >= 0 ? Rotate(Conjugate(m->bones[static_cast<size_t>(light.bone)].rotation), facing) : facing;
       light.glow = static_cast<float>(entry["Glow"].NumberOr(0.15));
       light.hull = Lower(entry["Kind"].StringOr(std::string())) == "hull";
+      light.head = Lower(entry["Kind"].StringOr(std::string())) == "head";  // [headcolour]
       m->lights.push_back(light);
     }
   }
@@ -1675,6 +1798,7 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
   // scroll on the strips at the foot of its texture as the original's do, on every level (they share the texture), and
   // whether its albedo's alpha holds their height there ([treads] the eye looks into the grooves: ModelLod::treadDepth)
   bool ownTreadsScroll = false, ownTreadsHeight = false;
+  float ownTreadsPace = 1;  // [treadpace]
   if (previewed && stem.empty()) {
     const std::string treads = preview + file + "_treads.bp";
     auto text = vfs_->Exists(treads) ? vfs_->ReadFile(treads) : std::nullopt;
@@ -1682,6 +1806,7 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
     if (text && !ReadBlueprintFile(*text, &t)) fprintf(stderr, "render: %s: cannot be read\n", treads.c_str());
     ownTreadsScroll = t["Scrolling"].kind == BpValue::Bool && t["Scrolling"].boolean;
     ownTreadsHeight = ownTreadsScroll && t["Height"].kind == BpValue::Bool && t["Height"].boolean;
+    if (ownTreadsScroll) ownTreadsPace = static_cast<float>(t["Pace"].NumberOr(1));  // [treadpace]
   }
   // [wingtips] its own contrails besides its blueprint's (its folder's <file>_contrails.bp: Model::contrailBones)
   if (previewed && stem.empty()) {
@@ -1732,6 +1857,7 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
     lod.cutoff = s.cutoff;
     lod.scrolling = previewed ? ownTreadsScroll : s.scrolling;
     if (lod.scrolling) m->scrolls = true;
+    if (lod.scrolling && ownTreadsScroll) m->treadPace = ownTreadsPace;  // [treadpace]
     lod.shaderName = s.shader;
     // (the first game's names, which many blueprints still carry, mean today's techniques: the
     // original program's own table, docs/engine-answers.md, render 17; no name at all is "Unit")
@@ -1862,7 +1988,8 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
       there = mesh.has_value();
       loaded = mesh && LoadScm(device_, *mesh, m->bones, &lod, first ? &m->boundsMin : nullptr, first ? &m->boundsMax : nullptr, &error,
                                first ? &m->boneBoxes : nullptr, shape, most, sways, unit && first ? &m->paintSpots : nullptr, nullptr,
-                               unit && first ? &m->deckHeight : nullptr);  // ([hull sit] a unit's deck)
+                               unit && first ? &m->deckHeight : nullptr,  // ([hull sit] a unit's deck)
+                               s.mesh.compare(0, 9, "/preview/") != 0);  // ([restinverse] not a remastered mesh)
     }
     if (!loaded) {
       // a missing coarser level is common: the finer ones then stand in

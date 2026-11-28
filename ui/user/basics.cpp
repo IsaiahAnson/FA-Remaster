@@ -34,6 +34,10 @@ extern char** environ;
 #endif
 
 namespace moho::ui {
+
+extern const char kBuildCommit[];  // (build_ui.py: the commit the program was built from, and its date)
+extern const char kBuildDate[];
+
 namespace {
 
 // CurrentTime() / GetSystemTimeSeconds(): the seconds of the host's clock (real time in a window, fixed frame
@@ -388,7 +392,9 @@ int l_RestartSession(lua_State*) {
 }  // namespace
 
 bool ExitRequested() { return g_exitRequested; }
+void RequestExit() { g_exitRequested = true; }
 void RequestSessionRestart() { g_sessionRequest = 2; }
+void RequestSessionWatch() { g_sessionRequest = 3; }
 int TakeSessionRequest() {
   int request = g_sessionRequest;
   g_sessionRequest = 0;
@@ -441,7 +447,61 @@ void RegisterBasicBindings(lua_State* L) {
     lua_pushboolean(S, loading && loading() ? 1 : 0);
     return 1;
   });
+  // moho64ui_Build() -> { commit = "1a2b3c4d", date = "2026-11-27" }: the build that runs (build_ui.py's stamp: the
+  // commit it was built from and that commit's date; date "" where git gave none). Ours, for the main menu's line
+  // "build of ..." (ui/data/lua/whatsnew.lua).
+  lua_register(L, "moho64ui_Build", [](lua_State* S) -> int {
+    lua_newtable(S);
+    lua_pushstring(S, "commit");
+    lua_pushstring(S, kBuildCommit);
+    lua_rawset(S, -3);
+    lua_pushstring(S, "date");
+    // (MOHO64UI_BUILD_DATE=<date>: another date said, for the stored pictures of the main menu, whose line names it)
+    static const char* const said = std::getenv("MOHO64UI_BUILD_DATE");
+    lua_pushstring(S, said && *said ? said : kBuildDate);
+    lua_rawset(S, -3);
+    return 1;
+  });
+  // moho64ui_LoadStep() -> which step of a load is running, 1 to 5 (UserState::Config::loadStep), 0 while none loads:
+  // ours, for the loading screen's line (ui/data/hook/lua/ui/game/gamemain.lua).
+  lua_register(L, "moho64ui_LoadStep", [](lua_State* S) -> int {
+    const auto& step = UserState::From(S)->config().loadStep;
+    lua_pushnumber(S, step ? step() : 0);
+    return 1;
+  });
   SetGlobal(L, "GpgNetSend", kNothing);
+  // moho64ui_MenuFlight() -> the main menu's flight as it stands (the host's own function for tests, app/menu_flight.h:
+  // {state, map, tick, moment, loops, endTick, paused, fallbackReason, mode, ...}); nil without one.
+  lua_register(L, "moho64ui_MenuFlight", [](lua_State* S) -> int {
+    const auto& info = UserState::From(S)->config().menuFlightInfo;
+    if (!info) return 0;
+    info(S);
+    return 1;
+  });
+  // moho64ui_RecoverDevice([mode]) -> true, or false and the reason (the host's own function for tests; ours, the
+  // original has none): the program's recovery of a lost graphics device (app/game_session.h, ServeDevice; the
+  // renderer's request 71 B) run at the next frame boundary. `mode` "check" (or none): though the device is not lost;
+  // "lose": the program's own device really lost first (only in a run with --shader-cache), the next frame drawn
+  // notices and the boundary after it recovers; "fail": a recovery that finds no device played through, at whose
+  // end the program closes. What happened: moho64ui_DeviceState().recoveries and .last.
+  lua_register(L, "moho64ui_RecoverDevice", [](lua_State* S) -> int {
+    const auto& recover = UserState::From(S)->config().recoverDevice;
+    if (!recover) return 0;
+    std::string why;
+    const bool asked = recover(luaL_optstring(S, 1, "check"), &why);
+    lua_pushboolean(S, asked);
+    if (asked) return 1;
+    lua_pushstring(S, why.c_str());
+    return 2;
+  });
+  // moho64ui_DeviceState() -> how the pictures and their device stand (GameSession::PushDeviceState names the
+  // fields); nil without a host that has them.
+  lua_register(L, "moho64ui_DeviceState", [](lua_State* S) -> int {
+    const auto& state = UserState::From(S)->config().deviceState;
+    if (!state) return 0;
+    state(S);
+    return 1;
+  });
   // GetAntiAliasingOptions(): the anti-aliasing sample counts the graphics card offers (the game's
   // Fidelity Presets take the last as Ultra's, the middle one as High's). Here the renderer's:
   // 2 and 4 samples (its scene draws with 1, 2 or 4).

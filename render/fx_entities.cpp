@@ -13,6 +13,7 @@
 #include "core/vfs.h"
 #include "models.h"
 #include "script/script_state.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 
@@ -38,11 +39,11 @@ int Watch(lua_State* L) {
 void StandWatchdog(lua_State* L, lua_Debug*) {
   if (++gStandSteps < 500) return;
   gStandSteps = 0;
-  std::fprintf(stderr, "render: fx stand: a script ran on for half a billion steps without waiting; stopped at:\n");
+  fprintf(stderr, "render: fx stand: a script ran on for half a billion steps without waiting; stopped at:\n");
   lua_Debug ar;
   for (int level = 0; level < 12 && lua_getstack(L, level, &ar); ++level) {
     lua_getinfo(L, "Sln", &ar);
-    std::fprintf(stderr, "  %s:%d %s\n", ar.short_src, ar.currentline, ar.name ? ar.name : "");
+    fprintf(stderr, "  %s:%d %s\n", ar.short_src, ar.currentline, ar.name ? ar.name : "");
   }
   luaL_error(L, "fx stand: a script ran on without waiting");
 }
@@ -76,9 +77,11 @@ if not __fxVectorMeta then
   VMeta.__index = function(v, k)
     if k == 'x' then return rawget(v, 1) elseif k == 'y' then return rawget(v, 2) elseif k == 'z' then return rawget(v, 3) end
   end
-  VMeta.__newindex = function(v, k, x)
-    if k == 'x' then rawset(v, 1, x) elseif k == 'y' then rawset(v, 2, x) elseif k == 'z' then rawset(v, 3, x) else rawset(v, k, x) end
-  end
+  -- [vecfield] a write to a field a vector does not hold raw (v.x = n, v.foo = n, v[4] = n) does nothing, as in the
+  -- game: there the vector's __newindex is a C function, and the game's patched table write calls a __newindex only
+  -- when it is a Lua function. v[1] = n writes, and v.x reads. (It honoured the write here: a script that writes a
+  -- field moved something on the stand that the game leaves where it is.)
+  VMeta.__newindex = function(v, k, x) end
 end
 function Vector(x, y, z) return setmetatable({x or 0, y or 0, z or 0}, VMeta) end
 VMeta.__add = VMeta.__add or function(a, b) return Vector(a[1] + b[1], a[2] + b[2], a[3] + b[3]) end
@@ -266,10 +269,25 @@ for _, name in ipairs({'SetCollision', 'SetCollideSurface', 'SetCollideEntity', 
                 'StayUnderwater', 'PassData', 'PassDamageData', 'SetNewTarget', 'SetNewTargetGround', 'ChangeMaxZigZag',
                 'ChangeZigZagFrequency', 'SetVizToAllies', 'SetVizToEnemies', 'SetVizToNeutrals',
                 'AttachTo', 'AttachBoneTo', 'DetachFrom', 'SetBoneVisibility', 'SetDamage', 'CreateChildProjectile',
-                'DetachAll', 'SetLocalAngularVelocity'}) do
+                'DetachAll', 'SetLocalAngularVelocity',
+                'ShakeCamera'}) do  -- (ShakeCamera: the Seraphim strategic nuke's controller calls it; without it its thread stopped there)
   methods[name] = quiet
 end
 __fxNullShell = Class(methods)
+-- [burst] a shell's child (CreateChildProjectile: the fragments of a shell that bursts): made where the shell is,
+-- flying its way until its script says otherwise, a weapon's shot as its parent is (it meets the ground and its own
+-- OnImpact runs), fired by the unit that fired the parent. (It did nothing and gave back the shell itself: the
+-- script then set the SHELL's speed, and no fragment was ever seen.)
+methods.CreateChildProjectile = function(self, bp)
+  local vx, vy, vz = __fxVelocityOf(self.__id)
+  local unit = rawget(self, '__launcher')
+  local child = __fxCreate(bp, self, 0, 0, 0, vx or 0, vy or 0, vz or 0, nil, unit and {0, 0, 0, false} or nil)
+  if unit then
+    rawset(child, '__launcher', unit)
+    rawset(child, 'Launcher', unit)
+  end
+  return child
+end
 __fxProjectileMethods = methods
 local trails = {}
 for k, v in pairs(methods) do trails[k] = v end
@@ -320,7 +338,8 @@ function __fxCreate(bp, parent, ox, oy, oz, dx, dy, dz, bone, shot)
                    physics.MaxSpeed or 0, display.Mesh ~= nil, bone, meshName, display.MeshBlueprint or '',
                    physics.UseGravity ~= false, physics.CollideSurface ~= false, physics.DestroyOnWater == true,
                    true, physics.TrackTarget == true, physics.TurnRate or 0, physics.Acceleration or 0,
-                   shot[1] or 0, shot[2] or 0, shot[3] or 0, shot[4] and true or false)
+                   shot[1] or 0, shot[2] or 0, shot[3] or 0, shot[4] and true or false,
+                   physics.DetonateBelowHeight or 0)  -- [burst]
   else
     id = __fxSpawn(bp, Id(parent), ox or 0, oy or 0, oz or 0, dx or 0, dy or 0, dz or 0, dx ~= nil, speed,
                    physics.Lifetime or (__fxPhysics and 15 or 0), physics.VelocityAlign ~= false, spin, display.UniformScale or 1,
@@ -1038,6 +1057,7 @@ struct Ent {
   // a weapon's shot: it flies as the engine's projectiles do (gravity, thrust along its nose, homing on its
   // target at its turn rate, degrees a second), not as the effect entities above
   bool shot = false, track = false, hasTarget = false;
+  float detonateBelow = 0;  // [burst] its blueprint's Physics.DetonateBelowHeight: it bursts that high over the ground (0: not)
   float turnRate = 0;
   Vec3 target, tickFrom;  // (tickFrom: where it was at the last tick)
   // a weapon's collision beam (CollisionBeamEntity): from the muzzle bone of its unit along the bone's way,
@@ -1301,7 +1321,19 @@ struct FxEntities::Impl {
   float Surface(float x, float z) const { return water ? std::max(Ground(x, z), waterLevel) : Ground(x, z); }
   // A uniform number 0..1 from the stand's own seed, one run of them for each side (the fall's tumble).
   float Uniform(int side) {
-    uint32_t& s = sideSeeds.emplace(side, seed).first->second;
+    // ([fxstand] a side's run starts from the seed STIRRED, not from the seed itself: this generator's first numbers after
+    // a small seed are tiny (seed 1: 0.0000225), and the first normal draw made of them is four sigma out. So the FIRST
+    // shot of every play of a weapon with FiringRandomness left its barrel that far off: the Cybran T2 artillery's first
+    // shell 12 degrees low, into the ground 8 to 13 units ahead of the gun, in every film (visuals, 2026-11-21). The same
+    // stir for every side, so the two sides of a side by side still scatter alike.)
+    auto stirred = [](uint32_t v) {
+      uint64_t z = static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ull;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+      z ^= z >> 31;
+      return static_cast<uint32_t>(z % 2147483646ull) + 1;  // (1 .. 2147483646: what the generator takes)
+    };
+    uint32_t& s = sideSeeds.emplace(side, stirred(seed)).first->second;
     s = static_cast<uint32_t>((static_cast<uint64_t>(s) * 48271u) % 2147483647u);
     return static_cast<float>(s) / 2147483647.0f;
   }
@@ -1670,7 +1702,11 @@ struct FxEntities::Impl {
     if (half >= 3.1405928f) delta = WrapPi(target - now);
     else delta = center + std::clamp(WrapPi(target - center), -half, half) - now;
     now = WrapPi(now + (std::fabs(delta) > slew ? std::copysign(slew, delta) : delta));
-    return std::fabs(WrapPi(now - target)) > w.tolerance ? 1 : 0;
+    // ([fxstand] a weapon with FiringTolerance 0 - the Cybran mobile heavy artillery - never came on target here: its
+    // turret settles on the angle to the last digit but one, and "more than nought off" stayed true for ever, so it
+    // never fired in the stand (visuals, 2026-11-20). The engine's own turret reaches exact nought by the original's
+    // arithmetic, digit for digit; the stand's is its own, so it allows a hair: a hundred-thousandth of a radian)
+    return std::fabs(WrapPi(now - target)) > std::max(w.tolerance, 1e-5f) ? 1 : 0;
   }
   bool Track(Ent& e, Manip& c, const Weap& w, Vec3 goal, bool raw) {
     int bits = 0;
@@ -1905,6 +1941,7 @@ int SpawnEntity(lua_State* L) {
     e.acceleration = Num(L, 26);
     e.target = {Num(L, 27), Num(L, 28), Num(L, 29)};
     e.hasTarget = lua_toboolean(L, 30) != 0;
+    e.detonateBelow = Num(L, 31);  // [burst]
     e.tickFrom = e.position;
     e.shotBlueprint = bp;
   }
@@ -3299,6 +3336,18 @@ void FxEntities::Advance(double now) {
         const float ground = m.Ground(e.position.x, e.position.z);
         const bool overWater = m.water && ground < m.waterLevel;
         const char* with = nullptr;
+        // [burst] a shot that bursts over the ground (its blueprint's DetonateBelowHeight: the Lobo's shell and its
+        // like): on its way down, once it is lower than that over the ground or the water, an impact on nothing,
+        // 'Air', as the engine's (where its way since the last tick crossed that height, no less than a tenth of
+        // the way). It keeps its speed for the call: the script takes its fragments' way from it.
+        if (e.shot && e.detonateBelow > 0 && e.position.y < e.tickFrom.y &&
+            e.position.y - std::max(ground, overWater ? m.waterLevel : ground) < e.detonateBelow) {
+          const float f = std::clamp((e.detonateBelow + ground - e.tickFrom.y) / (e.position.y - e.tickFrom.y), 0.1f, 1.0f);
+          e.position = Lerp(e.tickFrom, e.position, f);
+          e.hit = true;
+          hits.emplace_back(e.id, "Air");
+          continue;
+        }
         if (overWater && i < before.size() && before[i] > m.waterLevel && e.position.y <= m.waterLevel) with = "Water";
         else if (e.position.y <= ground) with = "Terrain";
         if (!with) continue;
@@ -3347,6 +3396,12 @@ void FxEntities::Advance(double now) {
           lua_pop(L, 2);
         }
         impact(*e, h.second);
+        if (std::string(h.second) == "Air")  // [burst] (it stays where it burst, should its script leave it; found again: the call made more)
+          if (Ent* burst = m.Find(h.first)) {
+            burst->velocity = {};
+            burst->ballistic = {};
+            burst->acceleration = 0;
+          }
       }
     }
     // the driven units move on along their loops: each tick to its place on the loop, telling the

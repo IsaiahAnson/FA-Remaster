@@ -117,6 +117,23 @@ class SimFrames {
   // about; not the blueprints' looks (TakeLooks gives none: the world was given them as the session was prepared).
   void AdoptArmies(SimFrames& from);
 
+  // (shell curve) Between two beats a shell was drawn on along the speed it had at the first, and set to its true place
+  // at the next: one that turns (a homing missile) or is pushed jumped sideways ten times a second, its trail with it;
+  // a beam stood where the beat had it while its unit moved on. So FrameAt draws a shell that both beats know on the
+  // curve through both places with both speeds (a straight line where the speeds do not fit the way, as a script's
+  // move), turns it from the one beat's direction to the other's, moves a beam's ends with it, and turns and sizes the
+  // scripts' entities as it moved them. false: as it was (a test's "before").
+  bool shellBlend = true;
+  // [shellstart] A shell new in a beat is drawn over that beat from where it was made (its muzzle: its place less the
+  // step the simulation moved it in the beat that made it) to where the next beat has it. False: from its first place
+  // on, one step out of the muzzle, as before.
+  bool shellStart = true;
+  // (far step) A unit that was teleported or set elsewhere by a script (Warp) was drawn flying there for a beat, and
+  // what goes by its drawn place with it. A unit farther than this from where it was a beat before (world units for
+  // each beat between the two; the fastest aircraft do about 3) is not drawn on the way: it stands as before for the
+  // first half of the beat and at its new place for the second (BlendUnits' farStep). 0: as it was.
+  float farStep = 10;
+
  private:
   struct Beat_ {
     uint32_t tick = 0;
@@ -131,6 +148,11 @@ class SimFrames {
 
   mutable std::mutex mutex_;
   std::deque<Beat_> beats_;            // the newest few
+  // (shell curve) for the pair of beats FrameAt was last asked about: each of the first's projectiles' place in the
+  // next's list (-1: not there). Made once per pair, not per frame; FrameAt checks the id at each use.
+  std::vector<int32_t> shellNext_;
+  uint32_t shellPair_[2] = {~0u, ~0u};
+  size_t shellPairCount_ = 0;
   std::vector<std::string> names_;     // blueprint ids, by FrameUnit::blueprint and FrameProjectile::blueprint
                                        // (0: unknown); only grows
   std::vector<Vec3> armyColors_;
@@ -149,12 +171,12 @@ class SimFrames {
   std::vector<uint8_t> sightWork_, sightEver_;
   int sightEverOf_ = 0;
   bool sightNew_ = false, sightWasOn_ = false;
-  uint32_t sightBeat_ = 0;
   std::vector<FrameEffectEvent> effectEvents_;  // not yet taken
   std::vector<FramePropEvent> propEvents_;      // not yet taken
   std::vector<FrameGroundChange> groundChanges_;  // not yet taken
   size_t groundSeen_ = 0;  // how many of the map's height changes have been read (the simulation's thread only)
   std::unordered_map<uint32_t, size_t> propWaiting_;  // a prop's change among them: its place in the list
+  size_t propSuperseded_ = 0;                   // [propqueue] how many of them a newer change took the place of
   FrameCombat combat_;                                 // not yet taken
   bool combatKept_[3] = {false, false, false};         // the simulation's collectHits, collectImpacts, collectHealth
   std::unordered_map<uint32_t, size_t> healthWaiting_;  // an entity's place in combat_.health

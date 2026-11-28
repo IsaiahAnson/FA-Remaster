@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/crash.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "core/trace.h"
@@ -19,7 +20,8 @@ extern void (*lua_gpg_resume_error_hook)(lua_State* L, int status);
 namespace moho {
 namespace {
 
-const char kSchedKey = 0;
+// The registry key of the state's scheduler: a fixed string (an address key hashes differently each run, ASLR).
+const char* const kSchedKey = "moho64.scheduler";
 // traceback captured when a coroutine fails; one per OS thread, since the sim's and the interface's schedulers
 // may run on different threads (an interface host may tick the sim on a worker)
 thread_local std::string g_threadError;
@@ -117,8 +119,7 @@ ThreadScheduler::~ThreadScheduler() {
 }
 
 ThreadScheduler* ThreadScheduler::From(lua_State* L) {
-  lua_pushlightuserdata(L, const_cast<char*>(&kSchedKey));
-  lua_rawget(L, LUA_REGISTRYINDEX);
+  lua_gpg_rawgetstr(L, LUA_REGISTRYINDEX, kSchedKey);
   auto* s = static_cast<ThreadScheduler*>(lua_touserdata(L, -1));
   lua_pop(L, 1);
   return s;
@@ -246,6 +247,7 @@ void ThreadScheduler::WaitCurrentOn(int ref, void** box) {
   current_->waitBox = box;
   current_->waitEpoch = ObjectRebinds();
   current_->waitSeq = ++waitCount_;
+  current_->woken = false;
   if (!current_->inWaiters) {
     current_->inWaiters = true;
     waiters_.push_back(current_);
@@ -319,7 +321,10 @@ void ThreadScheduler::Step(Thread& t) {
   const TracyCZoneCtx zone = ___tracy_emit_zone_begin(static_cast<const ___tracy_source_location_data*>(t.traceZone),
                                                       t.traceZone != nullptr);
 #endif
+  void* const crashLuaPrev = g_crashPlace.lua;  // (a crash inside lists this thread's Lua frames: core/crash.h)
+  g_crashPlace.lua = t.co;
   int rc = lua_resume(t.co, nargs);
+  g_crashPlace.lua = crashLuaPrev;
 #if defined(TRACY_ENABLE)
   ___tracy_emit_zone_end(zone);
 #endif
@@ -361,12 +366,15 @@ void ThreadScheduler::Step(Thread& t) {
   // yield(0) / WaitTicks(0): the task runs again at once, in the same dispatch. The count is an integer: a
   // fraction below 1 is 0 too (seen: FAF's Projectile.RetargetThread does WaitTicks(0.5) and the original has
   // already set the new lifetime in the Lua pass in which that thread first runs)
-  if (static_cast<int>(n) <= 0) {
+  // (a number outside the int range, WaitTicks(math.huge), is undefined to cast: it waits as long as an int can;
+  // a NaN counts as 0)
+  const int ticks = n != n ? 0 : n >= 2147483647.0 ? 2147483647 : n <= -2147483648.0 ? -2147483647 - 1 : static_cast<int>(n);
+  if (ticks <= 0) {
     t.wakeTick = tick_;
     t.again = true;
     return;
   }
-  int wait = static_cast<int>(n) - 1;
+  int wait = ticks - 1;
   if (wait < 1) wait = 1;
   t.wakeTick = tick_ + static_cast<uint32_t>(wait);
 }
@@ -390,7 +398,7 @@ void ThreadScheduler::WakeSignalled() {
         waiters_.pop_back();
         continue;
       }
-      if (!any && !w->dead && w != current_) {
+      if (!any && !w->dead && w != current_ && !w->woken) {
         ScriptObject* o = WaitObject(*w);
         any = !(o && o->EventState() == 0);  // = !StillWaiting, without its clean-up
       }
@@ -403,7 +411,7 @@ void ThreadScheduler::WakeSignalled() {
     const bool atLast = it == last;
     const auto next = std::next(it);
     Thread& t = *it;
-    if (!t.dead && t.waitRef != LUA_NOREF && &t != current_ && !StillWaiting(t) && !atLast)
+    if (!t.dead && t.waitRef != LUA_NOREF && !t.woken && &t != current_ && !StillWaiting(t) && !atLast)
       threads_.splice(threads_.end(), threads_, it);
     if (atLast) break;
     it = next;
@@ -421,21 +429,39 @@ void ThreadScheduler::WakeSignalled() {
 // same beat and draw at 4703; ours ran them in the other order, so they drew each other's numbers. The probe
 // (mp3_rand) shows the original's dish that draws at 4765 drawing again at 4827 (no WaitTicks(11)); ours' dish of
 // 4765 had waited and drew at 4837, and the random stream went apart at 4827.
+// The woken thread is NOT done with its wait: its CWaitForTask is still its top task (Execute 0x4ca660 returned 0),
+// and the thread's tick 0x4091f0 runs it again when the thread's turn comes: 0x406e20 tests event+4 afresh, and
+// while it is 0 suspends the thread again and hangs a new node on the event. So a thread whose event was signalled
+// and then un-signalled before its turn (EventSetSignaled with 0 only writes event+4, 0x406e17) goes on waiting.
+// Seen: weapons range cybair, ura0104's EMPCannon (RackSalvoChargeTime 1, RackRecoilDistance 0.2) fires its last
+// charged shot at 195 after landing. FAF's IdleState.Main does WaitFor(recoil slider) (WaitForAndDestroyManips);
+// the slider reaches its goal in the unit's step (signal, 0x647488); at 196 PlayRackRecoilReturn, forked before,
+// runs first and SetGoal(0, 0, 0) un-signals it (0x6475ac); the original's slider then slides back over three
+// beats (the aim pitch changes at 198, 199, 200 with the muzzle's place), ours was destroyed at 196.
 void ThreadScheduler::Signal(const ScriptObject* o) {
   if (!o || waiters_.empty()) return;
   std::vector<Thread*> hit;
   for (Thread* w : waiters_) {
-    if (w->dead || w == current_ || w->waitRef == LUA_NOREF) continue;
+    // (a woken thread has no node on the event until its turn hangs a new one: a second signal does not move it)
+    if (w->dead || w == current_ || w->waitRef == LUA_NOREF || w->woken) continue;
     const ScriptObject* p = WaitObject(*w);
     if (p == o) hit.push_back(w);
   }
   if (hit.empty()) return;
   std::sort(hit.begin(), hit.end(), [](const Thread* a, const Thread* b) { return a->waitSeq > b->waitSeq; });
   for (Thread* w : hit) {
-    luaL_unref(L_, LUA_REGISTRYINDEX, w->waitRef);
-    w->waitRef = LUA_NOREF;  // (no longer waiting: WakeSignalled and RunTick leave it where it is now)
+    w->woken = true;  // (WakeSignalled and RunTick leave it where it is now; RunTick tests its event at its turn)
     const auto it = byCo_.find(w->co);  // (a listed thread is in byCo_ under its coroutine, which is its own)
     if (it != byCo_.end()) threads_.splice(threads_.end(), threads_, it->second);
+  }
+}
+
+void ThreadScheduler::KillWaitersOn(const ScriptObject* o) {
+  if (!o) return;
+  for (Thread* w : waiters_) {
+    // (a woken thread is off the event's waiter list already, EventSetSignaled 0x406dfc: it lives on)
+    if (w->dead || w->waitRef == LUA_NOREF || w->woken || w == current_) continue;
+    if (WaitObject(*w) == o) w->dead = true;
   }
 }
 
@@ -448,14 +474,19 @@ void ThreadScheduler::RunTick(uint32_t tick) {
     if (!t.dead && !t.suspended && t.wakeTick <= tick) {
       const bool waited = t.waitRef != LUA_NOREF;
       if (StillWaiting(t)) {
+        if (t.woken) {  // (un-signalled since its wake: it waits again, on a new node, 0x406e2d..0x406ebb)
+          t.woken = false;
+          t.waitSeq = ++waitCount_;
+        }
         t.wakeTick = tick + 1;
-      } else if (waited && std::next(it) != threads_.end()) {
+      } else if (waited && !t.woken && std::next(it) != threads_.end()) {
         // (its event was signalled while this pass runs, by a thread before it: it goes to the pass's end)
         const auto next = std::next(it);
         threads_.splice(threads_.end(), threads_, it);
         it = next;
         continue;
       } else {
+        t.woken = false;
         Step(t);
         for (int n = 0; t.again && !t.dead && !t.suspended && n < 100000; ++n) {
           t.again = false;
@@ -479,7 +510,7 @@ void ThreadScheduler::RunTick(uint32_t tick) {
 }
 
 void RegisterThreadBindings(lua_State* L, ThreadScheduler* sched) {
-  lua_pushlightuserdata(L, const_cast<char*>(&kSchedKey));
+  lua_pushstring(L, kSchedKey);
   lua_pushlightuserdata(L, sched);
   lua_rawset(L, LUA_REGISTRYINDEX);
   lua_register(L, "ForkThread", l_ForkThread);

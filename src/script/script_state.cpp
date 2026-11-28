@@ -16,7 +16,6 @@ extern int (*lua_gpg_rename_hook)(const char* from, const char* to);
 
 namespace moho {
 namespace {
-const char kStateKey = 0;  // address used as a registry key
 
 // Scripts name files the Windows way; reads go through the host mapping. Scripts may not
 // modify files outside the engine's own data folder (none is configured yet), so the
@@ -38,6 +37,15 @@ int ScriptRename(const char* from, const char*) {
   Logf(LogLevel::Debug, "script file rename blocked: %s", from);
   return -1;
 }
+// A Lua error with no pcall around it (a host call into the state outside a protected call) ends the program in
+// luaD_throw right after this; without it the exit said nothing (ui 2026-11-09: a lua_getglobal of a scenario global
+// tripping FAF's unknown-global guard gave exit code 1 and an empty log). Only writes the message; changes nothing
+// in a run that has no such error.
+int ScriptPanic(lua_State* L) {
+  const char* msg = lua_tostring(L, -1);
+  Logf(LogLevel::Error, "unprotected script error (the program ends): %s", msg ? msg : "(error object is not a string)");
+  return 0;
+}
 }  // namespace
 
 ScriptState::ScriptState(Kind kind, Vfs* vfs) : kind_(kind), vfs_(vfs) {
@@ -46,10 +54,12 @@ ScriptState::ScriptState(Kind kind, Vfs* vfs) : kind_(kind), vfs_(vfs) {
     lua_gpg_fopen_hook = ScriptFopen;
     lua_gpg_remove_hook = ScriptRemove;
     lua_gpg_rename_hook = ScriptRename;
+    InstallCrashLuaReader();
     return true;
   }();
   (void)hooked;
   L_ = lua_open();
+  lua_atpanic(L_, ScriptPanic);
   luaopen_base(L_);
   luaopen_table(L_);
   luaopen_io(L_);
@@ -57,7 +67,7 @@ ScriptState::ScriptState(Kind kind, Vfs* vfs) : kind_(kind), vfs_(vfs) {
   luaopen_math(L_);
   luaopen_debug(L_);
   lua_settop(L_, 0);
-  lua_pushlightuserdata(L_, const_cast<char*>(&kStateKey));
+  lua_pushstring(L_, "moho64.state");  // (a fixed string, not &kStateKey: an address key hashes differently each run)
   lua_pushlightuserdata(L_, this);
   lua_rawset(L_, LUA_REGISTRYINDEX);
   lua_setextra(L_, 0, this);
@@ -90,6 +100,16 @@ int ScriptTraceback(lua_State* L) {
 }
 
 void LogScriptError(const std::string& message) { LogWrite(LogLevel::Warning, message); }
+
+bool GetTableProtected(lua_State* L, int idx) {
+  if (lua_gpg_pgettable(L, idx) == 0) return true;
+  LogScriptError(std::string("Error running lua script: ") +
+                 (lua_isstring(L, -1) ? lua_tostring(L, -1) : "(error object is not a string)") +
+                 " (in a table read of the engine's; the value counts as nil)");
+  lua_pop(L, 1);
+  lua_pushnil(L);
+  return false;
+}
 
 void ScriptState::AddExtraHooks(const std::map<std::string, ExtraHook>& hooks) {
   for (const auto& [path, h] : hooks) {

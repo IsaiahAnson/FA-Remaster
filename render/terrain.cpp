@@ -16,6 +16,7 @@
 #include "lighting.h"
 #include "ray_scene.h"
 #include "remasters.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -48,7 +49,7 @@ cbuffer TerrainConstants : register(b1) {
   // deep tracks (deep_tracks.h, TrackFieldConstants): the field's levels, and per layer what kind of ground it is
   float4 tracksLevel[3];
   float4 tracksAtlas[3];
-  float4 tracksInfo;     // x, y: 1 / the atlas's size; z: 1 = deep tracks are read
+  float4 tracksInfo;     // x, y: 1 / the atlas's size; z: 1 = deep tracks are read (2: [churn] their holes dug one into another)
   float4 kindA[10];      // per layer, shares: snow, mud, sand, grass
   float4 kindB[10];      // dirt, hard ground (rock, concrete)
   float4 mudInfo;        // deep tracks' mud (MudInRuts): x 1 = the map's mud is drawn in the ruts; y its repeats per world unit
@@ -283,10 +284,15 @@ float2 DentParallax(float3 world, float2 stepX, float2 stepY, float soft) {
   float3 V = normalize(world - cameraPosition);
   float2 along = V.xz / max(-V.y, 0.3);  // (its way over the ground per unit it goes down)
   float top = 0.3 * k, bottom = -1.0 * k;
+  int steps = 12;
+  // [churn] (DeepTracks::churnedHoles: the holes dug one into another go down to two world units, DeepTracks::kDeepestHole,
+  // and a large shell's lip stands half a unit high: from over the highest lip to under the deepest hole, in steps as
+  // fine as before. Added up, as before, a large hole's bottom below one unit was cut off flat here.)
+  if (tracksInfo.z > 1.5) top = 0.55 * k, bottom = -2.1 * k, steps = 24;
   float lastY = top, lastGap = top - TrackTap(lv, xz - along * top).z * k, y = top, gap = lastGap;
-  [loop] for (int s = 1; s <= 12 && gap > 0; ++s) {
+  [loop] for (int s = 1; s <= steps && gap > 0; ++s) {
     lastY = y, lastGap = gap;
-    y = lerp(top, bottom, s / 12.0);
+    y = lerp(top, bottom, s / float(steps));
     gap = y - TrackTap(lv, xz - along * y).z * k;
   }
   if (gap > 0) return xz - along * y;
@@ -610,6 +616,7 @@ void MudLayer(float2 xz, float2 stepX, float2 stepY, float3 base, float m, inout
     albedo *= 1 - 0.45 * p;
     roughness = lerp(roughness, 0.05, p);
     creases = lerp(creases, 1, p);
+    groundStill = p;  // [puddlesun] (lighting.h: the sun's highlight on it as on a puddle)
   }
 }
 #endif
@@ -1078,6 +1085,7 @@ float4 Ground(VOut i) {
       float3 m = materialMaps.SampleGrad(samplerAniso, float3(LXZ * albedoTile[n].x, n), stepX * albedoTile[n].x, stepY * albedoTile[n].x).rgb; \
       mask = saturate((m.b + mask * 1.35 - 1) / 0.35); \
       raw = saturate((m.b + raw * 1.35 - 1) / 0.35); \
+      if (groundLook.z > 0.5) raw = mask;  /* [layernormals] (below) */ \
       MORE_RICH(n, m, mask) \
       matter = lerp(matter, float3(m.r, m.g, 1), mask); \
     } else { \
@@ -1117,6 +1125,17 @@ float4 Ground(VOut i) {
   float4 upper = ALBEDO(9);
   albedo.rgb = lerp(albedo.rgb, upper.rgb, upper.a);
 
+  // [layernormals] The layers' small shapes. The original lays a layer's colour by its mask pushed (mask * 2 - 1: a half
+  // and less is none of it) and its normal by the mask's raw value, and so did RICH above for a remastered layer, pushing
+  // each by the layer's height. A map whose masks say "none of this layer" with a half (SETONS_R's: no value in them is
+  // under 128 of 255; the colour's formula wants no less) then has every layer that is NOT there at a raw half: pushed by
+  // its height, that laid the absent layer's normal map at full strength wherever its own height stands over two thirds,
+  // not at all under a third, over whatever does lie there. Grass and sand carried the stones of the rock, scree and
+  // gravel layers above them, and where those layers' heights dip between two stones, a thin line of the real ground's
+  // shapes was left between two patches leaning other ways: black hairline cracks and gashes on smooth grass and sand,
+  // sharp at any distance (the map scan of 2026-11-11: "pen strokes"). A remastered layer's shapes belong to its
+  // material, as its roughness and creases, which were laid by the colour's share all along: so are its normals now
+  // (groundLook.z; RICH sets raw to it). A layer without a third map keeps the original's raw value. 0: as before.
   float4 n = NORMAL(0);
   OVER(n, NORMAL(1), rawLow.x);
   OVER(n, NORMAL(2), rawLow.y);
@@ -1235,6 +1254,16 @@ float4 Ground(VOut i) {
     // [leftover] dry ground matt at grazing light (Terrain::mattGrazing; lighting.h): how low the sun stands over the
     // ground's own slope (its small shapes left out: a grain facing the sun still has it low over the ground round it)
     groundGraze = 1 - smoothstep(0.12, 0.9, dot(base, sunDirection));
+    // [matteye] and how low the eye stands over it. The highlight's formula is the same whichever of the two skims the
+    // ground, and so is what hides it: an eye low over a slope sees only the grains' and clods' tops, as a low light lights
+    // only those. With the light well up over a slope that falls away from the eye (its far side seen from a low camera,
+    // the light ahead) the fade above did nothing, and bare rock of roughness 0.45 gave back up to eight times its colour's
+    // light as a highlight: by day a pale sheen, under the moon, with little else lit, strips of silver on the hills
+    // (the map scan of 2026-11-11: "like snow or metal"). The same fade by the eye's height over the slope, the two
+    // together: what one leaves of the highlight the other takes its share of. From the game's own camera, 45 degrees
+    // and more over level ground, at most a seventh of the highlight goes. groundLook.y 0: by the light alone, as before.
+    [branch] if (groundLook.y > 0.5)
+      groundGraze = 1 - (1 - groundGraze) * smoothstep(0.12, 0.9, dot(base, normalize(cameraPosition - i.world)));
 #endif
     float3 lit = ModernLight(ToLinear(albedo.rgb), 0, roughness, creases, ToLinear(glowing) * 2.5, N, i.world, shadow);
     // the under-water tint is mixed the way the original mixes it (in screen colours, relative to
@@ -1445,6 +1474,7 @@ std::string GroundSource(bool parallax, bool more = false, bool wet = false, boo
          "#define SURFACE_PUDDLES 1.0\n#define SURFACE_TRACKS 1\n" +
          "#define SURFACE_DEEP_TRACKS 1\nstatic float4 deepTrack = 0;\nstatic float4 deepSlope = 0;\nstatic float deepWater = 0;\n" +
          "static float2 deepGloss = 0;\n" +  // [mud ruts] (the mud's roughness and share, MudInRuts)
+         "#define GROUND_STILL 1\nstatic float groundStill = 0;\n" +  // [puddlesun] (the mud's still water, MudLayer; lighting.h)
          "static float4 deepDent = 0;\n" +   // [dents] (the shell holes', DeepTracksOn)
          kViewShaderBlock + RayShaders() + kLightingShaderBlock + kShader;
 }
@@ -2193,6 +2223,21 @@ bool Terrain::Load(const MapData* map, std::string* error) {
     return t ? t : fallback;
   };
   normalMap_ = embedded(map->normalMap, "the map's normal map", textures_->FlatNormal());
+  {  // [terraform] (where the stored normals can follow the game's changes of the ground: terrain.h, normalsFollow)
+    normalBlocks_ = nullptr;
+    normalWidth_ = normalHeight_ = 0;
+    normalDirty_.clear();
+    normalBlocksChanged = 0;
+    normalsSaid_ = false;
+    DdsImage image;
+    if (normalMap_ && normalMap_.id != textures_->FlatNormal().id && ParseDds(map->normalMap, &image, nullptr) && image.format == gfx::Format::BC3 &&
+        image.mips == 1 && image.layers == 1 && image.converted.empty() && image.width % 4 == 0 && image.height % 4 == 0 &&
+        image.dataSize >= static_cast<size_t>(image.width / 4) * static_cast<size_t>(image.height / 4) * 16) {
+      normalBlocks_ = image.data;
+      normalWidth_ = image.width;
+      normalHeight_ = image.height;
+    }
+  }
   maskLow_ = embedded(map->maskLow, "the map's first layer mask", textures_->Black());
   maskHigh_ = embedded(map->maskHigh, "the map's second layer mask", textures_->Black());
   waterMap_ = embedded(map->waterMap, "the map's water map", textures_->Black());
@@ -2370,11 +2415,227 @@ bool Terrain::Select(const View& view, int level, int ix, int iz) {
   return true;
 }
 
-void Terrain::HeightsChanged(int x0, int z0, int x1, int z1) {
+// [terraform] One 4x4 block of a DXT5 normal map as the ground's shaders read it: `a` its alpha (the normal's x), `g` its
+// green (the normal's z), 0..255, sixteen each, rows first.
+namespace {
+void DecodeNormalBlock(const uint8_t* block, float* a, float* g) {
+  // alpha: two stored values and six between them (or four, and 0 and 255), three bits a texel
+  const int a0 = block[0], a1 = block[1];
+  float alphas[8] = {static_cast<float>(a0), static_cast<float>(a1)};
+  if (a0 > a1) {
+    for (int k = 1; k < 7; ++k) alphas[k + 1] = static_cast<float>((7 - k) * a0 + k * a1) / 7.0f;
+  } else {
+    for (int k = 1; k < 5; ++k) alphas[k + 1] = static_cast<float>((5 - k) * a0 + k * a1) / 5.0f;
+    alphas[6] = 0, alphas[7] = 255;
+  }
+  uint64_t bits = 0;
+  for (int k = 0; k < 6; ++k) bits |= static_cast<uint64_t>(block[2 + k]) << (8 * k);
+  for (int p = 0; p < 16; ++p) a[p] = alphas[(bits >> (3 * p)) & 7];
+  // green: six bits in each of the two stored colours, two between them, two bits a texel
+  const int c0 = block[8] | (block[9] << 8), c1 = block[10] | (block[11] << 8);
+  const float g0 = static_cast<float>((c0 >> 5) & 63) * (255.0f / 63.0f), g1 = static_cast<float>((c1 >> 5) & 63) * (255.0f / 63.0f);
+  const float greens[4] = {g0, g1, (2 * g0 + g1) / 3, (g0 + 2 * g1) / 3};
+  const uint32_t picks = static_cast<uint32_t>(block[12]) | (static_cast<uint32_t>(block[13]) << 8) | (static_cast<uint32_t>(block[14]) << 16) |
+                         (static_cast<uint32_t>(block[15]) << 24);
+  for (int p = 0; p < 16; ++p) g[p] = greens[(picks >> (2 * p)) & 3];
+}
+// The other way: the block that holds those sixteen alphas and greens as nearly as DXT5 can (its red and blue 0: nothing
+// reads them). Alpha's two ends are the block's lowest and highest; green's the six-bit steps just outside its lowest and
+// highest (so that a level block, 127.5, comes out a third of a step off, 0.3 degrees, not half a step).
+void EncodeNormalBlock(const float* a, const float* g, uint8_t* block) {
+  float lowA = 255, highA = 0, lowG = 255, highG = 0;
+  for (int p = 0; p < 16; ++p) {
+    lowA = std::min(lowA, a[p]), highA = std::max(highA, a[p]);
+    lowG = std::min(lowG, g[p]), highG = std::max(highG, g[p]);
+  }
+  const int a0 = std::clamp(static_cast<int>(std::lround(highA)), 0, 255), a1 = std::clamp(static_cast<int>(std::lround(lowA)), 0, 255);
+  block[0] = static_cast<uint8_t>(a0);
+  block[1] = static_cast<uint8_t>(a1);
+  uint64_t bits = 0;
+  if (a0 > a1)
+    for (int p = 0; p < 16; ++p) {
+      // (the eight values run from a0 down to a1 in sevenths: step 0 is index 0, step 7 index 1, the others one more)
+      const int step = std::clamp(static_cast<int>(std::lround((static_cast<float>(a0) - a[p]) * 7.0f / static_cast<float>(a0 - a1))), 0, 7);
+      bits |= static_cast<uint64_t>(step == 0 ? 0 : step == 7 ? 1 : step + 1) << (3 * p);
+    }
+  for (int k = 0; k < 6; ++k) block[2 + k] = static_cast<uint8_t>(bits >> (8 * k));
+  const int q0 = std::clamp(static_cast<int>(std::ceil(highG * (63.0f / 255.0f) - 1e-4f)), 0, 63);
+  const int q1 = std::clamp(static_cast<int>(std::floor(lowG * (63.0f / 255.0f) + 1e-4f)), 0, 63);
+  const float g0 = static_cast<float>(q0) * (255.0f / 63.0f), g1 = static_cast<float>(q1) * (255.0f / 63.0f);
+  const float greens[4] = {g0, g1, (2 * g0 + g1) / 3, (g0 + 2 * g1) / 3};
+  uint32_t picks = 0;
+  for (int p = 0; p < 16; ++p) {
+    int best = 0;
+    for (int k = 1; k < 4; ++k)
+      if (std::abs(greens[k] - g[p]) < std::abs(greens[best] - g[p])) best = k;
+    picks |= static_cast<uint32_t>(best) << (2 * p);
+  }
+  const int c0 = q0 << 5, c1 = q1 << 5;
+  block[8] = static_cast<uint8_t>(c0), block[9] = static_cast<uint8_t>(c0 >> 8);
+  block[10] = static_cast<uint8_t>(c1), block[11] = static_cast<uint8_t>(c1 >> 8);
+  for (int k = 0; k < 4; ++k) block[12 + k] = static_cast<uint8_t>(picks >> (8 * k));
+}
+}  // namespace
+
+// [terraform] (terrain.h, normalsFollow) The stored normals over the grid points [x0, x1] x [z0, z1] brought to what the
+// heights are now. What a texel holds depends only on the file's block, the file's heights and the heights now, never on
+// what was written before: the same call after a game was begun again (the heights the file's once more) writes the
+// file's blocks back, and after a lost device (a new texture, the file's; World::Give) writes the changed ones anew.
+void Terrain::NormalsChanged(int x0, int z0, int x1, int z1, const std::vector<uint16_t>& atOpen) {
+  const int w = map_->width, h = map_->height;
+  const size_t row = static_cast<size_t>(w) + 1;
+  if (atOpen.size() != map_->heights.size() || map_->heights.size() < row * (static_cast<size_t>(h) + 1) || w < 2 || h < 2) return;
+  const int blocksX = normalWidth_ / 4, blocksZ = normalHeight_ / 4;
+  const float texelsX = static_cast<float>(normalWidth_) / static_cast<float>(w), texelsZ = static_cast<float>(normalHeight_) / static_cast<float>(h);
+  // the blocks to look at: a point's normal is of its four neighbours' heights, and it fades into the file's over one more
+  // cell, so the texels up to two cells from the points asked about
+  int bx0 = std::clamp(static_cast<int>(std::floor(static_cast<float>(x0 - 2) * texelsX)) / 4, 0, blocksX - 1);
+  int bz0 = std::clamp(static_cast<int>(std::floor(static_cast<float>(z0 - 2) * texelsZ)) / 4, 0, blocksZ - 1);
+  int bx1 = std::clamp(static_cast<int>(std::ceil(static_cast<float>(x1 + 2) * texelsX)) / 4, 0, blocksX - 1);
+  int bz1 = std::clamp(static_cast<int>(std::ceil(static_cast<float>(z1 + 2) * texelsZ)) / 4, 0, blocksZ - 1);
+  // the grid points those blocks' texels are read between (every one of them: a block is written whole)
+  const int px0 = std::clamp(static_cast<int>(std::floor(static_cast<float>(bx0 * 4) / texelsX)), 0, w);
+  const int pz0 = std::clamp(static_cast<int>(std::floor(static_cast<float>(bz0 * 4) / texelsZ)), 0, h);
+  const int px1 = std::clamp(static_cast<int>(std::ceil(static_cast<float>(bx1 * 4 + 4) / texelsX)), 0, w);
+  const int pz1 = std::clamp(static_cast<int>(std::ceil(static_cast<float>(bz1 * 4 + 4) / texelsZ)), 0, h);
+  const int pw = px1 - px0 + 1, ph = pz1 - pz0 + 1;
+  const uint16_t* now = map_->heights.data();
+  const uint16_t* file = atOpen.data();
+  // per point: 1 where its height or one of its four neighbours' is not the file's (its normal is then not the file's)
+  std::vector<uint8_t> moved(static_cast<size_t>(pw) * static_cast<size_t>(ph), 0);
+  bool any = false;
+  int mx0 = px1, mz0 = pz1, mx1 = px0, mz1 = pz0;  // (the box of such points)
+  for (int z = std::max(pz0 - 1, 0); z <= std::min(pz1 + 1, h); ++z) {
+    const uint16_t* a = now + static_cast<size_t>(z) * row;
+    const uint16_t* b = file + static_cast<size_t>(z) * row;
+    const int from = std::max(px0 - 1, 0), to = std::min(px1 + 1, w);
+    if (!std::memcmp(a + from, b + from, static_cast<size_t>(to - from + 1) * sizeof(uint16_t))) continue;
+    for (int x = from; x <= to; ++x) {
+      if (a[x] == b[x]) continue;
+      for (int k = 0; k < 5; ++k) {
+        const int nx = x + (k == 1) - (k == 2), nz = z + (k == 3) - (k == 4);
+        if (nx < px0 || nx > px1 || nz < pz0 || nz > pz1) continue;
+        moved[static_cast<size_t>(nz - pz0) * static_cast<size_t>(pw) + static_cast<size_t>(nx - px0)] = 1;
+        mx0 = std::min(mx0, nx), mx1 = std::max(mx1, nx), mz0 = std::min(mz0, nz), mz1 = std::max(mz1, nz);
+        any = true;
+      }
+    }
+  }
+  if (normalDirty_.empty()) {
+    if (!any) return;  // (nothing was ever changed, and nothing is now)
+    normalDirty_.assign(static_cast<size_t>(blocksX) * static_cast<size_t>(blocksZ), 0);
+  }
+  // (a large rectangle, as a game begun again or a lost device give it, the whole map: only as far as the blocks that are
+  // not the file's and the points that moved reach)
+  {
+    int dx0 = blocksX, dz0 = blocksZ, dx1 = -1, dz1 = -1;
+    for (int bz = bz0; bz <= bz1; ++bz) {
+      const uint8_t* d = normalDirty_.data() + static_cast<size_t>(bz) * static_cast<size_t>(blocksX);
+      const void* first = std::memchr(d + bx0, 1, static_cast<size_t>(bx1 - bx0 + 1));
+      if (!first) continue;
+      int last = bx1;
+      while (!d[last]) --last;
+      dx0 = std::min(dx0, static_cast<int>(static_cast<const uint8_t*>(first) - d)), dx1 = std::max(dx1, last);
+      dz0 = std::min(dz0, bz), dz1 = std::max(dz1, bz);
+    }
+    if (any) {  // (the texels within a cell of the moved points)
+      dx0 = std::min(dx0, static_cast<int>(std::floor(static_cast<float>(std::max(mx0 - 1, 0)) * texelsX)) / 4);
+      dz0 = std::min(dz0, static_cast<int>(std::floor(static_cast<float>(std::max(mz0 - 1, 0)) * texelsZ)) / 4);
+      dx1 = std::max(dx1, static_cast<int>(std::ceil(static_cast<float>(std::min(mx1 + 1, w)) * texelsX)) / 4);
+      dz1 = std::max(dz1, static_cast<int>(std::ceil(static_cast<float>(std::min(mz1 + 1, h)) * texelsZ)) / 4);
+    }
+    bx0 = std::max(bx0, dx0), bz0 = std::max(bz0, dz0), bx1 = std::min(bx1, dx1), bz1 = std::min(bz1, dz1);
+    if (bx0 > bx1 || bz0 > bz1) return;
+  }
+  // a point's normal from the heights as they are now, packed as the texture's alpha and green (the file's own way, measured
+  // against the stock maps' and SETONS_R's normal maps: half the difference of the two neighbours each way, one-sided at the
+  // map's edge)
+  const float scale = map_->heightScale;
+  auto normalAt = [&](int x, int z, float* alpha, float* green) {
+    const int xa = std::max(x - 1, 0), xb = std::min(x + 1, w), za = std::max(z - 1, 0), zb = std::min(z + 1, h);
+    const float gx = (static_cast<float>(now[static_cast<size_t>(z) * row + static_cast<size_t>(xb)]) -
+                      static_cast<float>(now[static_cast<size_t>(z) * row + static_cast<size_t>(xa)])) * scale / static_cast<float>(xb - xa);
+    const float gz = (static_cast<float>(now[static_cast<size_t>(zb) * row + static_cast<size_t>(x)]) -
+                      static_cast<float>(now[static_cast<size_t>(za) * row + static_cast<size_t>(x)])) * scale / static_cast<float>(zb - za);
+    const float length = std::sqrt(gx * gx + gz * gz + 1);
+    *alpha = (-gx / length * 0.5f + 0.5f) * 255.0f;
+    *green = (-gz / length * 0.5f + 0.5f) * 255.0f;
+  };
+  // the blocks, at most 64 x 64 of them at a time (256 texels a side): such a piece goes to the card when one of its
+  // blocks is no longer what the card has
+  constexpr int kPiece = 64;
+  std::vector<uint8_t> out(static_cast<size_t>(kPiece) * kPiece * 16);
+  for (int sz = bz0; sz <= bz1; sz += kPiece)
+    for (int sx = bx0; sx <= bx1; sx += kPiece) {
+      const int ex = std::min(sx + kPiece, bx1 + 1), ez = std::min(sz + kPiece, bz1 + 1);
+      bool send = false;
+      for (int bz = sz; bz < ez; ++bz)
+        for (int bx = sx; bx < ex; ++bx) {
+          const size_t block = static_cast<size_t>(bz) * static_cast<size_t>(blocksX) + static_cast<size_t>(bx);
+          const uint8_t* stored = normalBlocks_ + block * 16;
+          uint8_t* to = out.data() + (static_cast<size_t>(bz - sz) * kPiece + static_cast<size_t>(bx - sx)) * 16;
+          float share[16], da[16], dg[16];
+          bool some = false;
+          if (any)
+            for (int p = 0; p < 16; ++p) {
+              // (a texel's middle among the grid points: the texture spans the map's cells, read between the four round it)
+              const float tx = (static_cast<float>(bx * 4 + (p & 3)) + 0.5f) / texelsX, tz = (static_cast<float>(bz * 4 + (p >> 2)) + 0.5f) / texelsZ;
+              const int ix = std::clamp(static_cast<int>(tx), 0, w - 1), iz = std::clamp(static_cast<int>(tz), 0, h - 1);
+              const float fx = std::clamp(tx - static_cast<float>(ix), 0.0f, 1.0f), fz = std::clamp(tz - static_cast<float>(iz), 0.0f, 1.0f);
+              share[p] = da[p] = dg[p] = 0;
+              for (int k = 0; k < 4; ++k) {
+                const int qx = ix + (k & 1), qz = iz + (k >> 1);
+                if (qx < px0 || qx > px1 || qz < pz0 || qz > pz1) continue;  // (outside what was asked about: not moved)
+                const size_t at = static_cast<size_t>(qz - pz0) * static_cast<size_t>(pw) + static_cast<size_t>(qx - px0);
+                if (!moved[at]) continue;
+                const float weight = ((k & 1) ? fx : 1 - fx) * ((k >> 1) ? fz : 1 - fz);
+                float alpha, green;
+                normalAt(qx, qz, &alpha, &green);
+                share[p] += weight;
+                da[p] += weight * alpha;
+                dg[p] += weight * green;
+              }
+              some = some || share[p] > 0;
+            }
+          if (some) {
+            float a[16], g[16];
+            DecodeNormalBlock(stored, a, g);
+            for (int p = 0; p < 16; ++p) {
+              // (the moved points' normals with their shares, the rest of the texel the file's own)
+              a[p] = a[p] * (1 - share[p]) + da[p];
+              g[p] = g[p] * (1 - share[p]) + dg[p];
+            }
+            EncodeNormalBlock(a, g, to);
+            if (!normalDirty_[block]) ++normalBlocksChanged;
+            normalDirty_[block] = 1;
+            send = true;
+          } else {  // (the file's own; again, where an earlier change had written it)
+            std::memcpy(to, stored, 16);
+            if (normalDirty_[block]) {
+              normalDirty_[block] = 0;
+              --normalBlocksChanged;
+              send = true;
+            }
+          }
+        }
+      if (send) device_->UpdateTexture(normalMap_, sx * 4, sz * 4, (ex - sx) * 4, (ez - sz) * 4, out.data(), kPiece * 16);
+    }
+}
+
+void Terrain::HeightsChanged(int x0, int z0, int x1, int z1, const std::vector<uint16_t>* atOpen) {
   if (!map_ || levels_.empty() || !heightTexture_) return;
   const int w = map_->width, h = map_->height;
   x0 = std::max(x0, 0), z0 = std::max(z0, 0), x1 = std::min(x1, w), z1 = std::min(z1, h);
   if (x0 > x1 || z0 > z1) return;
+  // [terraform] the stored normals there (terrain.h, normalsFollow)
+  if (atOpen && normalsFollow) {
+    if (normalBlocks_) {
+      NormalsChanged(x0, z0, x1, z1, *atOpen);
+    } else if (!normalsSaid_ && normalMap_.id != textures_->FlatNormal().id) {
+      normalsSaid_ = true;
+      printf("render: this map's normal map is not one level of DXT5: the ground the game changes keeps its stored shading\n");
+    }
+  }
   // the height texture's rectangle, from the map's heights as they are now
   device_->UpdateTexture(heightTexture_, x0, z0, x1 - x0 + 1, z1 - z0 + 1,
                          map_->heights.data() + static_cast<size_t>(z0) * static_cast<size_t>(w + 1) + static_cast<size_t>(x0),
@@ -2428,6 +2689,101 @@ void Terrain::HeightsChanged(int x0, int z0, int x1, int z1) {
 // smaller than 3 cm) and a quarter of a world unit (the decals lie on the relief's middle). Half of it for grass (a grass
 // scan's relief is mostly the blades lying over the turf, which this draws as solid ridges, nothing seen under them).
 // Times parallaxDepth.
+// (surround) The layers' pictures bound for another's shader, where the ground's own has them, and their constants (as Draw
+// sets them).
+bool Terrain::BindLayers(LayerTiles* tiles) const {
+  if (!map_ || levels_.empty()) return false;
+  *tiles = LayerTiles{};
+  for (int i = 0; i < 10; ++i) tiles->albedoTile[i][0] = albedoScale_[i] > 0 ? 1.0f / albedoScale_[i] : 0;
+  for (int i = 0; i < 9; ++i) tiles->albedoTile[i][1] = richGround && materials_ && material_[i] ? 1.0f : 0.0f;
+  for (int i = 0; i < 9; ++i) tiles->normalTile[i][0] = normalScale_[i] > 0 ? 1.0f / normalScale_[i] : 0;
+  for (int i = 0; i < 9; ++i) tiles->normalTile[i][1] = normalUp_[i] ? 1.0f : 0.0f;
+  tiles->xp = shaderKind_ == 1 ? 1.0f : 0.0f;
+  tiles->specular = map_->lighting.specular.x;
+  {  // [surgrain] (kinds: snow, mud, sand, grass, dirt, hard)
+    int firstHard = 9;
+    for (int i = 8; i >= 1; --i)
+      if (groundKind_[i][5] >= 0.6f) firstHard = i;
+    for (int i = 0; i < 9; ++i) {
+      const float* k = groundKind_[i];
+      tiles->albedoTile[i][2] = 0.5f * k[5] - 0.12f * (k[1] + k[4]) - 0.04f * k[2];
+      tiles->albedoTile[i][3] = k[5] >= 0.6f ? 1.0f : 0.0f;
+      if (tiles->rimLayer < 0 && i >= 1 && i < firstHard && k[1] + k[4] >= 0.75f) tiles->rimLayer = i;
+    }
+    if (firstHard == 9) tiles->rimLayer = -1;
+  }
+  device_->SetTexture(2, maskLow_);
+  device_->SetTexture(3, maskHigh_);
+  for (int i = 0; i < 10; ++i) device_->SetTexture(6 + i, albedo_[i]);
+  for (int i = 0; i < 9; ++i) device_->SetTexture(16 + i, normal_[i]);
+  if (materials_) device_->SetTexture(25, materials_);
+  return true;
+}
+
+// (surround) The upper layer's mean colour and alpha where each layer shows: from its file and the map's two masks, read
+// on the processor at 256 places across and down (the upper layer is a soft picture over the whole map; the masks'
+// fine shapes even out over a layer's whole area).
+// (surround) [snowsur] The last scene drawing's snow for another's shader: its constants, its normals and its shelter.
+bool Terrain::BindSnow(SnowLook* look, int normalsSlot, int shelterSlot) const {
+  if (!snowLaidNow_ || !shelter_) return false;
+  *look = snowLast_;
+  device_->SetTexture(normalsSlot, wetNormals_ ? wetNormals_ : materials_ ? materials_ : textures_->Black());
+  device_->SetTexture(shelterSlot, shelter_);
+  return true;
+}
+
+std::string Terrain::SnowStatics() {
+  return std::string(kSnowStatics) +
+         "#define SURFACE_DEEP_TRACKS 1\nstatic float4 deepTrack = 0;\nstatic float4 deepSlope = 0;\nstatic float deepWater = 0;\n"
+         "static float2 deepGloss = 0;\nstatic float4 deepDent = 0;\n";
+}
+
+bool Terrain::UpperByLayer(float out[9][4], const std::string* upperFile) const {
+  for (int n = 0; n < 9; ++n) std::fill(out[n], out[n] + 4, 0.0f);
+  if (!map_ || map_->albedo[9].texture.empty()) return false;
+  std::optional<std::string> own;
+  if (!upperFile) own = textures_->ReadFile(map_->albedo[9].texture);  // ([surahead] else the caller's)
+  const std::string* file = upperFile ? upperFile : own ? &*own : nullptr;
+  if (!file) return false;
+  std::string why;
+  DdsImage upper, low, high;
+  std::vector<uint8_t> u, l, h;
+  if (!ParseDds(*file, &upper, &why) || !DecodeRgba(upper, 0, &u)) return false;
+  if (!ParseDds(map_->maskLow, &low, &why) || !DecodeRgba(low, 0, &l)) return false;
+  const bool eight = shaderKind_ == 1 && ParseDds(map_->maskHigh, &high, &why) && DecodeRgba(high, 0, &h);
+  const int across = 256;
+  double sum[9][4] = {}, weight[9] = {}, all[4] = {};
+  auto at = [](const std::vector<uint8_t>& pixels, const DdsImage& image, int i, int j, int across) {
+    const int x = std::min(image.width - 1, (2 * i + 1) * image.width / (2 * across)), y = std::min(image.height - 1, (2 * j + 1) * image.height / (2 * across));
+    return pixels.data() + (static_cast<size_t>(y) * static_cast<size_t>(image.width) + static_cast<size_t>(x)) * 4;
+  };
+  for (int j = 0; j < across; ++j)
+    for (int i = 0; i < across; ++i) {
+      const uint8_t* c = at(u, upper, i, j, across);
+      const uint8_t* a = at(l, low, i, j, across);
+      const uint8_t* b = eight ? at(h, high, i, j, across) : nullptr;
+      // each layer's share: the lower layer, then each stratum laid over what is there by its mask (mask * 2 - 1)
+      double share[9] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+      for (int n = 1; n < 9; ++n) {
+        const uint8_t raw = n <= 4 ? a[n - 1] : b ? b[n - 5] : 0;
+        const double m = std::clamp(raw / 255.0 * 2 - 1, 0.0, 1.0);
+        for (int k = 0; k < n; ++k) share[k] *= 1 - m;
+        share[n] = m;
+      }
+      for (int k = 0; k < 4; ++k) all[k] += c[k] / 255.0;
+      // (by the share's square: where a layer shows most counts most, not the many places it shows a little among others)
+      for (int n = 0; n < 9; ++n) {
+        const double much = share[n] * share[n];
+        weight[n] += much;
+        for (int k = 0; k < 4; ++k) sum[n][k] += much * (c[k] / 255.0);
+      }
+    }
+  const double places = static_cast<double>(across) * across;
+  for (int n = 0; n < 9; ++n)
+    for (int k = 0; k < 4; ++k) out[n][k] = static_cast<float>(weight[n] > 1e-3 * places ? sum[n][k] / weight[n] : all[k] / places);
+  return true;
+}
+
 float Terrain::LayerDepth(int i) const {
   const float perMetre = layerUnitsPerMetre_[i] > 0 ? layerUnitsPerMetre_[i] : albedoScale_[i] / 2.0f;
   return std::min({0.03f * perMetre, 0.02f * albedoScale_[i], 0.25f}) * (1 - 0.5f * groundKind_[i][3]) * parallaxDepth;
@@ -2869,7 +3225,7 @@ void Terrain::Draw(const View& view, bool shadowPass, bool beyondToo) {
   const Level& T = levels_[static_cast<size_t>(top)];
   // the map, and (not into shadow maps) the eight copies of it round it that the ground beyond
   // its edge is made of
-  const int round = beyondReach > 0 && (!shadowPass || beyondToo) ? 1 : 0;
+  const int round = beyondReach > 0 && beyondCopies && (!shadowPass || beyondToo) ? 1 : 0;
   for (tileZ_ = -round; tileZ_ <= round; ++tileZ_)
     for (tileX_ = -round; tileX_ <= round; ++tileX_)
       for (int iz = 0; iz < T.nz; ++iz)
@@ -2887,7 +3243,7 @@ void Terrain::Draw(const View& view, bool shadowPass, bool beyondToo) {
   c.params[0] = 65535.0f * m.heightScale;
   c.params[1] = shaderKind_ == 1 ? 1.0f : 0.0f;
   c.params[2] = shaderKind_ == 2 ? 1.0f : 0.0f;
-  c.params[3] = beyondReach > 0 ? 1.0f : 0.0f;
+  c.params[3] = beyondReach > 0 && beyondCopies ? 1.0f : 0.0f;
   c.specularColor[0] = m.lighting.specular.x;
   c.specularColor[1] = m.lighting.specular.y;
   c.specularColor[2] = m.lighting.specular.z;
@@ -2961,6 +3317,11 @@ void Terrain::Draw(const View& view, bool shadowPass, bool beyondToo) {
     c.snowWind[2] = static_cast<float>(debug);
     c.snowWind[3] = std::clamp(snowHold, 0.0f, 1.0f);  // [snowhold]
     std::copy(snowTune, snowTune + 4, c.snowTune);
+    // [snowsur] (kept for what lays snow as the ground does beside it: BindSnow)
+    std::copy(c.snowInfo, c.snowInfo + 4, snowLast_.info);
+    std::memcpy(snowLast_.slice, c.snowSlice, sizeof snowLast_.slice);
+    std::copy(c.snowWind, c.snowWind + 4, snowLast_.wind);
+    std::copy(c.snowTune, c.snowTune + 4, snowLast_.tune);
   }
 
   for (int k = 0; k <= top && k < 12; ++k) {

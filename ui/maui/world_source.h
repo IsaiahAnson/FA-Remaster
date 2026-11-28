@@ -94,7 +94,7 @@ struct WorldRangeGroup {
   uint32_t color = 0xffffffffu;      // 0xAARRGGBB
   int glow = 0;                      // 0..255, the first byte of the script's colour
   // The outline's thickness at the nearest and the farthest zoom, and a hole's outline's (range_rings.cpp gives
-  // this frame's thickness at both ends, worked out by the original's rule).
+  // the two ends of the original's rule: at a zoom of nothing and at the farthest zoom).
   float outer[2] = {0.04f, 4.0f};
   float inner[2] = {0.04f, 4.0f};
   bool fill = false;  // range_Fill: white at 1/8 over what the group covers inside its lines (RangeFill)
@@ -132,9 +132,9 @@ struct WorldScene {
   std::vector<WorldOrderLeg> orderLegs;
   std::vector<WorldOrderMark> orderMarks;
   WorldOrderSettings orderSettings;
-  // The range rings, and the camera's distances at its nearest and its farthest zoom (the rings'
-  // thickness goes between its two numbers with them; the world view leaves them as they are, its rings
-  // have the same thickness at both ends).
+  // The range rings, and the camera's distances that count as the nearest and the farthest zoom: the rings'
+  // thickness goes between its two numbers with EACH VIEW's own camera distance. The world view gives 0 and the
+  // distance at which the main view's share is the original's (zoom / the farthest zoom): worldview.cpp.
   std::vector<WorldRangeGroup> ranges;
   float zoomNear = 10, zoomFar = 1000;
   std::vector<WorldMeshView> meshes;
@@ -243,8 +243,13 @@ struct WorldViewSpec {
   WorldCamera camera;
   Kind kind = Kind::Main;
   int every = 2;  // (an inset: drawn every that many frames)
+  // [head2] The window (head) the view is shown in: 0 the main one; 1 the original's second head (FAF's multihead.lua
+  // CreateSecondView: a world view of the camera "CameraHead2" on GetFrame(1)), its place in that head's pixels. Given
+  // to the source only while its second window is on (WorldSource::SecondWindowOn; the renderer's answer to ui request
+  // 48); else kept on the interface's side (maui/worldview.cpp GatherViews: moho64ui_Views).
+  int window = 0;
   bool operator==(const WorldViewSpec& o) const {
-    return x == o.x && y == o.y && width == o.width && height == o.height && kind == o.kind && every == o.every &&
+    return x == o.x && y == o.y && width == o.width && height == o.height && kind == o.kind && every == o.every && window == o.window &&
            camera.target[0] == o.camera.target[0] && camera.target[1] == o.camera.target[1] && camera.target[2] == o.camera.target[2] &&
            camera.distance == o.camera.distance && camera.heading == o.camera.heading && camera.pitch == o.camera.pitch &&
            camera.fovY == o.camera.fovY && camera.lodScale == o.camera.lodScale;
@@ -263,6 +268,9 @@ class WorldSource {
     (void)views, (void)windowW, (void)windowH;
     return false;
   }
+  // [head2] Whether the source shows views of window 1 (WorldViewSpec::window) in the second head's window: the
+  // renderer's second window is on (GameSession::UseSecondWindow). Off: the second head's world view has no picture.
+  virtual bool SecondWindowOn() const { return false; }
   // The view at a point of the window (an inset before what it lies over); -1: none. Without views: 0.
   virtual int ViewAt(float x, float y) {
     (void)x, (void)y;
@@ -402,8 +410,23 @@ class WorldSource {
   // renderer's own supersampling), its progress 0..1 (PhotoProgress) and its pixels once it is done (TakeDonePhoto,
   // as Draw gives them). StartPhoto false while one is being made or the photo mode is not open.
   virtual bool StartPhoto(int, int) { return false; }
+  // The same for the console's remaster_photo (ours, Chris 2026-11-13: the photo no longer holds a frame for a
+  // second): a photo begun from the cinematic camera while it is on, else from the game's camera `game`, made over the
+  // next frames and taken with TakeDonePhoto as the photo mode's. `supersample`: how many times larger again the
+  // renderer draws it for smooth edges (0: his own choice, twice where the card's memory allows; 1: not larger).
+  // `settleFrames`: the frames drawn at the photo's size before the one kept (8 as the renderer's own; 2 is enough
+  // for a photo of the size and camera the window has just drawn: his answer to ui request 56).
+  virtual bool StartPhotoFrom(const WorldCamera&, int, int, int supersample = 0, int settleFrames = 8) { return false; }
   virtual float PhotoProgress() const { return 0; }
   virtual bool TakeDonePhoto(std::vector<uint32_t>*, int*, int*) { return false; }
+  // What the photo last taken cost (WorldPicture::LastPhotoNumbers): its frames and the seconds they took (the world's
+  // picture is held meanwhile: the renderer shows the world as it was when the photo began), how many times larger
+  // again it was drawn, its tiles, and the seconds of putting it together (on a thread). For the log's line.
+  struct PhotoCost {
+    int frames = 0, by = 1, columns = 1, rows = 1;
+    double drawSeconds = 0, assembleSeconds = 0;
+  };
+  virtual PhotoCost LastPhotoCost() const { return {}; }
 };
 
 }  // namespace moho::ui

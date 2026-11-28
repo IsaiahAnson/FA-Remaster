@@ -34,7 +34,6 @@ struct FrameUnit {
   float health = 0, maxHealth = 0;
   float fractionComplete = 1;           // below 1 while under construction
   uint32_t layer = 0;                   // 1 land, 2 seabed, 4 sub, 8 water, 0x10 air, 0x20 orbit
-  uint64_t states = 0;                  // the original's unit-state bits
   bool dead = false;
   bool beingBuilt = false;
   // How far its work is (a build, an upgrade, an enhancement), 0..1; 0: none. And whether the
@@ -95,6 +94,11 @@ struct FrameProjectile {
   float position[3] = {0, 0, 0};
   float orientation[4] = {0, 0, 0, 1};
   float velocity[3] = {0, 0, 0};  // world units per second
+  // [shellstart] where this beat's step began, as the engine tells it (ProjectileView::previous): for a shell in its
+  // first beat the place it was made at (its muzzle; a shell a shell threw: where its parent was), later the place of
+  // the beat before. hasPrevious false: not told (a recording): its place less a beat of its speed stands in.
+  float previous[3] = {0, 0, 0};
+  bool hasPrevious = false;
   bool seen = true;               // by the army the picture is for
   // The size its mesh is drawn at, per axis, as the simulation holds it (the engine's
   // ProjectileView::size, docs/engine-answers.md, render 16): the blueprint's UniformScale at
@@ -142,7 +146,9 @@ struct FrameGroundChange {
 // one whose mesh or place changed (a burnt tree, a tree knocked over), one that is gone. A prop of
 // the map is named by its index in the map file's list of props.
 struct FramePropEvent {
-  enum Kind { Create, Change, Destroy } kind = Create;
+  // (Seen [wrecksseen]: no change of the prop itself: more armies have had it in their sight, `seenBy`)
+  // (Pose [wreckpose]: no change of the prop itself: a prop made in an earlier beat is given its pose now)
+  enum Kind { Create, Change, Destroy, Seen, Pose } kind = Create;
   uint32_t tick = 0;  // the beat it was told in
   uint32_t id = 0;
   int mapIndex = -1;  // -1: made after the start
@@ -150,6 +156,22 @@ struct FramePropEvent {
   float position[3] = {0, 0, 0};
   float orientation[4] = {0, 0, 0, 1};
   float scale[3] = {1, 1, 1};  // the engine's scale x draw scale
+  // [wrecksseen] Create, Seen: the armies (bit n: army n, from 0; an ally's sight counts as the army's own) that have had
+  // the prop in their sight since it was made, the whole set as it is now, as the engine keeps it (moho::PropsSeen,
+  // with Sim::collectPropsSeen set before the first beat). All of them where nothing tells it (a map's own prop, any
+  // prop that is not a wreck, a simulation without the switch, a recording): World::wrecksOnceSeen then holds
+  // nothing back.
+  uint32_t seenBy = 0xffffffffu;
+  bool superseded = false;     // [propqueue] (SimFrames' own: a newer change of the prop waits behind it; never handed out)
+  // [wreckpose] Create, Pose: the pose the prop was given (a unit's wreck: the pose its unit died in; the original's
+  // TryCopyPose, moho::CopiedPoses with Sim::collectCopiedPoses set before the first beat). `pose`: the bones away from
+  // rest, in rising order, each against the pose's own place, as a unit's (FrameBone); it never changes afterwards.
+  // `poseOwnPlace` (the original's bCopyWorldTransform): the posed mesh stands at posePosition / poseOrientation (the
+  // unit's when it died), not at the prop's own place. `posed` false: none (the rest pose).
+  bool posed = false, poseOwnPlace = false;
+  float posePosition[3] = {0, 0, 0};
+  float poseOrientation[4] = {0, 0, 0, 1};
+  std::vector<FrameBone> pose;
 };
 
 // A weapon's beam while it is on.
@@ -158,6 +180,8 @@ struct FrameBeam {
   uint32_t army = 0;
   float start[3] = {0, 0, 0};
   float end[3] = {0, 0, 0};
+  // [fogbeam] by the army the picture is for: its firing unit seen now (its unit gone: the place it starts at)
+  bool seen = true;
 };
 
 // What a script did with an effect in one beat: the engine's EffectEvent (src/sim/sim_view.h,
@@ -176,6 +200,11 @@ struct FrameEffectEvent {
   // that has no mesh and so is in no list: the hubs of an adjacency's link)
   bool hasPosition2 = false;
   float position2[3] = {0, 0, 0};
+  // [fxturn] Create on an entity: the turn of the point it is made at (x, y, z, w; the engine's EffectEvent::orientation,
+  // its batch 184): the entity's, with the bone's where one is named, as it was when the place was taken. For a thing that
+  // is in no list of the frame (a helper entity without a mesh): Effects::Apply.
+  bool hasOrientation = false;
+  float orientation[4] = {0, 0, 0, 1};
   bool seen = true;               // Create: the army the picture is for sees that place
   std::vector<float> numbers;
   std::string text, text2;
@@ -183,6 +212,9 @@ struct FrameEffectEvent {
   // Create: whose faction's effects it plays in the remastered look, when the one who made it says so
   // (the effects stand); "": as the thing it is made on or at is (Effects).
   std::string faction;
+  // [devicelost] Given again to a world made anew after the graphics device was lost (Effects::Keep): what it made is
+  // made as it was, but it is no news - a scorch laid again is no explosion (no blast's wave, dust or burn).
+  bool replayed = false;
 };
 
 // What damage, shots' impacts and health changes the simulation had (the engine's HitEvent, ImpactEvent and
@@ -288,7 +320,10 @@ struct Frame {
 // in `b`, or is another unit there (ids are reused), stays as it is in `a`.
 // Bones: a unit keeps `a`'s span and gets, as its next span, `b`'s moved by `nextBoneOffset` (where
 // the caller puts `b`'s bones in the frame's list behind `a`'s); without `b`, its own span again.
+// (far step) `farStep` > 0: a unit that is farther than this from where it was a beat before (world units) was not
+// moved there but set there (a teleport, a script's Warp): it is not drawn on the way between, it stands as in `a`
+// for the first half of the beat and as in `b` for the second, bones and all. 0: every unit is moved, as it was.
 void BlendUnits(const FrameUnit* a, size_t countA, const FrameUnit* b, size_t countB, float t, std::vector<FrameUnit>* out,
-                uint32_t nextBoneOffset = 0);
+                uint32_t nextBoneOffset = 0, float farStep = 0);
 
 }  // namespace render

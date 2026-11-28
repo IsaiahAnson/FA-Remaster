@@ -23,6 +23,7 @@
 #include "under_snow.h"  // [undersnow]
 #include "unit_grime.h"  // [grime]
 #include "unit_wear.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -127,7 +128,8 @@ cbuffer MeshKind : register(b3) {
                 // look's, from the visuals track's textures); y, z, w: a shield's tint (a nuke's shell: how
                 // often its texture repeats, how fast it slides, from what age it fades)
   float4 kind5; // x: 1 = the Cybran's highlight lookup is there; y: 1 = the Seraphim's mirror ramp is there;
-                // w: 1 = the visuals track's lattice for this faction's personal shields is there (shieldPatterns)
+                // w: 1 = the visuals track's lattice for this faction's personal shields is there (shieldPatterns),
+                // [warpin] + 2 = and its sheet for the faction's warp-in (warpPatterns)
   float4 kind6; // x: 1 = its texture's treads scroll (ModelLod::scrolling: the original's anim.w), 2 + d: and its albedo's
                 // alpha holds their height there, d world units deep (ModelLod::treadDepth); y: 1 = no glow in the
                 // frame's alpha (ModelLod::rgbOnly: the original writes its colour alone); z: what sways, a group of
@@ -156,6 +158,9 @@ Texture2D seraphimFalloff : register(t6);
 // personal shields' lattice (the visuals track's, tiling: R the lattice, G drifting patches, B a value per
 // cell), a layer per faction: 0 UEF, 1 Aeon, 2 Cybran, 3 Seraphim
 Texture2DArray shieldPatterns : register(t7);
+// [warpin] a commander's warp-in (the visuals track's sheets, her section 119: tiling both ways, uncoloured; R energy
+// threads that run along v, G soft drifting patches, B a value per thread), a layer per faction as above
+Texture2DArray warpPatterns : register(t16);
 // [stealthlook] the scene as it stood before the see-through pass (World: while a cloaked unit is drawn; else black): a cloaked
 // unit's body bends it
 Texture2D cloakBehind : register(t25);
@@ -320,13 +325,14 @@ VOut VS(VIn i, uint instance : SV_InstanceID) {
   }
   [branch] if (n.bones.y < -0.5) {
     // [machinery] (y -2: a factory whose belt moves, z how far: its vertices on the belt's bone)
-    if (n.bones.y < -1.5 && kind12.z >= 0 && i.bones.x == (uint)(kind12.z + 0.5)) o.belt = n.bones.z;
+    if (n.bones.y < -1.5 && n.bones.y > -2.5 && kind12.z >= 0 && i.bones.x == (uint)(kind12.z + 0.5)) o.belt = n.bones.z;
     // a tank's treads, scrolled as it drives, as the original's ComputeScrolledTexcoord does it: the two
     // strips at the foot of its texture, each by its tread's amount (bones.z, bones.w), across both sets;
     // where the level's mesh says its treads scroll
     float scroll = kind6.x < 0.5 ? 0 : i.uv.y > 0.95 ? n.bones.z : i.uv.y > 0.90 ? n.bones.w : 0;
     o.uv.xz += scroll;
     o.tint = 0;  // (no ghost's tint)
+    if (n.bones.y < -2.5) o.tint.x = -3;  // [fogbuild] (y -3: a remembered building under construction, StillBuild)
   }
   // [bakeddebris] a baked death's chunks (baked_debris.h): their normal map lies on the first texture coordinates as their other
   // textures do; the second's u is their heat mask, handed on in the tint's x as -1 - mask (no other tint lies there), the heat's
@@ -365,6 +371,11 @@ VOut VS(VIn i, uint instance : SV_InstanceID) {
   return o;
 }
 
+// [fogbuild] (build_effects.cpp's kBuildShaderBlock: 1 for a remembered building, its build look's clock still)
+#ifndef BUILD_STILL
+#define BUILD_STILL
+static float buildStill = 0;
+#endif
 // A unit under construction: how much of the finished surface shows at a place of the model
 // (0..1; below 0: nothing is there yet), and the light of the work itself.
 float BuildSolid(int faction, float f, float3 shape, out float3 work) {
@@ -382,7 +393,7 @@ float BuildSolid(int faction, float f, float3 shape, out float3 work) {
     }
     float3 g = abs(frac(shape * 7 + shape.yzx * 7) - 0.5);
     float wire = 1 - smoothstep(0.0, 0.05, min(g.x, min(g.y, g.z)));
-    work = float3(1.0, 0.12, 0.05) * (wire * (1.5 + 0.5 * sin(time * 5 + shape.y * 30)));
+    work = float3(1.0, 0.12, 0.05) * (wire * (1.5 + 0.5 * sin((time * (1 - buildStill)) * 5 + shape.y * 30)));
     return wire > 0.3 ? 0 : -1;
   }
   // the UEF, and whatever else: from the top down, as the game's own box of light sinks round what is
@@ -394,7 +405,7 @@ float BuildSolid(int faction, float f, float3 shape, out float3 work) {
   }
   float3 g = abs(frac(shape * 10) - 0.5);
   float wire = 1 - smoothstep(0.0, 0.07, min(g.x, min(g.y, g.z)));
-  float band = saturate(1 - abs(frac(shape.y * 0.5 - time * 0.25) - 0.5) * 6);
+  float band = saturate(1 - abs(frac(shape.y * 0.5 - (time * (1 - buildStill)) * 0.25) - 0.5) * 6);
   work = float3(0.2, 0.55, 1.0) * (wire * (0.8 + 1.5 * band * band));
   return wire > 0.3 ? 0 : -1;
 }
@@ -599,7 +610,15 @@ float4 Shade(VOut i, bool front) {
   // (a finished unit whose personal shield is up says so with an alpha above 1)
   bool shielded = i.color.a > 1.5;
   // (a hit on its shield this many seconds ago, below 1; i.tint: where it struck on the model at rest)
-  float hitAge = shielded && i.color.a > 3.0005 ? (i.color.a - 3.001) / 0.9 : -1;
+  // ([shieldhit] 5 and a little more in place of 3 and a little more: a shield that shows only its hits, World::
+  // personalShieldsAtRest off - the unit is drawn so only for the second after a hit)
+  // ([warpin] 7 and 0.9 x how far its warp-in is, 0..1 of the six seconds the script keeps the phase mesh on it: a
+  // commander warping in, World::warpInColours - drawn by its faction's warp-in sheet where the visuals track has made
+  // one, kind5.w; without one as a shield at rest, as before)
+  bool warping = i.color.a > 6.5 && kind5.w > 1.5;
+  float warpAge = saturate((i.color.a - 7) / 0.9);
+  bool hitOnly = i.color.a > 4.5 && i.color.a < 6.5;
+  float hitAge = shielded && i.color.a > 3.0005 && i.color.a < 6.5 ? (i.color.a - (hitOnly ? 5.001 : 3.001)) / 0.9 : -1;
   i.color.a = min(i.color.a, 1);
   if (inspect.x > 8.5 && inspect.x < 9.5 && look > 0.5) {
     // a view for checking art: which level of detail each model is drawn at: white the finest,
@@ -923,7 +942,9 @@ float4 Shade(VOut i, bool front) {
   float solid = 1;
   float3 work = 0;
   if (building) {
+    buildStill = i.tint.x < -2.5 ? 1 : 0;  // [fogbuild]
     solid = BuildSolid(faction, i.color.a, i.shape, work);
+    work *= 1 - 0.6 * buildStill;  // ([fogbuild] remembered, not at work: its build light faint)
     clip(solid);
     work *= falling.w > 0 ? falling.w : 1;  // (less to an eye opened for the night)
     // (a lattice's line: its own light and nothing else)
@@ -989,7 +1010,13 @@ float4 Shade(VOut i, bool front) {
         base = lerp(saturate(alloy), tint, teamMask * 0.8);
         metallic = 0.9 * (1 - teamMask * 0.6);
         roughness = clamp(0.85 - sqrt(spec.g) * 0.6, 0.15, 0.85);
-        emission = tint * teamMask * rim * 0.25 + saturate(spec.b - 0.1) * 1.2;
+        // [seraphnight] (its own light, of one strength: right against the day's picture, but in the night's, which is
+        // shown many times brighter, every Seraphim unit blazed: its team colour a flat glowing yellow with a halo, its
+        // pale plates pure white, the unit as bright as by day or brighter while the ground beside it fell to half
+        // (measured 2026-11-27 over all 113: 20 units with over 1,000 pure-white pixels, a radar 21,097). The night's
+        // dimming of glowing things, as the veil, the build light and the game's glowing effects have it)
+        const float ownNight = falling.w > 0 ? falling.w : 1;
+        emission = (tint * teamMask * rim * 0.25 + saturate(spec.b - 0.1) * 1.2) * ownNight;
       } else {
         metallic = saturate(spec.r * 1.2) * 0.7 * (1 - teamMask);
         roughness = lerp(0.75, 0.35, saturate(spec.g * 1.5));
@@ -1054,13 +1081,62 @@ float4 Shade(VOut i, bool front) {
     if (shielded) {  // its personal shield: light of its faction's shield along its outline, breathing slowly
       float3 tint = faction == 1 ? float3(0.35, 1.0, 0.75) : faction == 2 ? float3(1.0, 0.2, 0.12) : faction == 3 ? float3(0.95, 0.85, 0.55) : float3(0.25, 0.5, 1.0);
       float outline = pow(1 - saturate(dot(toCamera, N)), 3);  // (only where the surface turns away from the eye)
-      float3 glow = tint * ((0.03 + 1.1 * outline) * (0.8 + 0.2 * sin(time * 2.2)));
-      [branch] if (kind5.w > 0.5) {
+      // ([pshield2] its rest glow halved, Chris 2026-11-08: "only when hit" - a hit lights it as before)
+      float3 glow = tint * ((0.02 + 0.5 * outline) * (0.8 + 0.2 * sin(time * 2.2)));
+      // [shieldhit] (Chris, 2026-11-09, the Dragonite's: "just needs to be off unless hit") a shield that shows only its
+      // hits: what it shows at rest - the light along its outline, its lattice - is there for the hit alone, twice as
+      // strong at the hit (as strong as it was at rest before 2026-11-08) and gone with the square of the second's
+      // rest, so that the whole shield is seen taking the hit and goes out again; from the hit a ring runs out over the
+      // lattice (below)
+      float atRest = hitOnly ? 2 * (1 - hitAge) * (1 - hitAge) : 1;
+      glow *= atRest;
+      [branch] if (warping) {
+        // [warpin] (Chris, 2026-11-09: "warp-in in faction colours"; the visuals track's section 119, ask 2) a commander
+        // warping in is no shielded unit: its body is energy of its faction's colour that sets. Her sheet in place of the
+        // shields' lattice, painted on the model at rest along the three axes as the lattice is, the sheet two and a half
+        // world units across, its v up the upright faces so that the threads stand: they climb slowly (a third of a unit
+        // a second), each on its own beat (the sheet's blue: one value a thread), their cores near white; the soft
+        // patches drift the other way across them, slower, and where one passes the body shimmers. All over the body
+        // and not only along its outline (a shield lets the paint show; a warp-in is the light itself), a little stronger
+        // in the first second and gone over the last one and a half, where the script's switch back to the unit's own
+        // mesh was a cut.
+        float fade = saturate((1 - warpAge) * 4);  // (the last quarter of the six seconds: 1.5 s)
+        float fresh = 1 + 0.6 * saturate(1 - warpAge * 6);  // (the first second: it has just come through)
+        // (the four colours' light evened part of the way - the Aeon's green and the Seraphim's gold are 1.75 times the
+        // UEF's blue to the eye, the Cybran's red three quarters of it, and what is brighter is whiter in the picture:
+        // each toward a luminance of 0.45 by the power 0.6. The visuals track's question in her 119, ask 4)
+        float3 warpTint = tint * pow(0.45 / dot(tint, float3(0.2126, 0.7152, 0.0722)), 0.6);
+        float3 q = i.rest * (1.0 / 2.5);
+        float3 w = pow(abs(normalize(i.restNormal)), 4);
+        w /= w.x + w.y + w.z;
+        const float layer = faction;
+        float climb = time * (0.33 / 2.5);
+        float2 threadX = float2(q.z, -q.y + climb), threadZ = float2(q.x, -q.y + climb), threadY = float2(q.x, q.z + climb);
+        float3 pat = warpPatterns.Sample(samplerAniso, float3(threadX, layer)).rgb * w.x +
+                     warpPatterns.Sample(samplerAniso, float3(threadY, layer)).rgb * w.y +
+                     warpPatterns.Sample(samplerAniso, float3(threadZ, layer)).rgb * w.z;
+        float2 slide = float2(time * 0.031, -time * 0.047);
+        float patches = warpPatterns.Sample(samplerAniso, float3(q.zy * 0.5 + slide, layer)).g * w.x +
+                        warpPatterns.Sample(samplerAniso, float3(q.xz * 0.5 + slide, layer)).g * w.y +
+                        warpPatterns.Sample(samplerAniso, float3(q.xy * 0.5 + slide, layer)).g * w.z;
+        float beat = 0.65 + 0.35 * sin(time * 3.1 + pat.b * 6.283);
+        float shimmer = saturate(patches * 2 - 0.45);  // (the sheet's mean is 0.46: about half the body in a patch)
+        float threads = pat.r * beat * (0.55 + 0.9 * shimmer);
+        float3 hot = lerp(warpTint, float3(1, 1, 1), 0.45 * saturate(pat.r * pat.r * beat));  // (a thread's core: toward white)
+        glow = warpTint * ((0.05 + 0.9 * outline) * (0.8 + 0.2 * sin(time * 2.2)))  // (the outline: stronger than a shield's)
+             + warpTint * (0.10 + 0.22 * shimmer)                                     // (the body's own light, in patches)
+             + hot * (threads * (1.1 + 1.6 * outline));
+        glow *= fade * fresh;
+        // (and the body under it dark while it is light: the paint comes as the light goes)
+        base *= lerp(1, 0.15, fade);
+      } else [branch] if (fmod(kind5.w, 2) > 0.5) {
         // and its faction's lattice over it, as the bubble's (the visuals track's sheet): painted on the
         // model at rest and seen along the three axes, so it goes with the unit and its bones and shows
         // on every side; faint where the surface faces the eye (the paint must show), stronger toward
         // the outline, a little more where the sheet's patches drift, each cell on its own slow beat
-        float3 q = i.rest * (1.0 / 3.0);  // (the sheet some 3 world units across: about 0.4 a cell)
+        // ([pshield2] Chris, 2026-11-08, the Dragonite's: "only when hit, and a finer mesh" - the sheet 2 units across, its
+        // cells finer, and the lattice at rest faint: a hit lights it as before)
+        float3 q = i.rest * (1.0 / 2.0);  // (the sheet some 2 world units across: about 0.27 a cell)
         float3 w = pow(abs(normalize(i.restNormal)), 4);
         w /= w.x + w.y + w.z;
         const float layer = faction;
@@ -1069,11 +1145,17 @@ float4 Shade(VOut i, bool front) {
                      shieldPatterns.Sample(samplerAniso, float3(q.xy, layer)).rgb * w.z;
         float beat = 0.75 + 0.25 * sin(time * 1.7 + pat.b * 6.283);
         float drift = pat.g * (0.6 + 0.4 * sin(time * 0.9 + pat.b * 6.283));
-        glow += tint * (pat.r * (beat * (0.18 + 1.5 * outline) + drift * 0.36));
+        glow += tint * (pat.r * (beat * (0.05 + 0.6 * outline) + drift * 0.12)) * atRest;  // ([pshield2] was 0.18 + 1.5, 0.36)
         [branch] if (hitAge >= 0) {  // a hit: the cells round it light up and fade, in about a second
           float near = saturate(1 - length(i.rest - i.tint) / 0.9);  // (some two cells round it)
           float fade = 1 - hitAge;
           glow += tint * (near * near * fade * fade * (0.35 + 2.5 * pat.r) * (0.7 + 0.3 * pat.b) * 2.0);
+          // ([shieldhit] the ring: from half a world unit to four and a half round where it struck, within the second,
+          // lighting the lattice's lines as it passes and a little of what is between them)
+          [branch] if (hitOnly) {
+            float ring = saturate(1 - abs(length(i.rest - i.tint) - (0.5 + 4 * hitAge)) / 0.4);
+            glow += tint * (ring * ring * fade * (0.2 + 1.6 * pat.r));
+          }
         }
       }
       emission += glow * (falling.w > 0 ? falling.w : 1);
@@ -1220,6 +1302,8 @@ float4 Shade(VOut i, bool front) {
 
 // a ghost: its shape in one colour, the light and dark of the model kept
 float4 PS(VOut i, bool front : SV_IsFrontFace) : SV_Target {
+  SafeFrame(i.normal, i.tangent, i.binormal, i.world, cameraPosition);  // (lighting.h: a vertex frame of no length)
+  i.restNormal = dot(i.restNormal, i.restNormal) > 1e-12 ? i.restNormal : float3(0, 1, 0);
   [branch] if (kind13.y > 0.5 && i.color.a < 1.5 && dot(i.tint, float3(1, 1, 1)) > 0) {
     // [glitches] a building's see-through ghost (SeeThroughGhost), as the original's UnitPlace: its tint lit by the sun
     // on its shape, mostly see-through (the original's 0.2), so the ground and what stands there show through it and it
@@ -1238,6 +1322,10 @@ float4 PS(VOut i, bool front : SV_IsFrontFace) : SV_Target {
       float rim = pow(1 - facing, 2.5);
       float wave = sin(i.world.y * 7 - time * 2.2 + sin(i.world.x * 1.7 + i.world.z * 1.3 + time * 0.7) * 2.5) * 0.5 + 0.5;
       float shimmer = smoothstep(0.55, 1, wave);
+      // [veilnight] (its own light, of one strength: faint against the day's picture, but in the night's, which is shown
+      // many times brighter, a stealth boat's whole hull glowed pale blue: the night's dimming of glowing effects, as the
+      // particles' and the beams')
+      float veilNight = look > 0.5 && falling.w > 0 ? falling.w : 1;
       [branch] if (i.color.a < 1.3) {
         // the cloaked body: what stands behind it, bent as through clear glass the shape of the unit (more toward its outline,
         // where the light crosses more of it), its colours split a little at the edge, rippled by the shimmer's slow waves;
@@ -1254,14 +1342,21 @@ float4 PS(VOut i, bool front : SV_IsFrontFace) : SV_Target {
                              cloakBehind.SampleLevel(samplerLinearClamp, at, 0).g,
                              cloakBehind.SampleLevel(samplerLinearClamp, at - bend * split, 0).b);
         float back = pow(saturate(dot(-normalize(cameraPosition - i.world), sunDirection)), 4);
-        float3 colour = seen * lerp(float3(1, 1, 1), float3(0.93, 0.97, 1.03), 0.6) + tint * (0.55 * rim * (0.6 + 0.4 * shimmer) + 0.25 * back * rim);
+        float3 colour = seen * lerp(float3(1, 1, 1), float3(0.93, 0.97, 1.03), 0.6) + tint * ((0.55 * rim * (0.6 + 0.4 * shimmer) + 0.25 * back * rim) * veilNight);
         return float4(colour, saturate(0.82 + 0.18 * rim));
       }
-      return float4(tint * (0.4 + 0.9 * rim + 0.4 * shimmer), saturate(0.25 * rim * (0.6 + 0.4 * shimmer) + 0.04 * shimmer));
+      return float4(tint * ((0.4 + 0.9 * rim + 0.4 * shimmer) * veilNight), saturate(0.25 * rim * (0.6 + 0.4 * shimmer) + 0.04 * shimmer));
     }
     // ([ghostfaint] Chris, 2026-11-06: a queued building's ghost "should be more transparent": 0.22 + 0.5 at the edge before)
     // ([ghostfaint] its outline softer: a bright rim on thin edges shimmered from frame to frame, Chris's re-test 2026-11-06)
-    return float4(tint * (sunOn * 0.9 + edge * 0.35), saturate(0.12 + 0.15 * edge));
+    // ([ghostnight] its own light, of one strength: faint by day as asked, but in the night's picture, which is shown many
+    // times brighter, a queued building's ghost stood as a solid bright green block (measured 2026-11-20: by day 1.3
+    // times the grass beside it in the picture, at dusk 4.3, at night 6.5). It is a mark of the interface's, not a thing
+    // that glows, so it is to look the same at every hour: the WHOLE of what the night's picture is brightened by is
+    // taken off it (falling.w is that to the power 0.65, the dimming glowing things get: World's lights.night), where
+    // the veil above keeps a share of its glow)
+    float ghostNight = look > 0.5 && falling.w > 0 ? pow(falling.w, 1 / 0.65) : 1;
+    return float4(tint * ((sunOn * 0.9 + edge * 0.35) * ghostNight), saturate(0.12 + 0.15 * edge));
   }
   // [machinery] a belt's strip of the texture slid along its axis, wrapped within it
   [branch] if (i.belt >= 0) {
@@ -1562,7 +1657,9 @@ bool MeshRenderer::Init(std::string* error) {
   }
   int kept = 0;
   auto keep = [&](gfx::Pipeline p, const gfx::PipelineDesc& d) {
-    bending_[kept++] = {p, d, {}};
+    // (bending_ has as many places as there are calls below: one more call needs one more place)
+    if (kept < static_cast<int>(std::size(bending_))) bending_[kept++] = {p, d, {}};
+    else fprintf(stderr, "render: models: the bent variant of \"%s\" cannot be made (MeshRenderer::bending_ is full)\n", d.name);
     buildVariants_.push_back({p, d, {}});  // (buildfx)
   };
   gfx::PipelineDesc pd;
@@ -1603,9 +1700,7 @@ bool MeshRenderer::Init(std::string* error) {
   pd.cull = gfx::Cull::Back;
   ghost_ = device_->CreatePipeline(pd, error);
   if (!ghost_) return false;
-  pd.cull = gfx::Cull::None;
   pd.alphaWrite = true;
-  pd.cull = gfx::Cull::Back;
   pd.depthWrite = true;
   pd.name = "models, a ball of fire";  // (seen from outside only, and it hides what burns inside it)
   dome_ = device_->CreatePipeline(pd, error);
@@ -1702,9 +1797,25 @@ void MeshRenderer::Begin() {
   markedItems_.clear();  // (hidden outlines)
   marks_ = 0;
   markedSorted_ = false;
+  {  // (level band) the levels the frame drew its keyed models at, for the next frame's choice
+    size_t keyed = 0;
+    for (const Entry& e : entries_) keyed += e.key && (e.levelNow[0] != 255 || e.levelNow[1] != 255);
+    size_t room = 16;
+    while (room < keyed * 2) room *= 2;
+    levelsBefore_.assign(keyed ? room : 0, 0);  // (also with no band: the count of changes)
+    if (!levelsBefore_.empty())
+      for (const Entry& e : entries_) {
+        if (!e.key || (e.levelNow[0] == 255 && e.levelNow[1] == 255)) continue;
+        if (e.levelWas[0] != 255 && e.levelNow[0] != 255 && e.levelWas[0] != e.levelNow[0]) ++levelChanges;
+        size_t slot = LevelSlot(e.key, room);
+        while (levelsBefore_[slot]) slot = (slot + 1) & (room - 1);
+        levelsBefore_[slot] = static_cast<uint64_t>(e.key) << 16 | static_cast<uint64_t>(e.levelNow[0]) << 8 | e.levelNow[1];
+      }
+  }
   entries_.clear();
   culls_.clear();
   groupsListed_.clear();
+  groupsApart_.clear();  // (surround)
   rowsOut_ = nullptr;
   shellHits_.clear();
   wears_.clear();
@@ -1984,8 +2095,9 @@ MeshRenderer::Entry MeshRenderer::MakeEntry(const Model* model, const Mat4& worl
   e.instance.bones[3] = tint ? tint->z : 0;
   if (treads) {  // (marked by y -1, which no tint has; the amounts kept small, the texture repeats)
     e.instance.bones[1] = -1;
-    e.instance.bones[2] = treads[0] - std::floor(treads[0]);
-    e.instance.bones[3] = treads[1] - std::floor(treads[1]);
+    const float left = treads[0] * model->treadPace, right = treads[1] * model->treadPace;  // [treadpace]
+    e.instance.bones[2] = left - std::floor(left);
+    e.instance.bones[3] = right - std::floor(right);
   }
   e.sizeRadius = e.radius;
   for (const ModelLod& lod : model->lods) e.flags |= lod.glass ? kHasGlass : kHasSolid;
@@ -1997,6 +2109,15 @@ void MeshRenderer::Add(const Model* model, const Mat4& world, Vec3 teamColor, fl
   if (!model || !model->ok) return;
   Entry e = MakeEntry(model, world, teamColor, built, tint, treads);
   e.key = key;
+  if (key && model->lods.size() > 1 && !levelsBefore_.empty()) {  // (level band) its levels of the frame before
+    const size_t room = levelsBefore_.size();
+    for (size_t slot = LevelSlot(key, room); levelsBefore_[slot]; slot = (slot + 1) & (room - 1))
+      if (static_cast<uint32_t>(levelsBefore_[slot] >> 16) == key) {
+        e.levelWas[0] = static_cast<uint8_t>(levelsBefore_[slot] >> 8);
+        e.levelWas[1] = static_cast<uint8_t>(levelsBefore_[slot]);
+        break;
+      }
+  }
   e.scenery = addingScenery;
   if (addingScenery) e.flags |= kScenery;
   if (pose && (pose->nowCount || pose->nextCount) && !model->bones.empty()) {
@@ -2045,6 +2166,13 @@ void MeshRenderer::Reach(Vec3 centre, float radius) {  // [bakeddebris]
   entries_.back().radius = radius;
   culls_.back().centre = centre;
   culls_.back().radius = radius;
+}
+
+void MeshRenderer::StillBuild() {
+  if (entries_.empty()) return;
+  Entry& e = entries_.back();
+  if (e.instance.color[3] >= 0.999f || e.instance.bones[1] != 0 || e.instance.bones[2] != 0 || e.instance.bones[3] != 0) return;
+  e.instance.bones[1] = -3;  // (the vertex shader: y -3, its build look still)
 }
 
 void MeshRenderer::SeeThroughGhost() {
@@ -2100,14 +2228,14 @@ void MeshRenderer::Draw(const View& view, gfx::Texture environment, bool shadowP
   const char* outer = CpuTimes::Current();
   CpuTimes::Part("models: tested for each pass");
   items_.clear();
-  const float focal = static_cast<float>(view.height) / (2 * std::tan(view.fovY * 0.5f));
+  const float focal = static_cast<float>(view.height) * view.lodPixels / (2 * std::tan(view.fovY * 0.5f));  // ([uplod]: the window's pixels)
   const float smallest = shadowPass ? shadowMinPixels : minPixels;
   const float wish = trianglesPerPixel * detail * (shadowPass ? shadowDetail : 1.0f) * 0.7854f;  // x pi / 4: a circle's area
   const uint8_t needed = glass ? kHasGlass : kHasSolid;  // (a model with no level of this pass's kind is passed over at once)
   // (the scenery's groups first, then the frame's own list: in pieces, each tested on its own)
   pieces_.clear();
-  auto cut = [&](const Cull* culls, Entry* entries, size_t count) {
-    for (size_t at = 0; at < count; at += kPieceModels) pieces_.push_back({culls + at, entries + at, std::min(kPieceModels, count - at)});
+  auto cut = [&](const Cull* culls, Entry* entries, size_t count, float least, float coarser = 1) {
+    for (size_t at = 0; at < count; at += kPieceModels) pieces_.push_back({culls + at, entries + at, std::min(kPieceModels, count - at), least, coarser});
   };
   // [gpuscenery] a pass the card picked for: of the groups only what the card does not take is tested here
   const int cardPass = cardNow_ && !glass && part != 2 ? CardPassOf(view) : -1;
@@ -2124,15 +2252,24 @@ void MeshRenderer::Draw(const View& view, gfx::Texture environment, bool shadowP
       const float radius = Length(group.hi - group.lo) * 0.5f;
       if (shadowPass && view.CoveredByNearer(centre, radius)) continue;
       if (view.reach > 0 && Length(centre - view.reachFrom) - radius > view.reach) continue;
-      cut(groupCulls.data(), groupEntries.data(), groupCulls.size());
+      cut(groupCulls.data(), groupEntries.data(), groupCulls.size(), smallest);
     }
-  cut(culls_.data(), entries_.data(), culls_.size());
+  // (surround) the groups listed apart: the scene's passes only, by the processor's tests (the card has none of them)
+  // ([surshadow] and the shadow passes where apartShadows says so: a group a nearer map holds whole is passed over)
+  if (part != 2 && (!shadowPass || apartShadows))
+    for (uint32_t g : groupsApart_) {
+      Group& group = groups_[g];
+      if (group.culls.empty() || !view.BoxVisible(group.lo, group.hi)) continue;
+      if (shadowPass && view.CoveredByNearer((group.lo + group.hi) * 0.5f, Length(group.hi - group.lo) * 0.5f)) continue;
+      cut(group.culls.data(), group.entries.data(), group.culls.size(), smallest * std::max(apartPixels, 0.0f), std::max(apartLod, 0.1f));
+    }
+  cut(culls_.data(), entries_.data(), culls_.size(), smallest);
   if (pieceItems_.size() < pieces_.size()) pieceItems_.resize(pieces_.size());
   Jobs::Shared().Run(static_cast<int>(pieces_.size()), [&](int k) {
     const Piece& p = pieces_[static_cast<size_t>(k)];
     std::vector<Item>& out = pieceItems_[static_cast<size_t>(k)];
     out.clear();
-    for (size_t i = 0; i < p.count; ++i) Consider(p.culls[i], p.entries[i], view, shadowPass, glass, part, needed, focal, smallest, wish, &out);
+    for (size_t i = 0; i < p.count; ++i) Consider(p.culls[i], p.entries[i], view, shadowPass, glass, part, needed, focal, p.smallest, wish, &out, p.coarser);
   });
   if (cardPass >= 0) {  // [gpuscenery] the card's lists first (so that, sorted, each level's list comes before the frame's own)
     const std::vector<CardScenery::Draw>& draws = card_->Draws(cardPass);
@@ -2174,7 +2311,7 @@ constexpr float kPrepassPixels = 32;
 
 // Whether a pass draws that model, and at which level: onto items_ if it does.
 void MeshRenderer::Consider(const Cull& c, Entry& e, const View& view, bool shadowPass, bool glass, int part, uint8_t needed, float focal,
-                            float smallest, float wish, std::vector<Item>* out) const {
+                            float smallest, float wish, std::vector<Item>* out, float coarser) const {
   {
     if (!(c.flags & needed)) return;
     if (part != 0 && ((c.flags & kScenery) != 0) != (part == 1)) return;
@@ -2186,7 +2323,7 @@ void MeshRenderer::Consider(const Cull& c, Entry& e, const View& view, bool shad
     const float pixels = 2 * c.sizeRadius * focal / std::max(Length(c.centre - view.eye), 0.01f);  // its diameter on screen
     if (pixels < smallest) return;
     // [lodscale] the level is chosen as if it stood view.lodScale times as far (the camera's LOD scale; 1: its size)
-    const float sized = pixels / view.lodScale;
+    const float sized = pixels / (view.lodScale * coarser);  // ((surround) `coarser`: scenery listed apart, MeshRenderer::apartLod)
     const float wanted = wish * sized * sized;
     // the level whose triangle count is nearest to that wish (nearest by ratio: a step down is taken
     // at the geometric mean of two neighbours, so chains with big gaps - a tree and its flat card -
@@ -2194,16 +2331,23 @@ void MeshRenderer::Consider(const Cull& c, Entry& e, const View& view, bool shad
     const std::vector<ModelLod>& lods = e.model->lods;
     size_t level = 0;
     const std::vector<float>& sizes = e.model->levelPixels;
+    // (level band) what it was drawn at in the frame before holds it: at the border between levels n and n + 1 its size
+    // counts as larger by the band while it was at n or finer, as smaller while it was coarser
+    const uint8_t was = e.levelWas[shadowPass ? 1 : 0];
+    const float held[2] = {was == 255 ? 1.0f : 1 / (1 - levelBand), was == 255 ? 1.0f : 1 / (1 + levelBand)};
     if (!sizes.empty()) {
       // built to the standard: each level down to the size it was made for (the quality setting and
       // the shadows' coarser wish count as a smaller size)
       const float size = sized * 0.75f * std::sqrt(detail * (shadowPass ? shadowDetail : 1.0f));
-      while (level < sizes.size() && level + 1 < lods.size() && size < sizes[level]) ++level;
+      while (level < sizes.size() && level + 1 < lods.size() && size * held[was > level] < sizes[level]) ++level;
     } else {
-      while (level + 1 < lods.size() &&
-             wanted * wanted < static_cast<float>(lods[level].indexCount / 3) * static_cast<float>(lods[level + 1].indexCount / 3))
+      while (level + 1 < lods.size()) {
+        const float h = held[was > level], w = wanted * h * h;  // (the wish goes by the size's square)
+        if (w * w >= static_cast<float>(lods[level].indexCount / 3) * static_cast<float>(lods[level + 1].indexCount / 3)) break;
         ++level;
+      }
     }
+    e.levelNow[shadowPass ? 1 : 0] = static_cast<uint8_t>(level);
     const ModelLod* lod = &lods[level];
     // ([glitches] a see-through ghost: its solid levels, in the see-through pass)
     if (lod->hidden || ((c.flags & kGhost) ? lod->glass : lod->glass != glass)) return;
@@ -2240,12 +2384,11 @@ void MeshRenderer::SortItems() {
   // in each of the sort's steps was most of the sort's time)
   auto key = [](const Item& item) { return item.key; };
   // (only the bits that differ between the items need sorting)
-  uint64_t all = 0, any = 0, first = key(items_[0]);
+  uint64_t any = 0, first = key(items_[0]);
   for (const Item& item : items_) {
     const uint64_t k = key(item);
     any |= k ^ first;
   }
-  (void)all;
   if (!any) return;  // one mesh only
   int top = 63;
   while (top > 0 && !((any >> top) & 1)) --top;
@@ -2340,6 +2483,30 @@ void MeshRenderer::DrawItems(const View& view, gfx::Texture environment, bool sh
       for (size_t f = 0; f < 4; ++f) shieldPatternOf_[f] = shieldPatterns_ && present[f];
     }
     if (shieldPatterns_) device_->SetTexture(7, shieldPatterns_);
+    // [warpin] (once: the visuals track's sheet for each faction's warp-in, her section 119 - beside the game's own
+    // /effects/entities/PhaseShield/PhaseShieldLookup.dds, a folder a faction. A set of its own: her sheets are 1024
+    // across and the lattice 512, and a set is read at its smallest's size)
+    if (!triedWarpPatterns_) {
+      triedWarpPatterns_ = true;
+      std::vector<std::string> paths;
+      for (const char* faction : {"uef", "aeon", "cybran", "seraphim"})
+        paths.push_back(std::string(kRemasteredEffects) + "/effects/entities/phaseshield/" + faction + "/warpin.dds");
+      std::vector<bool> present;
+      warpPatterns_ = textures_->Layers(paths, &present);
+      for (size_t f = 0; f < 4; ++f) warpPatternOf_[f] = warpPatterns_ && present[f];
+      if (!warpPatterns_) {  // (none made: two black layers, so that the shaders' slot never holds another kind of picture)
+        static const uint8_t kBlack[8] = {};
+        gfx::TextureDesc none;
+        none.width = none.height = 1;
+        none.layers = 2;
+        none.data = kBlack;
+        none.dataSize = sizeof kBlack;
+        warpPatterns_ = device_->CreateTexture(none);
+      } else
+        printf("render: warp-in sheets: uef %d, aeon %d, cybran %d, seraphim %d\n", static_cast<int>(warpPatternOf_[0]), static_cast<int>(warpPatternOf_[1]),
+               static_cast<int>(warpPatternOf_[2]), static_cast<int>(warpPatternOf_[3]));
+    }
+    if (warpPatterns_) device_->SetTexture(16, warpPatterns_);
     // [grime] the units' shared grime layers (unit_grime.h), made the first time a unit wears grime
     if (grimeWanted_ && !grimeLayers_) grimeLayers_ = MakeGrimeLayers(device_, textures_);
     if (grimeLayers_) device_->SetTexture(24, grimeLayers_);
@@ -2534,6 +2701,7 @@ void MeshRenderer::RecordRuns(R& to, const RunSetup& s, size_t from, size_t end,
     kind[18] += (lod->wearMasks ? 0.25f : 0.0f) + (lod->damageAlbedo ? 0.5f : 0.0f);  // [grime] (its wear art: unit_grime.h)
     kind[17] = haveSeraphimFalloff_ ? 1.0f : 0.0f;
     kind[19] = !shadowPass && lod->faction >= 0 && lod->faction < 4 && shieldPatternOf_[lod->faction] ? 1.0f : 0.0f;
+    if (!shadowPass && lod->faction >= 0 && lod->faction < 4 && warpPatternOf_[lod->faction]) kind[19] += 2;  // [warpin]
     kind[20] = lod->scrolling ? (lod->treadDepth > 0 ? 2 + lod->treadDepth : 1.0f) : 0.0f;  // [treads] (2 + their grooves' depth)
     kind[21] = lod->rgbOnly ? 1.0f : 0.0f;
     kind[22] = lod->sway > 0 ? lod->treeStep : 0.0f;  // [foliage] (a group's trees, each on its own beat)

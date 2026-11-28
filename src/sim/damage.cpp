@@ -255,11 +255,20 @@ std::vector<Absorb> ShieldPrePass(Sim& sim, lua_State* L, const DamageSpec& d, f
   return out;
 }
 
+// 0x736e40: each shield of the pre-pass whose primitive holds the target's place (vt+0x24 with entity+0xac,
+// 0x736e66) takes its absorption off the amount. +0xac is the COMMITTED place, written by Entity::AdvanceCoords
+// (step 13) only: a unit that has moved earlier in this beat is still where the beat began (its held shape's
+// place). Seen (oracle probe P20, FAF 3840 pro replay adrastea): at 13379 the shells 0x1000002e / 0x1000002f of
+// 0x1d6 burst by army 5's 0x50005a, which had moved already (to 404.27, 266.28; 7.52 from the centre of army 4's
+// shield 0x40500000, radius 7.5); the original measured it where 13379 began (404.53, 266.32: 7.31, inside), the
+// shield took both 92s and 0x50005a kept 586. Ours measured the moved place and dealt 2 x 92.
+static const Vec3& CommittedPos(const Entity* e) { return e->shapeHeld ? e->shapePos : e->position; }
+
 float ShieldReduce(const std::vector<Absorb>& S_, Entity* e, float amount) {
   for (const Absorb& a : S_) {
     WorldShape ws;
     if (!GetWorldShape(a.sh, &ws)) continue;
-    if (PointInShape(ws, e->position)) amount -= a.absorbed;
+    if (PointInShape(ws, CommittedPos(e))) amount -= a.absorbed;
   }
   return amount;
 }
@@ -307,10 +316,10 @@ void DoDamageArea(Sim& sim, lua_State* L, const DamageSpec& d, float r0, float r
     if (e->blueprint && BpInCategory(sim, e->blueprint, "NOSPLASHDAMAGE")) continue;
     float amt = ShieldReduce(shields, e, d.amount);
     if (amt <= 0) continue;
-    DoDamagePoint(sim, L, d, e, amt, Sub(e->position, d.origin));
+    DoDamagePoint(sim, L, d, e, amt, Sub(CommittedPos(e), d.origin));  // (0x737881..0x7378a3: +0xac - origin)
   }
-  if (!ring)
-    for (const Absorb& a : shields) DoDamagePoint(sim, L, d, a.sh, a.absorbed, Sub(a.sh->position, d.origin));
+  if (!ring)  // (0x73797c..0x7379aa: the shield's +0xac - origin)
+    for (const Absorb& a : shields) DoDamagePoint(sim, L, d, a.sh, a.absorbed, Sub(CommittedPos(a.sh), d.origin));
 }
 
 // Damage(instigator, origin, target, amount, damageType)
@@ -402,17 +411,28 @@ void KillUnit(Sim& sim, lua_State* L, Unit* u, Entity* instigator, const std::st
   // 6's engineer 0x600015, killed on a Move whose path ended short of its goal: the original's states lose
   // ProblemGettingToGoal in the kill's beat; ours kept it (the queue forgotten without the move's abort).
   IssueClearCommandsTo(sim, u, false);
-  // the emptied queue's event (Unit::UpdateSpeedThroughStatus 0x6ac940) reaches a killed aircraft too: with nothing
-  // queued its speed-through flag goes (seen: five patrolling aircraft killed in one beat, each 1 -> 0)
+  // A killed aircraft's speed-through flag goes with the tasks its queue held: their dtors ask
+  // Unit::UpdateSpeedThroughStatus 0x6ac940, which with nothing queued gives false (seen: five patrolling aircraft
+  // killed in one beat, each 1 -> 0) unless the unit is in ForceSpeedThrough or CannotFindPlaceToLand (its first
+  // rules, states 32 and 36: true). ClearCommandQueue 0x6ee2d0 itself raises only the queue's event 2 (0x6ee2ed),
+  // which the dispatcher (OnEvent 0x599030) answers by re-linking its thread, not with the status (that is event 0):
+  // an aircraft killed with an EMPTY queue keeps its flag. (Read 2026-11-18. Seen: FAF 3840 pro replay 4v4_setons_1
+  // 9047, army 5's interceptor 0x500117, out of fuel, CannotFindPlaceToLand, no order: the original's flag stays 1
+  // after its death; ours cleared it, the replay's only difference in 10,800 beats.)
   if (u->motion.air) {
-    u->motion.airSpeedThrough = false;
-    u->motion.air->fullSpeed = false;
-  } else if (hadCommands && u->motion.nav) {
-    // and a ground unit's: IAiCommandDispatchImpl::OnEvent 0x599030 (event 0) -> UpdateSpeedThroughStatus, whose
-    // empty queue gives navigator->SetSpeedThroughGoal(false) (0x6acaf1, vt+0x18) -> CAiSteeringImpl 0x5d2390
-    // (seen: Skirmish 2764, two engineers 0xd / 0x15 killed on a move with another queued, each 1 -> 0)
-    LandNavSetSpeedThrough(u, false);
+    if (hadCommands) {
+      const bool keep = u->unitStates.Has(US("ForceSpeedThrough")) || u->unitStates.Has(US("CannotFindPlaceToLand"));
+      u->motion.airSpeedThrough = keep;
+      u->motion.air->fullSpeed = keep;
+    }
   }
+  // (A ground unit's byte is not touched here: Unit::UpdateSpeedThroughStatus 0x6ac940 returns at once for a dead unit
+  // (vt+0x28, 0x6ac970), and the only writer at the kill is a torn-down task's AbortMove (vt+0x18(0) at 0x5a3772 ->
+  // SetSpeedThroughGoal 0x5d2390): a move task's dtor, or a patrol's when the unit moved this beat (0x61b1bd), both made
+  // by IssueClearCommandsTo above. Seen (oracle probe P19, FAF 3840 pro replay 4v4_5 eonnacia): army 6's 0x60001b on two
+  // Patrol orders, standing, its patrol task setting the byte to 1 at 9393 (UpdateSpeedThroughStatus from
+  // CUnitPatrolTask::TaskTick 0x61c3b5), killed later in that beat: no setter call after, the byte stays 1 (records
+  // 9393-9395); ours set it to 0 at the kill.)
   u->unitStates.Erase(US("Moving"));  // (the move task goes with the queue: a unit killed on its way is not "Moving")
   u->unitStates.Erase(US("Patrolling"));  // (nor "Patrolling": the patrol task goes the same way)
   u->unitStates.Erase(US("Guarding"));    // (nor guarding)
@@ -455,6 +475,18 @@ namespace {
 
 // Entity:Kill(instigator, type, excessDamageRatio) 0x691d10
 int l_Kill(lua_State* L) {
+  // 0x691d45..0x691d63 (read): lua_gettop must be 1..4, else LuaState::Error 0x90c1d0 with "%s\n  expected between %d
+  // and %d args, but got %d" (0xe0a270) and the help text at 0xe28adc (lua_pushvfstring + lua_error: no "chunk(line):"
+  // in front, which luaL_error would add). Seen (oracle scene upg, FAF 3840): the scene's method wrapper calls U.Kill
+  // with five arguments (self and four, the last nils): the original raised this error inside the dying factory's
+  // KillUnitBeingBuilt, its OnKilled ended there ("Error running OnKilled script"), and the factory never had its
+  // death thread; ours killed the upgrade and the factory went on to its wreck.
+  const int nargs = lua_gettop(L);
+  if (nargs < 1 || nargs > 4) {
+    lua_pushfstring(L, "%s\n  expected between %d and %d args, but got %d",
+                    "Entity:Kill(instigator,type,excessDamageRatio)", 1, 4, nargs);
+    return lua_error(L);
+  }
   Entity* e = CheckObject<Entity>(L, 1);
   Sim& sim = *S(L);
   if (e->dead) return 0;
@@ -551,8 +583,14 @@ void BeamCheck(Sim& sim, lua_State* L, CollisionBeam* b) {
   Entity* best = nullptr;
   float bestD = std::numeric_limits<float>::infinity();
   Vec3 bestHit;
+  // (No test of the entity's Destroy() flag, entity+0x1b9: none in the grid's query 0x7229c0, its gather 0x722e30
+  // nor in the choice 0x6d6a00, and Entity::Destroy 0x679af0 only sets the flag and queues the entity: it stays in
+  // the grid until the queue is drained at the end of the beat. So a beam still meets, and its script still
+  // damages, what was destroyed earlier in the beat. Seen (weapons range, the last beat of every case, where the
+  // range destroys shooter and targets in the script threads' stage): the original's Monkeylord laser (scene
+  // cybland, url0402: 400), the Colossus' eye (aeoland, ual0401: 250) and the Seraphim destroyer's beam (sernav,
+  // xss0201: 45, 26) damage their target once more in that beat; ours' beams went through it.)
   auto consider = [&](Entity* e) {
-    if (e->destroyQueued) return;
     WorldShape ws;
     Vec3 hit;
     float d;
@@ -613,8 +651,8 @@ void BeamCheck(Sim& sim, lua_State* L, CollisionBeam* b) {
   // water or it is not under the water (0x577c7d..0x577c92: type 1), else the water plane by
   // CColHitResult::PlaneIntersection 0x577540 (type 3). The beam takes it when its length so far is longer
   // (0x6d70a7..0x6d70b7): the entity met is let go (0x6d70bc..0x6d70dc), type 3 is Water and type 1 Terrain
-  // (0x6d70e9..0x6d711b); a start under the water leaves the type as it was, and with none its point's type, by
-  // ENT_GetImpactType 0x67b240 without an entity: Underwater below the water, else Air. Ours took the terrain's
+  // (0x6d70e9..0x6d711b); a start under the water leaves the type unset, so it is its point's type, by
+  // ENT_GetImpactType 0x67b240 without an entity: Underwater below the water, else Air (see below). Ours took the terrain's
   // point also under the water, along 0x4fe130's segment, and crossed the water by its own formula, t x |E - P|:
   // Naval's and Economy's beam lines on water and terrain ended a last bit off the original's.
   {
@@ -635,12 +673,19 @@ void BeamCheck(Sim& sim, lua_State* L, CollisionBeam* b) {
     }
     if (stype >= 0 && D > sdist) {
       D = sdist;
-      const bool hadEntity = target != nullptr;
       target = nullptr;
       impactPos = sh;
       if (stype == 3) type = 2;
       else if (stype == 1) type = 1;
-      else if (!hadEntity) type = wl > sh.y ? 4 : 3;
+      // A start under the water takes the point's type, also when an entity had been met: the helper writes the type
+      // (+0, zeroed at 0x6d6c05) only here, at 0x6d710c / 0x6d7119 (water, terrain) or from 0x6d711d on, by
+      // ENT_GetImpactType 0x67b240 of the entity still held (0x6d7143) or of none (0x6d715a); the entity search
+      // before (0x6d6ea0..0x6d6fb5) writes no type, and 0x6d70d5 has just let the entity go. So: Underwater.
+      // Seen (m_aeonav2, from beat 176): the Left/RightLaser beams of bel0307, whose muzzles lie under the water,
+      // meet a unit; ours kept that unit's type with no entity, OnImpact('UnitUnderwater', nil) went to
+      // CollisionBeam.ShowBeamSource and failed at collisionbeam.lua(259) every check (5556 errors in m_aeonav1/2);
+      // the original logs none.
+      else type = wl > sh.y ? 4 : 3;
     }
   }
   b->length = D;
@@ -664,8 +709,11 @@ void BeamCheck(Sim& sim, lua_State* L, CollisionBeam* b) {
   if (credit) sim.impactShot = b;
   sim.CallMethod(L, b, "OnImpact", 2);
   if (credit) sim.impactShot = shotBefore;
-  // 0x673337: the weapon hears whether the beam met its target (ReTargetOnMiss)
-  if (!owner->destroyQueued && !owner->combatGone &&
+  // 0x673337: the weapon hears whether the beam met its target (ReTargetOnMiss), through the listener at beam+0x270
+  // (0x673348 / 0x673379 / 0x67338e: no listener, no event). It is hung there only by the beam's first Enable, after
+  // its OnEnable (l_beam_Enable): the check a continuous beam's OnEnable makes (CollisionBeam.CreateBeamEffects ->
+  // SetBeamFx(fx, true) -> 0x674104) at its first Enable goes unheard.
+  if (b->listening && !owner->destroyQueued && !owner->combatGone &&
       std::find(owner->weapons.begin(), owner->weapons.end(), w) != owner->weapons.end())
     WeaponImpactEvent(sim, w, ShotEvent(sim, type, w->target, target, false));
 }
@@ -720,9 +768,17 @@ static void BeamSwitchLog(lua_State* L, const CollisionBeam* b, const char* what
 int l_beam_Enable(lua_State* L) {
   CollisionBeam* b = B(L);
   BeamSwitchLog(L, b, "Enable");
+  // cfunc_CollisionBeamEntityEnableL 0x6742d0: the script's OnEnable (0x67435f), then EnableCollisionCheck(true)
+  // 0x6731f0 (0x674366): the flag +0x294, the counter +0x298 = the interval +0x27c, and on the first call only (+0x295
+  // clear) with a weapon (+0x28c), its unit (+0xa0) and that unit's attacker (+0x544): the attacker's vt+0x68 hangs
+  // the weapon's impact listener on the beam (0x673299) and +0x295 is set; Disable 0x6741a0 clears only +0x294.
+  // Seen (weapons range, m_cybland2 cell 5, brmt3exbm's mainredlaser1, ReTargetOnMiss, four continuous beams): the
+  // beams' first Enable at 417 checks four times inside OnEnable; ours counted those four misses too and dropped the
+  // target at 419, the original fired again at 420 and dropped it at 421 (its aim line '-' at 422).
   S(L)->CallMethod(L, b, "OnEnable", 0);
   b->enabled = true;
   b->counter = b->interval;
+  if (b->weapon && b->weapon->unit) b->listening = true;
   return 0;
 }
 int l_beam_Disable(lua_State* L) {
@@ -761,9 +817,22 @@ int l_IsCollisionBeam(lua_State* L) {
 // CollisionBeamEntity::MotionTick 0x6735c0 for one beam
 void BeamTick(Sim& sim, CollisionBeam* b) {
   lua_State* L = sim.L();
-  if (b->destroyQueued || !b->HasLuaObject()) return;
+  // (No test of the beam's OWN Destroy() flag either: Entity::TaskTick 0x679c40 calls the motion tick (vt+0x50,
+  // 0x679cc6..0x679cd2) without one, MotionTick 0x6735c0 tests only the two weak pointers and the enabled flag
+  // +0x294, and Entity::Destroy 0x679af0 sets +0x1b9 and queues the entity (0x67b870) without taking its task out of
+  // the stage. So a beam its script destroyed earlier in the beat still makes its check. Seen: range scene tog_land,
+  // R0 death 5205, ers0302's MicrowaveCannon: the range kills the shooter in the script threads' stage, its script
+  // destroys the two beams, and the original's still damage the target (2 x 20) in that beat; ours stopped.)
+  if (!b->HasLuaObject()) return;
   UnitWeapon* w = b->weapon;
-  if (!w || !w->HasLuaObject() || !w->unit || w->unit->destroyQueued) return;
+  // 0x6735c6..0x6735ee: the beam's turn ends only when its weapon (the weak pointer +0x28c) or the entity it rides
+  // (+0x18c) is gone, i.e. deleted with the unit at the end of the beat its Destroy() was called in (ours: the
+  // weapon's script object, unbound when the destroy queue is drained); there is no test of the unit's Destroy() flag.
+  // So in that beat the beam still makes its check. Seen (weapons range, scene uefair, R0 move 4071 and R1 move
+  // 6296): the range destroys the Novax satellite xea0002 and its target at the end of a case, in the script
+  // threads' stage; the original's beam damages the target once more in that beat (90, after the case's last
+  // line), ours had stopped at the Destroy().
+  if (!w || !w->HasLuaObject() || !w->unit) return;
   Quat q;
   const Vec3 muzzle = BeamMuzzle(sim, b, &q);
   sim.HoldShape(b);

@@ -19,7 +19,11 @@
 // long it is), the lists, then four rows per light: its place and radius; its colour and a beam's
 // glow (a light to all sides: its steady part, [nightlight]); a beam's way and the cosine of its edge (below -1: a light to all sides); its shadow map's
 // number (-1 none; -2 none, and it rides on the model standing at y, z, w), then the lamps' maps'
-// matrices.
+// matrices, then the larger lights' ground tables ([lightshade], below: a light to all sides that has one says in its
+// third row where it begins, x, and how strongly it counts, y; a table's first row says where its middle lies, x and
+// z, how wide its squares are and how many it has each way). [hullshade]: z of that third row, where the light's
+// second table begins (the ground with what stands on it; 0: it has none), and its w, -2 less the most its own ball
+// is for the rays (a light to all sides is told by a w below -1.5, as before).
 //
 // Only the modern look uses them. The original game has no such lights: there the "light particle"
 // of an explosion is a glow laid on the ground (decals.h), which the original look keeps.
@@ -40,6 +44,8 @@ class Vfs;
 
 namespace render {
 
+struct MapData;
+
 // What threw a flash, as the effects know it (Effects::Apply), for those told of it (Lights::onFlash: the volume
 // explosions, volume_blasts.h).
 struct FlashFrom {
@@ -59,6 +65,7 @@ class Lights {
   void Forget() {
     flashes_.clear();
     shadowKeys_.clear();
+    shades_.clear();  // [lightshade]
   }
   // A light for this frame. `color` is linear, as bright as the surface it lights fully would be
   // (1, 1, 1: about as the sun lights it).
@@ -85,6 +92,8 @@ class Lights {
   // (volume explosions, volume_blasts.h) told of every explosion's flash as Flash is given it, while set: big ones are
   // blasts (a structure begun, a unit being built, a warp-in, a reclaim throw their flashes too, and are none)
   std::function<void(const std::string& ramp, Vec3 position, float size, double born, float seconds, const FlashFrom& from)> onFlash;
+  // [warpin] Whether there is such a ramp texture to read (the game's, or one of the mounted remasters').
+  bool HasRamp(const std::string& ramp) const;
   // The colour a thing glows in whose particles take theirs from that ramp texture: the ramp's
   // strongest place (linear light), for the light a shot in flight throws.
   Vec3 RampGlow(const std::string& ramp);
@@ -106,6 +115,11 @@ class Lights {
 
   float strength = 3.0f;      // how bright a flash of full ramp colour is
   float reach = 3.0f;         // a flash's radius, in sizes of its glow
+  // [calmflash] (Chris's 11-08 test, item 12: the picture dimming and brightening at night) the farthest a flash that is
+  // no explosion's reaches (a warp-in's, a factory's, a structure begun: the game draws these as a glow of `size`, and
+  // a warp-in's is 35 - three times that lit everything within 105 of a commander, the whole picture lifting into a grey
+  // wash for two seconds and falling back). Explosions keep their reach (a nuke lights the land round it).
+  float calmFlashReach = 24.0f;
   float night = 1;            // what flashes are multiplied by this frame (the night's dimming of the game's effects)
   // [nightlight] (World::steadyLamps) A beam that had a shadow map the frame before keeps it while no other is clearly nearer
   // to what the camera looks at (a quarter nearer), so that two lamps about as near do not take it in turns, the one
@@ -115,6 +129,72 @@ class Lights {
   // colours at their middle (false: as before, viewer --merge-bright)
   bool mergeFlux = true;
   int shadowSwaps = 0;  // (MOHO64_DEBUG_NIGHTLIGHT) beams given a shadow map in the last PlaceShadows that had none the frame before
+  // [lightshade] (the review of 2026-11-09, light 11: "small lights without a lamp shadow map shine through hills") The
+  // ground shadows the larger lights to all sides: an explosion's flash or a big glow behind a ridge lit the ground, the
+  // units, the smoke and the mist on the ridge's near side as if the ridge were not there, and from the game's camera a
+  // nuke's flash lit the far slope of a hill as brightly as the near one. Each such light (a reach of `shadeFrom` world
+  // units or more; in full from `shadeFull`, so that a light whose reach wavers about the line does not pop) gets a
+  // table of squares laid over the ground it reaches (32, 64 or 128 each way by its reach: a square 4 world units wide
+  // or less up to a reach of 256, a nuke's flash of 900 squares of 14), worked out here from the map's heights (Build;
+  // ShadeTable) and read by every shader that reads the lights (light_shade.h's LightShade: the lit surfaces with and
+  // without the rays, what the rays meet, the air, smoke, dust, spray, rain). A square holds two heights: below the
+  // first nothing of the light is seen from there, above the second all of it; between them a share (the light is not
+  // a point: it stands `shadeSize` of its reach tall over its place, `shadeTall` world units at most, so a shadow's
+  // edge is the softer the farther behind the ridge, and ground that merely rolls is not shadowed by its own bumps).
+  // The ground within `shadeBall` of the reach round the light casts no shadow (as the rays' own: World::rayLightSize;
+  // the crater a flash sits in; `shadeBallMost` world units at most: a nuke's flash reaches 320 and more, and a fifth of
+  // that would take every hill near it out), and the ground under a square itself does not count for it (a lit slope
+  // never shadows itself: the shadow begins a square behind the crest). What stands on the ground (hulls, buildings,
+  // trees) is not in the tables: only the rays find those (lighting.h's SmallLightsTraced), on the lit surfaces alone.
+  // At most kShadeMost lights a frame, the ones that throw the most light, in kShadeRowsMost rows of the buffer at
+  // most (the lights that throw least take coarser tables where they would be more). A table is kept while its light
+  // stands where it stood (a flash does), or has moved less than an eighth of a square (a nuke's rising glow: made
+  // anew every few frames; the table says where its own middle lies, so its shadows stand still meanwhile), so most
+  // frames make none.
+  // `ground`: the map's heights (none: no tables); GroundChanged when they change within that rectangle (the tables
+  // kept of lights that reach it are made anew). Off: the buffer as before, to the byte.
+  bool shade = true;
+  float shadeFrom = 10, shadeFull = 14;
+  float shadeSize = 0.1f, shadeTall = 12, shadeBall = 0.2f, shadeBallMost = 8;
+  const MapData* ground = nullptr;
+  void GroundChanged(float x0, float z0, float x1, float z1);
+  static constexpr int kShadeMost = 64;         // (a fight's shells and deaths: some fifty flashes of a reach of 10 to 24 at once)
+  static constexpr int kShadeRowsMost = 98304;  // (1.5 MB of the buffer: twelve of the largest tables, or all kShadeMost of the smallest and their second ones and four of the largest)
+  // [hullshade] (the follow-up to [lightshade]: "hulls and buildings do not shadow the light in the air") What stands on
+  // the ground shadows the larger lights too, wherever no ray finds it: a flash or a big glow behind a factory lit the
+  // mist, the smoke and the rain in front of it in both modes, and without ray tracing the ground and the units there
+  // as well. Each frame the host says what stands (Stands: a unit's or a building's box on the ground, turned as it is,
+  // and how high its top lies); a light with a ground table whose reach holds such a box gets a second table, worked
+  // out as the first from the ground with the boxes laid on it (a square a box covers in part is raised by that part,
+  // so a box that moves moves its shadow evenly). The shaders read the second table wherever rays do not look for
+  // what stands there (light_shade.h's LightShadeHulls: the air, smoke, dust, spray, rain, what the rays meet, leaves,
+  // and every lit surface while the small lights' shadows by rays are off) and the first where they do (lighting.h's
+  // SmallLightAt: the rays find the hull itself, not its box). A box counts for a table when its narrower half is
+  // `hullLeast` of that table's square at least (a tank beside a nuke's flash casts none: under the table's grain), and
+  // not when the light stands in it or rides on it (a fire on a building, a unit's own glow, a wreck's flash).
+  // `rayBallMost`: with it, the most a light's own ball is for the rays too (lighting.h's RayLightSeen; World::
+  // rayLightSize of a reach of 320 is 64 world units, in which no hull shadowed a nuke's flash); 0: as before.
+  // Off (`hulls` false): no second tables, the buffer as before, to the byte.
+  bool hulls = true;
+  float hullLeast = 0.6f;
+  float rayBallMost = 0;
+  void Stands(float x, float z, float forwardX, float forwardZ, float halfLength, float halfWidth, float top) {
+    hulls_.push_back({x, z, forwardX, forwardZ, halfLength, halfWidth, top});
+  }
+  // The ground this frame's lights large enough for a ground table reach, all of them in one rectangle (the lights so
+  // far and the flashes alive now; false: there is none): only what stands in it is worth listing. StandsNone: the
+  // list emptied (before it is filled anew for another Build of the same frame).
+  bool LargeReach(float* x0, float* z0, float* x1, float* z1) const;
+  void StandsNone() { hulls_.clear(); }
+  int hullTables = 0;      // lights with a second table in the last Build
+  int hullTablesMost = 0;  // (the most in one Build so far; and second tables made in all)
+  int hullMadeAll = 0;
+  double shadeMs = 0;    // the processor's time for the tables made, in all (MOHO64_DEBUG_LIGHTSHADE says each one made)
+  int shaded = 0;        // lights with a table in the last Build
+  int shadeMade = 0;     // tables worked out in it (the others kept from frames before)
+  int shadeLeftOut = 0;  // larger lights left without one (more than kShadeMost)
+  int shadedMost = 0;    // (the most in one Build so far; and tables made in all, and the most lights left without)
+  int shadeMadeAll = 0, shadeLeftOutMost = 0;
   int leftOut = 0;      // lights left out of crowded squares in the last Build (each square's count over kMostInSquare, summed)
   int count = 0;              // lights in the last Build
   // [unitfx] lights merged into others in the last Build, where squares of the grid were too crowded (Build: a hundred
@@ -144,8 +224,33 @@ class Lights {
     float size;
     double born;
     float seconds;
+    bool explosion;  // ([calmflash] else its reach is held to calmFlashReach)
   };
   const std::vector<Vec3>* Ramp(const std::string& path);
+  // [lightshade] a light's ground table: n x n squares, two heights each (nothing seen below, all above)
+  // ([hullshade] `raised`: n x n heights the ground is at least in each square, what stands there; null: the ground alone)
+  void ShadeTable(Vec3 at, float radius, int n, float* lines, const float* raised = nullptr);
+  struct Shade {
+    Vec3 position;
+    float radius = 0;
+    int cells = 0;      // (squares each way)
+    uint64_t used = 0;  // (the last Build that read it)
+    std::vector<float> lines;
+    std::vector<float> hullLines;  // [hullshade] (its second table, made for the boxes `hullKey` stands for; 0: none)
+    uint64_t hullKey = 0;
+  };
+  struct Hull {  // [hullshade] (Stands)
+    float x, z, forwardX, forwardZ, halfLength, halfWidth, top;
+  };
+  std::vector<Hull> hulls_;
+  // (the boxes sorted into squares of the ground, so that a light looks only at those near it: a late game has
+  // thousands, and sixty lights)
+  std::vector<uint32_t> hullFirst_, hullItems_;
+  std::vector<float> shadeRaised_;  // (the boxes laid over a table's squares: Build's working room)
+  std::vector<Shade> shades_;  // (tables kept: a light that stands where it stood keeps its own)
+  std::vector<float> shadeSlopes_;  // (ShadeTable's working room)
+  const uint16_t* shadeHeights_ = nullptr;  // (the heights the tables kept were made from: another map's are let go of)
+  uint64_t shadeBuild_ = 0;
 
   gfx::Device* device_;
   const moho::Vfs* vfs_;

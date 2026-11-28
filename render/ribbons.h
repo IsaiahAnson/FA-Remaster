@@ -26,6 +26,8 @@ class Vfs;
 
 namespace render {
 
+class FxMirror;  // [fxmirror] fx_mirror.h
+
 class Ribbons {
  public:
   Ribbons(gfx::Device* device, const moho::Vfs* vfs, TextureCache* textures) : device_(device), vfs_(vfs), textures_(textures) {}
@@ -69,6 +71,12 @@ class Ribbons {
   // Draws this frame's beams and all trails into the current pass, which must be the scene's, and
   // forgets the beams.
   void Draw(const View& view);
+  // [fxmirror] The same as the water mirrors them (World::waterFxMirror; fx_mirror.h): before Draw (it forgets nothing),
+  // into the mirrored picture's pass (FxMirror::Begin), with the view it gave. All but what darkens what is behind it.
+  // MirrorReady: its pipelines made now (false: they cannot be).
+  void DrawMirror(const View& mirrored, const FxMirror& mirror);
+  bool MirrorReady();
+  bool Any() const { return !beams_.empty() || !trails_.empty(); }  // (anything for Draw this frame)
 
   float glow = 2.5f;  // as Particles::glow: the modern look's brightness of what adds its light
   // Tracers (modern look): a shell's trail that the game's files give as a plain white line (a trail
@@ -76,6 +84,19 @@ class Ribbons {
   // rounds) is drawn hot instead: white at the shell, through yellow and orange to a dull red where
   // it ends, wider at the shell and never thinner than a pixel. false: as the files say.
   bool tracers = true;
+  // [tracerkinds] The tracer look is a shell's: hot metal. The files give the same plain white adding line for the
+  // Seraphim's and the Aeon's energy shots (aero bolter, tau cannon, shrieker, chronotron, quarnon, sonic gun, disruptor,
+  // quantum cannon) and for three torpedoes' trails under water, and the rule drew those orange too: a Seraphim bot's
+  // bolts flew on orange lines beside their own violet sparks. A trail blueprint named "seraphim_", "aeon_" or
+  // "torpedo" is drawn as its files say (white, adding, with the modern glow). true: as before, every one a tracer.
+  bool tracersEnergy = false;
+  // [contrailvapour] The game's contrails (an aircraft's trail blueprint with "contrail" in its name: the files give
+  // contrail_polytrail_01 as a plain white line that adds its light, which the tracer rule above took for a shell's
+  // trail and drew white hot with an orange end, as bright at one in the night as at noon). Modern look: drawn as
+  // vapour instead: it covers (no light added), pale, lit by the hour's sun or moon and sky as a thin cloud is, in
+  // the clouds' shadow where they shade it, widening a little as it ages, never thinner than a pixel (what it lacks
+  // in width it lacks in how much shows), and it lights nothing. false: as before (a tracer while `tracers` is on).
+  bool contrailVapour = true;
   // (photofix) A photo's frame: this many of its pixels make one of the window's (a tracer's least width is the
   // window's pixel, as the window shows it); 1 in the game's frames.
   float pixelScale = 1;
@@ -97,7 +118,11 @@ class Ribbons {
     float life = 1;                // trails: how long a place stays, seconds
     std::string rampPath;          // trails: the colour ramp's file
     bool hot = false;              // trails: a plain white one that adds its light (see `tracers`)
+    bool vapour = false;           // [contrailvapour] trails: a contrail by its file's name (see `contrailVapour`)
+    bool energy = false;           // [tracerkinds] trails: an energy shot's or a torpedo's by its file's name (see `tracersEnergy`)
   };
+  bool Vapour(const Kind& k) const { return contrailVapour && k.trail && k.vapour; }  // [contrailvapour]
+  bool Hot(const Kind& k) const { return tracers && k.hot && (tracersEnergy || !k.energy); }  // [tracerkinds]
   struct Vertex {
     float position[3];
     float uv[2];
@@ -136,6 +161,11 @@ class Ribbons {
   TextureCache* textures_;
   gfx::Pipeline pipelines_[4], trailPipelines_[4];
   gfx::Buffer buffer_;
+  // [fxmirror] the mirrored variants (alpha, adding, premultiplied) and their vertices, made the first time
+  gfx::Pipeline mirrorPipelines_[3];
+  gfx::Buffer mirrorBuffer_;
+  bool mirrorTried_ = false, mirrorMade_ = false;
+  void Lay(const View& view);  // (the bands of Draw, laid for that view's eye)
   std::unordered_map<std::string, std::unique_ptr<Kind>> kinds_;
   std::unordered_map<std::string, bool> factionFiles_;  // "<path>|remastered|<faction>" -> has the faction its own file
   // [zoomhitch] Blueprint's answers by the path as asked and the faction, for each look (the game's files, the remastered):

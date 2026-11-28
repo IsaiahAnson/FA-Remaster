@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -33,6 +34,7 @@
 #include "sim/sim.h"
 #include "sim/sim_view.h"
 #include "user/bindings.h"
+#include "user/events.h"
 #include "user/keymap.h"
 #include "user/user_state.h"
 
@@ -115,15 +117,19 @@ struct OrderGraph {
     int units = 0;
     int lastQueue = -1;
   };
-  // A queue walked (a unit's own, or a factory's second one), and the units that carry any of its
-  // commands (for the leg's byte +0x18 above: the unit under the mouse among them).
+  // A queue walked (a unit's own, or a factory's second one), and its commands (for the leg's byte +0x18 above:
+  // the unit under the mouse carries one of them). The commands, not the units that carry them: a list of those
+  // units per queue cost the cube of a group that shares an order (1,000 units: a tenth of a second and more per
+  // sync with Shift held; the review of 2026-11-09), and it was asked one thing only, which WorkOutOrderGraph now
+  // answers from the commands the unit under the mouse carries.
   struct Queue {
     uint32_t unit = 0xffffffffu;
-    std::vector<uint32_t> partners;
+    std::vector<uint32_t> commands;
   };
   std::vector<Record> records;  // 0x28 kinds
   bool made = false;            // it exists (Shift held); made again on the next press
   uint64_t builtSync = ~0ull;   // the sync it was worked out after
+  double buildMs = 0;           // what the last working out cost, in the PC's milliseconds (ours: for the scale test)
   std::vector<Node> nodes;
   std::vector<Leg> legs;
   std::vector<Queue> queues;
@@ -1375,7 +1381,15 @@ namespace {
 // earlier changes dropped) and the order, unless the copy holds more than 500 orders and `clear` is not given. The
 // order as the copy shows it: its id, type, blueprint and count, and its target's place (a place; a unit: where the
 // unit stands now, INFERRED as the simulation's view gives an order on a unit its place).
+const char* CommandName(int type);  // (below)
+
 void NoteIssued(lua_State* L, const std::vector<uint32_t>& ids, const StreamIssueData& d, uint32_t id, bool clear, bool factory) {
+  {  // (the interface's last events: user/events.h)
+    char text[160];
+    std::snprintf(text, sizeof text, "%s%s to %zu unit(s)%s%s%s", CommandName(d.type), factory ? " (rally)" : "", ids.size(),
+                  clear ? ", queue cleared" : "", d.blueprint.empty() ? "" : ", ", d.blueprint.c_str());
+    NoteEvent("order", text);
+  }
   UserState* user = UserState::From(L);
   UnitStore& store = Store(L);
   CommandView order;
@@ -1620,6 +1634,13 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
                  {"Tactical", CommandType::Tactical, false},
                  {"Nuke", CommandType::Nuke, false},
                  {"Teleport", CommandType::Teleport, false},
+                 // (a transport's two buttons, by the button's name: RULEUCC_Transport is the order to UNLOAD, as a
+                 // command type TransportUnloadUnits, and RULEUCC_Ferry is Ferry: UnitCommandCapToCommandType
+                 // 0x821f50, READ; the mode's click gives the mapped type with the place under the mouse,
+                 // 0x8202cb..0x820327. Until 2026-11-11 both were missing here: the two buttons and their keys gave
+                 // no order at all, found by ui/tests/orders_air.lua, the first test to press them.)
+                 {"Transport", CommandType::TransportUnloadUnits, false},
+                 {"Ferry", CommandType::Ferry, false},
                  {"Sacrifice", CommandType::Sacrifice, true},
                  {"Guard", CommandType::Guard, true},
                  {"Repair", CommandType::Repair, true},
@@ -1636,6 +1657,8 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
   for (const auto& o : kOrders)
     if (same(order, o.name) && (entity != 0xffffffffu || !o.atUnit)) name = o.name, type = o.type;
   if (!name) return false;
+  // (the script hears the command type's name, not the button's: OnCommandIssued's CommandType)
+  if (type == CommandType::TransportUnloadUnits) name = "TransportUnloadUnits";
   std::vector<uint32_t> ids;
   std::vector<UserUnit*> units;
   for (UserUnit* u : Store(L).selection)
@@ -1675,20 +1698,41 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
   // ChooseFormation 0x8384c0 takes the end of each unit's queue when it has one): the mean is the formation's
   // centre, and the first point of a patrol.
   float mean[2] = {0, 0};
-  bool queuedPatrol = false;  // (with Shift: a unit whose queue ends in a patrol only gets the new point)
+  // With Shift, the original decides for the whole selection (0x81e050, called at 0x820bd7 and 0x820ced): ONE unit
+  // whose queue ends in a Patrol (0x10) or a FormPatrol (0x12) and every unit gets the new point alone; a patrol's
+  // first point is otherwise the place of the last queued order of the last unit that has one, the mean of the
+  // units' places only when none has. (OURS, Chris 2026-11-09: decided PER UNIT. The units whose queue ends in a
+  // patrol (patrolEnds) get the new point alone; the others get a first point too, by the same rule among
+  // themselves (startEnd, else startMean). In the original a unit without a patrol, selected beside one that has
+  // one, got a single patrol point: a patrol of one place. A selection of one kind behaves as the original's.)
+  std::vector<uint32_t> patrolEnds;
+  bool hasStartEnd = false;
+  float startEnd[2] = {0, 0}, startMean[2] = {0, 0};
+  int startCount = 0;
   for (const UserUnit* u : units) {
     float at[2] = {u->view.position[0], u->view.position[2]};
+    bool endsInPatrol = false, hasEnd = false;
     if (!clear) {
       UnitStateView st;
       if (StateOf(L, u, &st)) {
         const std::vector<CommandView>& q = st.hasFactoryQueue ? st.factoryQueue : st.queue;
-        if (!q.empty() && q.back().hasPosition) at[0] = q.back().position[0], at[1] = q.back().position[2];
-        if (!q.empty() && (q.back().type == static_cast<int>(CommandType::Patrol) || q.back().type == static_cast<int>(CommandType::FormPatrol))) queuedPatrol = true;
+        if (!q.empty() && q.back().hasPosition) {
+          at[0] = q.back().position[0], at[1] = q.back().position[2];
+          hasEnd = true;
+        }
+        endsInPatrol = !q.empty() && (q.back().type == static_cast<int>(CommandType::Patrol) || q.back().type == static_cast<int>(CommandType::FormPatrol));
       }
+    }
+    if (endsInPatrol) {
+      patrolEnds.push_back(u->view.id);
+    } else {
+      if (hasEnd) startEnd[0] = at[0], startEnd[1] = at[1], hasStartEnd = true;
+      startMean[0] += at[0], startMean[1] += at[1], ++startCount;
     }
     mean[0] += at[0], mean[1] += at[1];
   }
   if (!units.empty()) mean[0] /= static_cast<float>(units.size()), mean[1] /= static_cast<float>(units.size());
+  if (startCount > 0) startMean[0] /= static_cast<float>(startCount), startMean[1] /= static_cast<float>(startCount);
   // Ctrl with more than one unit: an attack on a unit goes as FormAttack (SCommandModeData::HandleEvent 0x81fe4c;
   // FAF's exe leaves a Move as it is: its 0x82074d skips the original's FormMove).
   if (ctrl && units.size() > 1 && type == CommandType::Attack && entity != 0xffffffffu) {
@@ -1717,9 +1761,13 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
   }
   // An order given with a factory selected is the factory's rally order: what the units it builds
   // are told to do (the command stream's IssueFactoryCommand, FA exe 0x6f14d0), kept in a queue
-  // of its own. INFERRED: which units count (here: buildings that are factories; a carrier moves
-  // itself) and that every order of the world's clicks but a building order goes that way; where
-  // the original's interface decides is not read.
+  // of its own. Which units count, READ 2026-11-11: the units of the category RALLYPOINT. The original splits the
+  // selection by that category's name (SplitSelectionByRallyPointCategory 0x81e610, called at 0x82069a, 0x82095e and
+  // 0x820f49 of SCommandModeData::HandleEvent) and gives the RALLYPOINT units ISSUE_FactoryCommand (0x8b0b30; its
+  // calls at 0x8208f9, 0x820d64, 0x820da7, 0x820dcb, 0x820fd9), the others ISSUE_Command. (Until then ours took
+  // "FACTORY and STRUCTURE", inferred: the same units in the game's and FAF's 607 blueprints, every one of which
+  // has RALLYPOINT exactly when it is both; a mod's unit may differ.) INFERRED still: that every order of the
+  // world's clicks but a building order goes that way (which of the five calls each order takes is not read).
   // A Guard of a structure (SCommandModeData::HandleEvent's Guard case 0x82012f..0x820367, READ 2026-10-21): when the
   // unit under the cursor has a blueprint and is in STRUCTURE (0x82018e), the selection is split by the category
   // REBUILDER (SplitSelectionByRebuilderCategory 0x81e9e0): the others get the Guard of the unit, the REBUILDERs a
@@ -1742,8 +1790,7 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
       continue;
     }
     guarding.push_back(u);
-    (type != CommandType::BuildMobile && InCategory(L, u, "FACTORY") && InCategory(L, u, "STRUCTURE") ? factories : others)
-        .push_back(u->view.id);
+    (type != CommandType::BuildMobile && InCategory(L, u, "RALLYPOINT") ? factories : others).push_back(u->view.id);
   }
   if (structure) d.blueprint = rally.blueprint = structure->view.blueprint;
   // (remembered until the queues show it: SiteMeetsOrdered; an order without units is in no queue)
@@ -1756,18 +1803,28 @@ bool IssueOrder(lua_State* L, const std::string& order, float x, float y, float 
     Store(L).sent.push_back(e);
   }
   // A Patrol goes as two points (0x820c4e, 0x820c91; factories 0x820d64, as the replays hold them): first where the
-  // units are (the mean above, on the ground), clearing the queue unless Shift; then the target, queued. With Shift
-  // after a patrol already queued, only the target.
-  if ((type == CommandType::Patrol || type == CommandType::FormPatrol) && !queuedPatrol) {
+  // units are (on the ground), clearing the queue unless Shift; then the target, queued. With Shift, a unit whose
+  // queue ends in a patrol gets only the target (per unit: the note at patrolEnds above).
+  std::vector<uint32_t> startOthers, startFactories;
+  if (type == CommandType::Patrol || type == CommandType::FormPatrol) {
+    auto fresh = [&](uint32_t id) { return std::find(patrolEnds.begin(), patrolEnds.end(), id) == patrolEnds.end(); };
+    for (uint32_t id : others)
+      if (fresh(id)) startOthers.push_back(id);
+    for (uint32_t id : factories)
+      if (fresh(id)) startFactories.push_back(id);
+  }
+  if ((type == CommandType::Patrol || type == CommandType::FormPatrol) && (patrolEnds.empty() || !startOthers.empty() || !startFactories.empty())) {
     StreamIssueData start = d, startRally = rally;
     float ground = y;
-    if (const auto& height = UserState::From(L)->config().groundHeight) ground = height(mean[0], mean[1]);
+    // (hasStartEnd only with Shift; without, startMean = the mean of the units' places, as `mean`)
+    const float* from = hasStartEnd ? startEnd : startCount > 0 ? startMean : mean;
+    if (const auto& height = UserState::From(L)->config().groundHeight) ground = height(from[0], from[1]);
     start.target.type = startRally.target.type = 2;
-    start.target.pos.x = startRally.target.pos.x = mean[0];
+    start.target.pos.x = startRally.target.pos.x = from[0];
     start.target.pos.y = startRally.target.pos.y = ground;
-    start.target.pos.z = startRally.target.pos.z = mean[1];
-    if (!others.empty()) IssueToUnits(L, others, start, clear);
-    if (!factories.empty()) IssueRallyToUnits(L, factories, startRally, clear);
+    start.target.pos.z = startRally.target.pos.z = from[1];
+    if (!startOthers.empty()) IssueToUnits(L, startOthers, start, clear);
+    if (!startFactories.empty()) IssueRallyToUnits(L, startFactories, startRally, clear);
     clear = false;
   }
   // (none at all: a building order with nothing selected, above; a structure's Guard goes out also when only
@@ -1996,6 +2053,14 @@ bool IssueToSelectionAt(lua_State* L, const std::string& order, uint32_t entity,
 }
 
 namespace {
+// The armies whose sight decides which wrecks the view has (LookSettings::wrecksOnceSeen): the focus army's bit
+// (allies' sight counts as its own in the engine's sets), or 0 when nothing is held back: the option off, or no
+// focus army (an observer, a replay's "all armies").
+uint32_t WrecksViewMask(lua_State* L) {
+  if (!Looks().wrecksOnceSeen) return 0;
+  const int focus = FocusArmyNow(L);
+  return focus >= 0 && focus < 32 ? 1u << focus : 0;
+}
 // The reclaimable thing at a place, if the selection holds a unit of the player's that can reclaim.
 // (The props are the running simulation's: asked only when the selection can reclaim; the rest from the copies.)
 bool ReclaimTargetAt(lua_State* L, const float at[3], float within, ReclaimableView* prop) {
@@ -2007,7 +2072,8 @@ bool ReclaimTargetAt(lua_State* L, const float at[3], float within, ReclaimableV
   for (UserUnit* u : store.selection)
     if (!u->gone && !u->view.dead && u->view.army == focusArmy + 1) caps |= u->view.commandCaps;
   if (!(caps & kReclaim)) return false;
-  return UserState::From(L)->Reclaimable(at, within, prop);  // (the sync point's copy: no wait for a beat)
+  // (the sync point's copy: no wait for a beat; a wreck the view's army has not seen is passed over: the option)
+  return UserState::From(L)->Reclaimable(at, within, prop, WrecksViewMask(L));
 }
 }  // namespace
 
@@ -2032,7 +2098,46 @@ bool CanReclaimAtPlace(lua_State* L, const float at[3], float within) {
   return store.reclaimAnswer;
 }
 
-// moho64ui_ReclaimableAt(x, z, within) -> nil, or {id, blueprint, x, z, mass, energy} of the
+// moho64ui_WrecksOnceSeen() -> whether the view holds wrecks back now (the option on and a focus army).
+// moho64ui_PropSeen(id) -> whether the view has that prop (an entity id as its text, as the scripts have it): false only for a
+// unit's wreck that the focus army and its allies have not seen while the view holds wrecks back. Our hook of FAF's
+// reclaim labels asks it (ui/data/hook/lua/ui/game/reclaim.lua), in the sync's and the beat's own calls, where the
+// simulation stands still (elsewhere the call waits for the beat's end).
+// (An entity id from a script: its text, as the scripts have them, read whole. A Lua number here is a 32-bit float
+// and cannot hold a prop's id, 0x2ff00000 and up: one given as a number is taken as it is, good for small ids only.)
+uint32_t EntityIdArg(lua_State* L, int index) {
+  if (lua_type(L, index) == LUA_TSTRING) return static_cast<uint32_t>(std::strtoul(lua_tostring(L, index), nullptr, 10));
+  return static_cast<uint32_t>(lua_tonumber(L, index));
+}
+int l_WrecksOnceSeen(lua_State* L) {
+  lua_pushboolean(L, UserState::From(L)->HasSim() && WrecksViewMask(L) != 0);
+  return 1;
+}
+int l_PropSeen(lua_State* L) {
+  bool seen = true;
+  const uint32_t mask = UserState::From(L)->HasSim() ? WrecksViewMask(L) : 0;
+  if (mask && lua_isnumber(L, 1)) {  // (a text that is a number counts: the scripts' entity ids are texts)
+    if (Sim* sim = TheSim(L)) seen = (PropSeenBy(*sim, EntityIdArg(L, 1)) & mask) != 0;
+  }
+  lua_pushboolean(L, seen);
+  return 1;
+}
+// moho64ui_PropSeenBy(id) -> the engine's own record for a prop: the armies that have seen it as a number (bit army-1;
+// 4294967295: everyone, which is also the answer for whatever is no tracked wreck). For tests.
+int l_PropSeenByForTests(lua_State* L) {
+  Sim* sim = UserState::From(L)->HasSim() ? TheSim(L) : nullptr;
+  lua_pushnumber(L, sim ? static_cast<lua_Number>(PropSeenBy(*sim, EntityIdArg(L, 1))) : -1);
+  return 1;
+}
+// moho64ui_CanReclaimAt(x, z [, within]) -> whether the reclaim cursor shows there now: the cursor's own question
+// (CanReclaimAtPlace: the selection can reclaim, a reclaimable thing is there, and the view has it). For tests.
+int l_CanReclaimAtForTests(lua_State* L) {
+  const float at[3] = {static_cast<float>(luaL_checknumber(L, 1)), 0, static_cast<float>(luaL_checknumber(L, 2))};
+  lua_pushboolean(L, CanReclaimAtPlace(L, at, static_cast<float>(luaL_optnumber(L, 3, 0))));
+  return 1;
+}
+
+// moho64ui_ReclaimableAt(x, z, within) -> nil, or {id, idText, blueprint, x, z, mass, energy} of the
 // tree, rock or wreck the simulation finds there: the host's own function for tests.
 int l_ReclaimableAtForTests(lua_State* L) {
   Sim* sim = TheSim(L);
@@ -2051,6 +2156,9 @@ int l_ReclaimableAtForTests(lua_State* L) {
   number("id", prop.id), number("x", prop.position[0]), number("z", prop.position[2]), number("mass", prop.mass), number("energy", prop.energy);
   lua_pushstring(L, "blueprint");
   lua_pushstring(L, prop.blueprint.c_str());
+  lua_rawset(L, -3);
+  lua_pushstring(L, "idText");  // (the id whole: a prop's does not fit a Lua number, a 32-bit float)
+  lua_pushstring(L, std::to_string(prop.id).c_str());
   lua_rawset(L, -3);
   return 1;
 }
@@ -2673,7 +2781,8 @@ int l_GetIsSubmerged(lua_State* L) {
 // their distance from the units' middle (each unit's place, or with `clear` false where its last
 // order goes): all go to the nearest when it has room for all; else the platforms within 100 of the
 // nearest's distance share them by their room (each takes ceil(room * max(1, units / all their
-// room)), the roomiest first), one Dock order (39, the platform as its target) per platform.
+// room)), the roomiest first), one Dock order (39, the platform as its target) per platform, each told to the
+// script (OnCommandIssued: its feedback flash at the platform).
 // Without a platform the first selected unit's army hears PlayNoStagingPlatformsVO, with none free
 // PlayBusyStagingPlatformsVO. Ours: units in the order of their ids (the original's: memory
 // addresses), and a last order without a place counts as the unit's own place (the original's
@@ -2750,6 +2859,21 @@ int l_IssueDockCommand(lua_State* L) {
     d.target.type = 1;
     d.target.entity = platform;
     IssueToUnits(L, ids, d, clear);
+    // The script hears of it as of every order issued for the player (OnCommandIssued, 0x8b0599): FAF's commandmode
+    // has no mesh of its own for a Dock order and flashes its default blips at the target's place, the platform's:
+    // one flash at each platform the aircraft go to. (Left out until 2026-11-14; Chris's test of 11-13: "yellow icon
+    // that shows where the units are docking doesn't appear ... it flashes briefly to let you know where the air units
+    // are landing. Shift doesn't need to be held".)
+    std::vector<UserUnit*> units;
+    for (uint32_t id : ids) {
+      auto it = store.units.find(id);
+      if (it != store.units.end()) units.push_back(it->second.get());
+    }
+    auto at = store.units.find(platform);
+    if (at != store.units.end()) {
+      const float* p = at->second->view.position;
+      ReportCommandIssued(L, "Dock", units, p[0], p[1], p[2], clear, std::string(), platform);
+    }
   };
   if (!platforms.empty()) {
     std::sort(platforms.begin(), platforms.end(), [](const Platform& a, const Platform& b) {
@@ -4352,9 +4476,8 @@ void BuildOrderGraph(lua_State* L, Sim& sim, UnitStore& store, OrderGraph& g) {
     const int queue = static_cast<int>(g.queues.size());
     OrderGraph::Queue q;
     q.unit = w.unit->view.id;
-    for (const CommandView& c : w.queue)
-      for (uint32_t unit : g.carriers[c.id])
-        if (std::find(q.partners.begin(), q.partners.end(), unit) == q.partners.end()) q.partners.push_back(unit);
+    q.commands.reserve(w.queue.size());
+    for (const CommandView& c : w.queue) q.commands.push_back(c.id);
     g.queues.push_back(std::move(q));
     auto [start, fresh] = startOf.try_emplace(w.queue[0].id, static_cast<int>(g.nodes.size()));
     if (fresh) g.nodes.emplace_back();
@@ -4649,8 +4772,10 @@ OrderGraph& HoldOrderGraph(lua_State* L, bool held) {
   // INFERRED: worked out again after every beat (the original marks its graph to be worked out
   // again, the byte graph+0; what marks it is not read; its nodes follow their targets each frame).
   if (g.builtSync != user->syncCount) {
+    const auto start = std::chrono::steady_clock::now();
     BuildOrderGraph(L, *sim, Store(L), g);
     WorkOutEtas(L, Store(L), g, sim->tick());
+    g.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     g.builtSync = user->syncCount;
   }
   return g;
@@ -4862,14 +4987,26 @@ void WorkOutOrderGraph(lua_State* L, bool shown, uint32_t rollover, OrderGraphOu
   UnitStore& store = Store(L);
   std::vector<uint32_t> selected;
   for (const UserUnit* u : store.selection) selected.push_back(u->view.id);
+  std::sort(selected.begin(), selected.end());  // (asked per carrier of every node below: a search, not a walk)
   auto has = [](const std::vector<uint32_t>& list, uint32_t id) { return std::find(list.begin(), list.end(), id) != list.end(); };
+  auto among = [](const std::vector<uint32_t>& sorted, uint32_t id) { return std::binary_search(sorted.begin(), sorted.end(), id); };
+  // The commands the unit under the mouse carries, in rising order (the map's own), once per call.
+  std::vector<uint32_t> rolloverCommands;
+  if (rollover != 0xffffffffu)
+    for (const auto& [command, units] : g.carriers)
+      if (has(units, rollover)) rolloverCommands.push_back(command);
+  auto sharesWithRollover = [&](const OrderGraph::Queue& q) {
+    for (uint32_t command : q.commands)
+      if (among(rolloverCommands, command)) return true;
+    return false;
+  };
   auto stateOf = [&](const OrderGraph::Node& n) {
     if (n.command == 0xffffffffu) return 0;
     const std::vector<uint32_t>& units = g.carriers[n.command];
     if (rollover != 0xffffffffu && has(units, rollover)) return 1;
     if (n.command == g.hovered) return 1;  // (the waypoint under the mouse, session+0x4c8: 0x828246)
     for (uint32_t u : units)
-      if (has(selected, u)) return 2;
+      if (among(selected, u)) return 2;
     return 0;
   };
   auto slot = [](int state) { return state == 1 ? 2 : state == 2 ? 1 : 0; };  // (the record's normal, selected, highlight)
@@ -4889,7 +5026,7 @@ void WorkOutOrderGraph(lua_State* L, bool shown, uint32_t rollover, OrderGraphOu
     const OrderGraph::Record& r = record(b.type);
     if (r.lineTexture.empty()) continue;  // (0x826a35: in no texture's list, so never drawn)
     const bool hovered = rollover != 0xffffffffu && leg.lastQueue >= 0 &&
-                         has(g.queues[static_cast<size_t>(leg.lastQueue)].partners, rollover);
+                         sharesWithRollover(g.queues[static_cast<size_t>(leg.lastQueue)]);
     OrderGraphOut::LegOut o;
     o.units = leg.units, o.from = leg.from, o.to = leg.to;
     o.state = hovered ? 1 : stateOf(b);
@@ -4967,6 +5104,7 @@ void WorkOutOrderGraph(lua_State* L, bool shown, uint32_t rollover, OrderGraphOu
 // hovered: the id of the waypoint under the mouse's order (nil: none); dragged: the id of the order
 // whose waypoint is being dragged; coordinated: {order, with}, the last attack the interface sent
 // coordinated with another order (a double click on its waypoint) and that order's id (nil: none yet).
+// buildMs: the PC's milliseconds the last working out of the graph after a beat took (HoldOrderGraph).
 // preview (nil: none drawn): the path preview in the main world view (ui_DrawPathPreview): order (the command's name
 // whose record draws it), unit (the entity id it starts from), points ({x, y, z} each, as listed), width (its one
 // width W), arrow (its last leg the arrowhead), pathfinding (ui_PathPreview), and legs as the order lines' (width:
@@ -5011,6 +5149,8 @@ int l_OrderGraphForTests(lua_State* L) {
   lua_newtable(L);
   lua_pushboolean(L, g.made && shown);
   field("shown");
+  lua_pushnumber(L, g.buildMs);  // (ours: what the last working out after a beat cost; orderscale.lua's budget)
+  field("buildMs");
   if (g.hovered != 0xffffffffu) PushCommandId(L, g.hovered), field("hovered");
   if (g.drag.command != 0xffffffffu) PushCommandId(L, g.drag.command), field("dragged");
   if (Store(L).coordinatedOrder != 0xffffffffu) {  // (the last attack sent coordinated with another: AttackClick)
@@ -5916,6 +6056,10 @@ void RegisterUserUnitBindings(lua_State* L) {
   lua_register(L, "moho64ui_UnitBuilt", l_UnitBuiltForTests);
   SetGlobal(L, "GetRolloverInfo", l_GetRolloverInfo);
   lua_register(L, "moho64ui_ReclaimableAt", l_ReclaimableAtForTests);
+  lua_register(L, "moho64ui_WrecksOnceSeen", l_WrecksOnceSeen);
+  lua_register(L, "moho64ui_PropSeen", l_PropSeen);
+  lua_register(L, "moho64ui_PropSeenBy", l_PropSeenByForTests);
+  lua_register(L, "moho64ui_CanReclaimAt", l_CanReclaimAtForTests);
   lua_register(L, "moho64ui_OrderGraph", l_OrderGraphForTests);
   // moho64ui_SentMessages() -> the command stream's messages handed to the simulation since the last call (in a test
   // run only: UnitStore::sentForTests), each {type = n, payload = its bytes as a string}, oldest first. The host's
@@ -6031,6 +6175,10 @@ void RegisterUserUnitBindings(lua_State* L) {
   SetMethod(L, cls, "IsAutoMode", l_UnitSwitch<&UnitStateView::autoMode>);
   SetMethod(L, cls, "IsAutoSurfaceMode", l_UnitSwitch<&UnitStateView::autoSurfaceMode>);
   SetMethod(L, cls, "IsRepeatQueue", l_UnitSwitch<&UnitStateView::repeatQueue>);
+  // (the engine's answer to ui request 60, 2026-11-10: before, both answered false always, and FAF's order panel
+  // showed the overcharge button ready while the simulation held overcharge paused; the review's row M)
+  SetMethod(L, cls, "IsOverchargePaused", l_UnitSwitch<&UnitStateView::overchargePaused>);
+  SetMethod(L, cls, "IsStunned", l_UnitSwitch<&UnitStateView::stunned>);
   SetMethod(L, cls, "GetShieldRatio", l_GetShieldRatioNow);
   SetMethod(L, cls, "GetFuelRatio", l_GetFuelRatioNow);
   SetMethod(L, cls, "GetBuildRate", l_GetBuildRateNow);

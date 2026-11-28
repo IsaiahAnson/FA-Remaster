@@ -16,6 +16,7 @@
 //    unordered-access state from a dispatch that writes it until a dispatch reads it or a pass begins.
 #include "card_memory.h"  // (photofix2)
 #include "gfx.h"
+#include "marks.h"
 #include "gfx_vulkan_dxc.h"
 
 #if defined(_WIN32)  // (the whole file: Direct3D 12 is Windows' alone)
@@ -44,6 +45,7 @@
 #include "gfx_pacing.h"
 #include "hitch_log.h"  // [hitches]
 #include "render_trace.h"  // [tracy]
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render::gfx {
 
@@ -139,6 +141,34 @@ DXGI_FORMAT ToDxgi(AttrType t) {
 void Complain(const char* what, HRESULT hr) {
   fprintf(stderr, "render: Direct3D 12: %s failed (0x%08lx)\n", what, static_cast<unsigned long>(hr));
 }
+// [devicelost] (the same under a name the device's own Complain, which hides this one in its functions, can call)
+void ComplainPlain(const char* what, HRESULT hr) { Complain(what, hr); }
+
+// [devicelost] Whether a device of this program was lost before (any device's: a device made afterwards treats the kept
+// pipelines' file with care, D3D12PipelineStore::Open).
+std::atomic<bool> gDeviceLostHere{false};
+
+// [devicelost] Direct3D's device under every device of this program alive now (one entry for each of ours). Direct3D 12
+// keeps ONE device a card for the whole program: two of ours on one card are the same device underneath, and lost
+// together. A new one made while another of ours still holds the lost one is a second Direct3D device beside it, and
+// that state is not sound: measured in the viewer (its own device held while the picture made a new one), the new device
+// took none of the kept pipelines (0x887e0001) and hung within a few frames of a game (DXGI_ERROR_DEVICE_HUNG, three
+// times of three; with the old one let go of first, neither). So Init makes no device while a lost one is held.
+std::mutex gDevicesLock;
+std::vector<ID3D12Device*> gDevices;
+
+// [devicelost] What a device's removal reason means, for the one line said of it (GetDeviceRemovedReason's values).
+const char* RemovedReason(HRESULT hr) {
+  switch (static_cast<unsigned long>(hr)) {
+    case 0x887A0005ul: return "DXGI_ERROR_DEVICE_REMOVED: the card was taken out, its driver was updated, or the device was removed on purpose";
+    case 0x887A0006ul: return "DXGI_ERROR_DEVICE_HUNG: the card stopped answering and Windows reset it (commands of this program took too long, or were bad)";
+    case 0x887A0007ul: return "DXGI_ERROR_DEVICE_RESET: the driver was reset because of another program, or of the card itself";
+    case 0x887A0020ul: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR: the driver failed inside itself";
+    case 0x887A0001ul: return "DXGI_ERROR_INVALID_CALL: a call this program made was not allowed";
+    case 0x8007000Eul: return "E_OUTOFMEMORY: no memory left for the device";
+    default: return "a reason Direct3D gives only as a number";
+  }
+}
 
 D3D12_HEAP_PROPERTIES HeapProps(D3D12_HEAP_TYPE type) {
   D3D12_HEAP_PROPERTIES p = {};
@@ -211,6 +241,7 @@ struct TextureRec {
   uint32_t view = 0;      // its first render-target or depth view (index into that heap)
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   int pixelBytes = 4;     // textures: bytes a pixel (UpdateTexture; 0 for the block-compressed)
+  int blockBytes = 0;     // [terraform] the block-compressed: bytes a 4x4 block (UpdateTexture)
   // storage targets only
   bool storage = false;
   bool unordered = false;  // currently in the unordered-access state (written by a dispatch)
@@ -352,6 +383,10 @@ class D3D12Device final : public Device {
   void Mark(const char* name) override;
   uint64_t MemoryInUse() override;
   bool MemoryBudget(uint64_t* budget, uint64_t* used) override;  // (photofix2)
+  uint64_t CardMemory() override {  // [gtx1080]
+    DXGI_ADAPTER_DESC1 d = {};
+    return cardMemory_ > 0 ? cardMemory_ : adapter3_ && SUCCEEDED(adapter3_->GetDesc1(&d)) ? static_cast<uint64_t>(d.DedicatedVideoMemory) : 0;
+  }
   void TakeTimes(std::vector<std::pair<const char*, double>>* out) override;
 
   void BeginFrame(const float clearColor[4]) override;
@@ -373,6 +408,15 @@ class D3D12Device final : public Device {
   void DrawIndexedIndirect(Buffer arguments, uint32_t offset) override;
   void EndFrame(std::vector<uint8_t>* capture, bool present) override;
   bool RayTracing() const override { return rayTracing_; }
+  std::string RayTracingWhyNot() const override { return rayTracing_ ? std::string() : rayWhyNot_; }  // [cardlog]
+  std::vector<std::string> Report() override;                                                         // [cardlog]
+  // [devicelost] (gfx.h)
+  bool Lost() const override { return lost_.load(std::memory_order_acquire); }
+  std::string LostReason() const override {
+    std::lock_guard<std::mutex> lock(lostMutex_);
+    return lostReason_;
+  }
+  bool LoseForTest() override;
   Structure CreateGeometry(const GeometryPart* parts, int count) override;
   std::unique_ptr<Prepared> DescribeGeometry(const GeometryPart* parts, int count) override;  // [warmtarget]
   void SizeGeometry(Prepared* prepared) override;
@@ -497,7 +541,7 @@ class D3D12Device final : public Device {
   void Presenter();
   void WaitPresented(int slot);
   uint64_t Show(ID3D12Resource* picture, bool vsync, double* at);
-  static void WaitOn(ID3D12Fence* fence, uint64_t value, HANDLE event);
+  void WaitOn(ID3D12Fence* fence, uint64_t value, HANDLE event);  // ([devicelost] the device's own: its wait ends when the device is lost)
   // ray tracing: a buffer on the card for a structure or a build's room; the scratch room grown to `size`; the
   // geometry made since the last build, built
   Com<ID3D12Resource> RayBuffer(uint64_t size, D3D12_RESOURCE_STATES state);
@@ -509,6 +553,24 @@ class D3D12Device final : public Device {
   bool CreateTargets();
   void WaitFence(uint64_t value);
   void WaitIdle();
+  // [devicelost] The device's removal noticed and said (gfx.h, Device::Lost). Gone: whether the device is lost, by a
+  // call's result (`hr`: one of DXGI's device-removed kind) or, whatever it is, by the device's own word
+  // (GetDeviceRemovedReason); the first time, the reason is kept and one line said of it, with DRED's breadcrumbs where
+  // they were switched on (a device made with `debug`). Asked of every call that fails (Complain below, which then says
+  // nothing more: after a removal every call fails, an error line each), of every frame's end, and of a wait for the card
+  // that takes long. Any thread (the presenter's Present among them).
+  bool Gone(const char* where, HRESULT hr);
+  // (a call of this device's that failed: said as before, unless the device is lost, which is said once by Gone. It
+  // hides the plain function of the same name in the device's own functions, so that none of them need know.)
+  void Complain(const char* what, HRESULT hr) {
+    if (!Gone(what, hr)) ComplainPlain(what, hr);
+  }
+  void SayBreadcrumbs();  // (DRED: what the card was doing, where it kept it)
+  std::atomic<bool> lost_{false};
+  mutable std::mutex lostMutex_;
+  std::string lostReason_;
+  bool dred_ = false;  // (the breadcrumbs asked for before the device was made: Init, with `debug`)
+  bool listed_ = false;  // (in gDevices)
   // Uploads (a new texture's or buffer's contents) go into one open batch, sent to the card ahead of
   // the next frame's own work (FlushUploads, from EndFrame), without the processor waiting for them:
   // a texture made in the middle of a game no longer stops everything until the card is idle. A
@@ -710,6 +772,11 @@ class D3D12Device final : public Device {
 
   // ray tracing (DXR 1.1: inline ray queries with shader model 6.5)
   bool rayTracing_ = false;
+  // [cardlog] what the report says (Report): why ray tracing is off, the card's highest feature level and shader model, the
+  // driver's raytracing tier (-1: not read); [gtx1080] the card memory imitated (DeviceDesc::cardMemoryMB; 0: the card's own)
+  std::string rayWhyNot_;
+  int featureLevel_ = 0, shaderModel_ = 0, rayTier_ = -1;
+  uint64_t cardMemory_ = 0;
   Com<ID3D12Device5> device5_;
   Com<ID3D12GraphicsCommandList4> list4_;  // (list_, as the interface that builds the structures)
   std::vector<StructureRec> structures_;   // id = index + 1
@@ -899,6 +966,14 @@ class D3D12Device::ParallelRecorder final : public Recorder {
 };
 
 D3D12Device::~D3D12Device() {
+  if (listed_) {  // [devicelost] (no longer one of the program's devices: gDevices)
+    std::lock_guard<std::mutex> lock(gDevicesLock);
+    if (auto it = std::find(gDevices.begin(), gDevices.end(), device_.Get()); it != gDevices.end()) gDevices.erase(it);
+  }
+  // (--marks: what nobody destroyed before the device went. A number that grows from one build to the next is a leak.)
+  render::Mark("alive at the device's end: buffers", buffers_.size() - freeBuffers_.size(), 0);
+  render::Mark("alive at the device's end: textures", textures_.size() - freeTextures_.size(), 0);
+  render::Mark("alive at the device's end: pipelines", pipelines_.size() - freePipelines_.size(), 0);
   {  // [snowhitch] the thread making pipelines ahead: what it is making finished, the rest left
     std::lock_guard<std::mutex> lock(backgroundMutex_);
     backgroundStop_ = true;
@@ -914,7 +989,8 @@ D3D12Device::~D3D12Device() {
   if (releaser_.joinable()) releaser_.join();
   if (generating_) StopPresenter();
   if (queue_ && fence_) WaitIdle();
-  pipelineStore_.Save();  // [hitches] (the pipelines made since the map opened, for the next run)
+  // ([devicelost] not a lost device's: what it would write of its library is not to be trusted over the kept file)
+  if (!Lost()) pipelineStore_.Save();  // [hitches] (the pipelines made since the map opened, for the next run)
   if (measureLatency) {
     latencyRecord_.Print(latency_ ? "Direct3D 12 (low latency)" : "Direct3D 12", vsync_ ? grid_.Period() * Interval() : 0, grid_.Period());
     fprintf(stderr, "render: Direct3D 12: the frame statistics asked for %ld times, not given %ld\n", statsAsked_, statsMissing_);
@@ -946,6 +1022,7 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
       }
     }
     if (!dir.empty() && (CreateDirectoryA(dir.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS)) shaderCache_ = dir;
+    TidyShaderCache(shaderCache_, desc.shaderCache.empty());  // [cacheclean] (the player's own folder alone)
   }
   width_ = std::max(1, desc.width);
   height_ = std::max(1, desc.height);
@@ -959,6 +1036,17 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
       factoryFlags |= DXGI_CREATE_FACTORY_DEBUG;
     } else {
       fprintf(stderr, "render: the Direct3D 12 debug layer is not installed; running without it\n");
+    }
+  }
+  // [devicelost] (checks' runs only: with `debug`, or with MOHO64_DRED=1 for a run without the validation layer. DRED
+  // keeps what each command list last did and what memory a fault touched, read when the device is lost, SayBreadcrumbs.
+  // It costs a few percent of the card's time, so not in a player's run.)
+  if (const char* env = getenv("MOHO64_DRED"); desc.debug || (env && *env == '1')) {
+    Com<ID3D12DeviceRemovedExtendedDataSettings> dred;
+    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(dred.Put())))) {
+      dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      dred_ = true;
     }
   }
   HRESULT hr = CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(factory_.Put()));
@@ -982,8 +1070,23 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
     BOOL allow = FALSE;
     if (SUCCEEDED(factory6->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof allow))) tearing_ = allow != FALSE;
   }
+  {  // [devicelost] (gDevices says why)
+    std::lock_guard<std::mutex> lock(gDevicesLock);
+    for (ID3D12Device* held : gDevices)
+      if (held->GetDeviceRemovedReason() != S_OK) {
+        if (error)
+          *error = "Direct3D 12: a lost device is still held by this program (another picture's device, or another window's): every device "
+                   "of the program has to be let go of before a new one is made";
+        return false;
+      }
+  }
   hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device_.Put()));
   if (FAILED(hr)) return fail("D3D12CreateDevice", hr);
+  {
+    std::lock_guard<std::mutex> lock(gDevicesLock);
+    gDevices.push_back(device_.Get());
+    listed_ = true;
+  }
   if (adapter) adapter->QueryInterface(IID_PPV_ARGS(adapter3_.Put()));
   if (factoryFlags & DXGI_CREATE_FACTORY_DEBUG) device_->QueryInterface(IID_PPV_ARGS(infoQueue_.Put()));
   if (adapter) {
@@ -998,10 +1101,19 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
   dxil_ = !desc.oldShaderCompiler && SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof model)) &&
           model.HighestShaderModel >= D3D_SHADER_MODEL_6_0;
   // (decided here for every shader: see DxcPresent)
+  // [nodxc] Without DXC no device (gfx.h, ShaderCompilerReady: Device::Create has asked already and says the player's
+  // sentence; this is for a device made some other way). It used to go on with Direct3D's own compiler, which never
+  // finishes the horizon's pixel shader (the interface's request 51: a frozen window at the first map frame). The old
+  // compiler is left for a host that asks for it by name (oldShaderCompiler) and for a card whose driver takes no
+  // shader model 6.0, where there is no other.
   if (dxil_ && !DxcPresent()) {
-    fprintf(stderr, "render: Direct3D 12: no dxcompiler.dll beside the program; the shaders compiled by Direct3D's own compiler\n");
-    dxil_ = false;
+    if (error) *error = "Direct3D 12: dxcompiler.dll is not beside the program (the shader compiler)";
+    return false;
   }
+  if (!dxil_)
+    fprintf(stderr, "render: Direct3D 12: the shaders compiled by Direct3D's own old compiler (%s); it does not finish the horizon's pixel "
+                    "shader: a map in the modern look hangs with it\n",
+            desc.oldShaderCompiler ? "asked for" : "the card's driver takes no shader model 6.0");
 
   D3D12_COMMAND_QUEUE_DESC qd = {};
   qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1061,12 +1173,49 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
   {  // ray tracing: DXR 1.1 (inline ray queries), with DXC's shader model 6.5
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
     D3D12_FEATURE_DATA_SHADER_MODEL m65 = {D3D_SHADER_MODEL_6_5};
-    rayTracing_ = dxil_ && SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)) &&
-                  o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
-                  SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &m65, sizeof m65)) &&
+    // ([cardlog] what the card has, read for the report whether or not it is used; [gtx1080] with noRayTracing nothing of ray
+    // tracing is asked of the driver beyond these two questions, as on a card without it)
+    const bool tierRead = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5));
+    const bool modelRead = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &m65, sizeof m65));
+    rayTier_ = tierRead ? static_cast<int>(o5.RaytracingTier) : -1;
+    rayTracing_ = !desc.noRayTracing && dxil_ && tierRead && o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 && modelRead &&
                   m65.HighestShaderModel >= D3D_SHADER_MODEL_6_5 && SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(device5_.Put()))) &&
                   SUCCEEDED(list_->QueryInterface(IID_PPV_ARGS(list4_.Put())));
+    // [cardlog] why not, in words
+    const auto tierName = [](int t) {
+      return t < 0 ? std::string("not read (the driver did not answer)") : t == 0 ? std::string("0 (none)") : t == 10 ? std::string("1.0")
+             : t == 11 ? std::string("1.1") : std::to_string(t / 10) + "." + std::to_string(t % 10);
+    };
+    const bool cardCan = tierRead && o5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 && modelRead && m65.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
+    if (rayTracing_) rayWhyNot_.clear();
+    else if (desc.noRayTracing)
+      rayWhyNot_ = std::string("switched off by --no-ray-tracing (DeviceDesc::noRayTracing; this card itself ") +
+                   (cardCan ? "has it: Direct3D raytracing tier " + tierName(rayTier_) + ")" : "has none either: Direct3D raytracing tier " + tierName(rayTier_) + ")");
+    else if (!dxil_)
+      rayWhyNot_ = "the shaders are compiled by Direct3D's old compiler (FXC, no DXIL), which has no ray queries";
+    else if (!tierRead || o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1)
+      rayWhyNot_ = "this card has no ray tracing the renderer can use: its Direct3D raytracing tier is " + tierName(rayTier_) +
+                   ", and inline ray queries (DXR 1.1) need tier 1.1";
+    else if (!modelRead || m65.HighestShaderModel < D3D_SHADER_MODEL_6_5)
+      rayWhyNot_ = "the driver takes no shader model 6.5, which ray queries need (an old driver: update it)";
+    else
+      rayWhyNot_ = "the driver gave no ID3D12Device5 or ID3D12GraphicsCommandList4 (the interfaces that build the structures)";
   }
+  {  // [cardlog] the card's highest feature level and shader model, for the report
+    const D3D_FEATURE_LEVEL levels[] = {static_cast<D3D_FEATURE_LEVEL>(0xc200), D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
+                                        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    for (int first = 0; first < 2 && !featureLevel_; ++first) {  // (a runtime that does not know 12_2 refuses the list: then without it)
+      D3D12_FEATURE_DATA_FEATURE_LEVELS fl = {};
+      fl.NumFeatureLevels = static_cast<UINT>(std::size(levels) - first);
+      fl.pFeatureLevelsRequested = levels + first;
+      if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof fl))) featureLevel_ = fl.MaxSupportedFeatureLevel;
+    }
+    for (int model = 0x69; model >= 0x60 && !shaderModel_; --model) {  // (the newest a runtime knows answers; one it does not know is refused)
+      D3D12_FEATURE_DATA_SHADER_MODEL sm = {static_cast<D3D_SHADER_MODEL>(model)};
+      if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm))) shaderModel_ = sm.HighestShaderModel;
+    }
+  }
+  if (desc.cardMemoryMB > 0) cardMemory_ = static_cast<uint64_t>(desc.cardMemoryMB) << 20;  // [gtx1080]
   list_->Close();
   firstList_ = list_;  // [mcrec]
   firstList4_ = list4_;
@@ -1168,7 +1317,8 @@ bool D3D12Device::Init(const DeviceDesc& desc, std::string* error) {
   if (FAILED(hr)) return fail("CreateRootSignature", hr);
   // [hitches] (beside the shaders; not under the validation layer, --debug, where a pipeline not kept yet would be
   // reported as an error by the library's "not found" answer)
-  pipelineStore_.Open(device_.Get(), desc.debug ? std::string() : shaderCache_, blob->GetBufferPointer(), blob->GetBufferSize());
+  pipelineStore_.Open(device_.Get(), desc.debug ? std::string() : shaderCache_, blob->GetBufferPointer(), blob->GetBufferSize(),
+                      gDeviceLostHere.load(std::memory_order_acquire));  // ([devicelost])
   {  // [gpuscenery] indirect draws: one indexed draw's five arguments (none where the driver will not: IndirectDraws false)
     D3D12_INDIRECT_ARGUMENT_DESC arg = {};
     arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
@@ -1617,7 +1767,9 @@ void D3D12Device::WaitPresented(int slot) {
 void D3D12Device::WaitOn(ID3D12Fence* fence, uint64_t value, HANDLE event) {
   if (!fence || fence->GetCompletedValue() >= value) return;
   fence->SetEventOnCompletion(value, event);
-  WaitForSingleObject(event, INFINITE);
+  // [devicelost] (as WaitFence's)
+  while (WaitForSingleObject(event, 250) == WAIT_TIMEOUT)
+    if (Gone("a wait for the card", S_OK)) break;
 }
 
 // The presenter's thread: for each frame handed to it, once the card has finished it, the picture made between
@@ -1686,7 +1838,67 @@ uint64_t D3D12Device::Show(ID3D12Resource* picture, bool vsync, double* at) {
 void D3D12Device::WaitFence(uint64_t value) {
   if (fence_->GetCompletedValue() >= value) return;
   fence_->SetEventOnCompletion(value, fenceEvent_);
-  WaitForSingleObject(fenceEvent_, INFINITE);
+  // [devicelost] A removed device completes all its fences (Direct3D: GetCompletedValue is then UINT64_MAX), so the wait
+  // ends by itself; should a driver not do so, or the event not be set on a removed device, it still ends: the device is
+  // asked four times a second while the wait goes on. (With the device there this is the wait it was.)
+  while (WaitForSingleObject(fenceEvent_, 250) == WAIT_TIMEOUT)
+    if (Gone("a wait for the card", S_OK)) break;
+}
+
+// [devicelost] (the class says what these are)
+bool D3D12Device::Gone(const char* where, HRESULT hr) {
+  if (lost_.load(std::memory_order_acquire)) return true;
+  const unsigned long code = static_cast<unsigned long>(hr);
+  const bool removedKind = code == 0x887A0005ul || code == 0x887A0006ul || code == 0x887A0007ul || code == 0x887A0020ul;
+  const HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : S_OK;
+  if (!removedKind && reason == S_OK) return false;
+  std::lock_guard<std::mutex> lock(lostMutex_);
+  if (lost_.load(std::memory_order_acquire)) return true;  // (another thread said it meanwhile)
+  const HRESULT said = reason != S_OK ? reason : hr;
+  char buf[512];
+  snprintf(buf, sizeof buf, "the graphics device is lost (0x%08lx, %s); noticed at: %s", static_cast<unsigned long>(said), RemovedReason(said), where);
+  lostReason_ = buf;
+  lost_.store(true, std::memory_order_release);
+  gDeviceLostHere.store(true, std::memory_order_release);
+  fprintf(stderr, "render: Direct3D 12: %s. Nothing more is drawn with this device; the host makes a new one\n", buf);
+  if (dred_) SayBreadcrumbs();
+  return true;
+}
+
+void D3D12Device::SayBreadcrumbs() {
+  Com<ID3D12DeviceRemovedExtendedData> data;
+  if (!device_ || FAILED(device_->QueryInterface(IID_PPV_ARGS(data.Put())))) return;
+  D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs = {};
+  if (SUCCEEDED(data->GetAutoBreadcrumbsOutput(&crumbs))) {
+    int said = 0;
+    for (const D3D12_AUTO_BREADCRUMB_NODE* n = crumbs.pHeadAutoBreadcrumbNode; n && said < 8; n = n->pNext) {
+      const UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+      if (!n->BreadcrumbCount || done >= n->BreadcrumbCount) continue;  // (a list the card finished: not where it stopped)
+      fprintf(stderr, "render: Direct3D 12: (DRED) the command list \"%s\" on the queue \"%s\" stopped after %u of its %u operations; the next was of kind %d\n",
+              n->pCommandListDebugNameA ? n->pCommandListDebugNameA : "", n->pCommandQueueDebugNameA ? n->pCommandQueueDebugNameA : "", done,
+              n->BreadcrumbCount, n->pCommandHistory ? static_cast<int>(n->pCommandHistory[done]) : -1);
+      ++said;
+    }
+    if (!said) fprintf(stderr, "render: Direct3D 12: (DRED) no command list was stopped half way (the card was not working on one of this program's)\n");
+  }
+  D3D12_DRED_PAGE_FAULT_OUTPUT fault = {};
+  if (SUCCEEDED(data->GetPageFaultAllocationOutput(&fault)) && fault.PageFaultVA) {
+    fprintf(stderr, "render: Direct3D 12: (DRED) the card faulted at its address 0x%llx\n", static_cast<unsigned long long>(fault.PageFaultVA));
+    // (what lies at that address, or lay there until just before: a fault in something let go of is a use after its end)
+    const auto say = [](const char* which, const D3D12_DRED_ALLOCATION_NODE* n) {
+      for (int k = 0; n && k < 6; n = n->pNext, ++k)
+        fprintf(stderr, "render: Direct3D 12: (DRED)   %s: \"%s\", of kind %d\n", which, n->ObjectNameA ? n->ObjectNameA : "", static_cast<int>(n->AllocationType));
+    };
+    say("there now", fault.pHeadExistingAllocationNode);
+    say("let go of shortly before", fault.pHeadRecentFreedAllocationNode);
+  }
+}
+
+bool D3D12Device::LoseForTest() {
+  Com<ID3D12Device5> five;
+  if (!device_ || FAILED(device_->QueryInterface(IID_PPV_ARGS(five.Put())))) return false;
+  five->RemoveDevice();
+  return true;
 }
 
 void D3D12Device::WaitIdle() {
@@ -2076,6 +2288,7 @@ Texture D3D12Device::CreateTexture(const TextureDesc& desc) {
   TextureRec rec;
   rec.used = true;
   rec.pixelBytes = IsBlockCompressed(desc.format) ? 0 : BytesPerPixelOrBlock(desc.format);
+  rec.blockBytes = IsBlockCompressed(desc.format) ? BytesPerPixelOrBlock(desc.format) : 0;  // [terraform]
   D3D12_RESOURCE_DESC rd = {};
   rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   rd.Width = static_cast<UINT64>(desc.width);
@@ -2311,6 +2524,7 @@ Texture D3D12Device::FinishTexture(std::unique_ptr<Prepared> prepared) {
   TextureRec rec;
   rec.used = true;
   rec.pixelBytes = IsBlockCompressed(p->kind) ? 0 : BytesPerPixelOrBlock(p->kind);
+  rec.blockBytes = IsBlockCompressed(p->kind) ? BytesPerPixelOrBlock(p->kind) : 0;  // [terraform]
   rec.resource = std::move(p->resource);
   textures_[index] = std::move(rec);
   const auto t3 = std::chrono::steady_clock::now();
@@ -2569,6 +2783,8 @@ Texture D3D12Device::MakeTarget(const TargetDesc& desc, Com<ID3D12Resource> made
     rec.view = nextRtv_++;
     haveView = true;
   }
+  render::Mark("Direct3D 12: colour target views", nextRtv_ - kFrames + (!haveView && !depth ? 1 : 0), kMaxColorTargets);
+  render::Mark("Direct3D 12: depth target views", nextDsv_ - 1 + (!haveView && depth ? static_cast<uint32_t>(desc.layers) : 0), kMaxDepthViews);
   if (!haveView) {
     fprintf(stderr, "render: Direct3D 12: too many render targets\n");
     return {};
@@ -2578,7 +2794,12 @@ Texture D3D12Device::MakeTarget(const TargetDesc& desc, Com<ID3D12Resource> made
   HRESULT hr = S_OK;  // [warmtarget] (its resource: made here, or by PrepareTarget on another thread)
   if (made) rec.resource = std::move(made);
   else hr = TargetResource(desc, &rec.resource);
-  if (FAILED(hr)) return Complain("creating a render target", hr), Texture{};
+  // (a target that could not be made gives its view number back: there are only 64 colour and 128 depth views)
+  auto giveBack = [&] {
+    if (depth) freeDsv_.emplace_back(rec.view, static_cast<uint32_t>(desc.layers));
+    else freeRtv_.push_back(rec.view);
+  };
+  if (FAILED(hr)) return giveBack(), Complain("creating a render target", hr), Texture{};
 
   D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
   srv.Format = depth ? DXGI_FORMAT_R32_FLOAT : format;
@@ -2612,7 +2833,7 @@ Texture D3D12Device::MakeTarget(const TargetDesc& desc, Com<ID3D12Resource> made
     device_->CreateRenderTargetView(rec.resource.Get(), nullptr, RtvHandle(rec.view));
   }
   const uint32_t index = NewTextureIndex();
-  if (!index) return {};
+  if (!index) return giveBack(), Texture{};
   device_->CreateShaderResourceView(rec.resource.Get(), &srv, StagingHandle(index));
   textures_[index] = std::move(rec);
   return {index};
@@ -2708,11 +2929,12 @@ bool D3D12Device::MakePipelineWith(const PipelineDesc& desc, PipelineRec* out, s
                blob(v, vs) && (!hasPixelShader || blob(p, ps));
     if (!compiled) {
       if (missing) {
-        fprintf(stderr, "render: Direct3D 12: %s; the shaders compiled by Direct3D's own compiler\n", why.c_str());
-        dxil_ = false;
-      } else {
-        fprintf(stderr, "render: Direct3D 12: %s: DXC: %s; Direct3D's own compiler instead\n", desc.name, why.c_str());
+        // [nodxc] (DXC gone, or one too old to sign its shaders: no going on with Direct3D's own compiler for every shader
+        // from here, which hung in the horizon's; the pipeline is not made and its error says why)
+        if (error) *error = std::string(desc.name) + ": " + why + " (dxcompiler.dll beside the program is missing or too old)";
+        return false;
       }
+      fprintf(stderr, "render: Direct3D 12: %s: DXC: %s; Direct3D's own compiler instead\n", desc.name, why.c_str());
       vs.Reset();
       ps.Reset();
     }
@@ -2842,7 +3064,10 @@ bool D3D12Device::MakeComputeWith(const ComputeDesc& desc, PipelineRec* out, std
     if (compiled) {
       std::memcpy(cs->GetBufferPointer(), code.data(), code.size());
     } else {
-      if (missing) dxil_ = false;
+      if (missing) {  // [nodxc] (as for the drawing pipelines: not made, and said why)
+        if (error) *error = std::string(desc.name) + ": " + why + " (dxcompiler.dll beside the program is missing or too old)";
+        return false;
+      }
       fprintf(stderr, "render: Direct3D 12: %s: DXC: %s; Direct3D's own compiler instead\n", desc.name, why.c_str());
       cs.Reset();
     }
@@ -3042,7 +3267,7 @@ bool D3D12Device::EndPipelineBatch(std::string* error) {
     std::string why;
     if (pipelines_[i].pending && !Realize(i, &why) && batchError_.empty()) batchError_ = why;
   }
-  pipelineStore_.Save();  // [hitches] (what the driver made of them kept for the next run, now: a game may end any way)
+  if (!Lost()) pipelineStore_.Save();  // [hitches] (what the driver made of them kept for the next run, now: a game may end any way; [devicelost] not a lost device's)
   if (batchError_.empty()) return true;
   if (error) *error = batchError_;
   return false;
@@ -3135,6 +3360,7 @@ void D3D12Device::BeginFrame(const float clearColor[4]) {
   for (const auto& r : f.freedRanges) FreeRange(static_cast<int>(r[0]), r[1], r[2]);
   f.freedRanges.clear();
   f.page = f.offset = 0;
+  render::Mark("Direct3D 12: descriptors of texture sets in a frame", f.descriptorsUsed, kRingDescriptors / kFrames);
   f.descriptorsUsed = 0;
   f.tables.clear();
   ++frameNumber_;
@@ -3472,6 +3698,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Device::TextureTable() {
     if (f.descriptorsUsed + kTexSlots > share) {
       if (!warnedDescriptors_) fprintf(stderr, "render: Direct3D 12: more than %u texture sets in one frame\n", share / kTexSlots);
       warnedDescriptors_ = true;
+      render::Mark("Direct3D 12: descriptors of texture sets in a frame", share + kTexSlots, share);
       f.descriptorsUsed = 0;
       f.tables.clear();
     }
@@ -3552,6 +3779,7 @@ void D3D12Device::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     FrameSlot& f = frames_[cur_];
     const uint32_t share = kRingDescriptors / kFrames;
     if (f.descriptorsUsed + kStorageSlots > share) {
+      render::Mark("Direct3D 12: descriptors of texture sets in a frame", share + kStorageSlots, share);
       f.descriptorsUsed = 0;
       f.tables.clear();
     }
@@ -3893,17 +4121,21 @@ void D3D12Device::DrawIndexed(uint32_t indexCount, uint32_t firstIndex, int32_t 
 
 void D3D12Device::UpdateTexture(Texture texture, int x, int y, int width, int height, const void* data, uint32_t pitch) {
   TextureRec* rec = Find(texture);
-  if (!rec || rec->target || rec->storage || !inFrame_ || width <= 0 || height <= 0 || !data || rec->pixelBytes <= 0) return;
+  // [terraform] (a block-compressed texture: whole blocks only, its rows rows of blocks; gfx.h)
+  const bool blocks = rec && rec->pixelBytes <= 0 && rec->blockBytes > 0;
+  if (!rec || rec->target || rec->storage || !inFrame_ || width <= 0 || height <= 0 || !data || (rec->pixelBytes <= 0 && !blocks)) return;
   const D3D12_RESOURCE_DESC rd = rec->resource->GetDesc();
   if (rd.MipLevels != 1 || rd.DepthOrArraySize != 1 || x < 0 || y < 0 || static_cast<UINT64>(x + width) > rd.Width ||
       static_cast<UINT>(y + height) > rd.Height)
     return;
-  const UINT unit = static_cast<UINT>(rec->pixelBytes);
-  const UINT row = static_cast<UINT>(width) * unit;
+  if (blocks && ((x | y | width | height) & 3)) return;
+  const UINT unit = static_cast<UINT>(blocks ? rec->blockBytes : rec->pixelBytes);
+  const int rows = blocks ? height / 4 : height;
+  const UINT row = static_cast<UINT>(blocks ? width / 4 : width) * unit;
   const UINT rowPitch = (row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-  Span s = Allocate(static_cast<size_t>(rowPitch) * static_cast<size_t>(height), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+  Span s = Allocate(static_cast<size_t>(rowPitch) * static_cast<size_t>(rows), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
   if (!s.cpu) return;
-  for (int r = 0; r < height; ++r)
+  for (int r = 0; r < rows; ++r)
     std::memcpy(s.cpu + static_cast<size_t>(r) * rowPitch, static_cast<const uint8_t*>(data) + static_cast<size_t>(r) * pitch, row);
   const D3D12_RESOURCE_STATES readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   D3D12_RESOURCE_BARRIER b = Transition(rec->resource.Get(), readable, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -4050,6 +4282,9 @@ void D3D12Device::EndFrame(std::vector<uint8_t>* capture, bool present) {
   f.fence = fenceNext_++;
   queue_->Signal(fence_.Get(), f.fence);
   inFrame_ = false;
+  // [devicelost] (once a frame, whatever the frame's calls said: ExecuteCommandLists says nothing, and a frame not shown
+  // makes no Present. The device's own word, no call to the driver.)
+  if (!lost_.load(std::memory_order_relaxed)) Gone("a frame's end", S_OK);
   if (present && window) {  // handed to the presenter, which shows it once the card has finished it
     {
       std::lock_guard<std::mutex> lock(presentMutex_);
@@ -4123,7 +4358,10 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Device::RecorderTable(int index, const TableKey
   } else {
     uint32_t used = parallelDescriptors_.fetch_add(kTexSlots);
     if (used + kTexSlots > share) {  // (the share is full: as the device's own, from its start again)
-      if (!warnedParallel_.exchange(true)) fprintf(stderr, "render: Direct3D 12: more than %u texture sets in one frame\n", share / kTexSlots);
+      if (!warnedParallel_.exchange(true)) {
+        fprintf(stderr, "render: Direct3D 12: more than %u texture sets in one frame\n", share / kTexSlots);
+        render::Mark("Direct3D 12: descriptors of texture sets in a frame", share + kTexSlots, share);
+      }
       used = 0;
     }
     at = base + used;
@@ -4271,12 +4509,126 @@ bool D3D12Device::MemoryBudget(uint64_t* budget, uint64_t* used) {
   *used = info.CurrentUsage;
   DXGI_ADAPTER_DESC1 desc = {};
   uint64_t all = 0;
-  if (SUCCEEDED(adapter3_->GetDesc1(&desc)) && desc.DedicatedVideoMemory > 0 &&
-      CardMemoryUsedByAll(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, &all)) {
+  // [gtx1080] (DeviceDesc::cardMemoryMB) a smaller card imitated: the system's budget scaled by the two cards' sizes (the
+  // share of its own memory the system grants a program kept). What other programs hold of this card is not taken off it:
+  // they are this machine's (other windows of the lab's), not the imitated machine's.
+  const bool described = SUCCEEDED(adapter3_->GetDesc1(&desc)) && desc.DedicatedVideoMemory > 0;
+  if (described && cardMemory_ > 0) {
+    *budget = std::min<uint64_t>(*budget, static_cast<uint64_t>(static_cast<double>(*budget) * static_cast<double>(cardMemory_) /
+                                                                static_cast<double>(desc.DedicatedVideoMemory)));
+    return true;
+  }
+  if (described && CardMemoryUsedByAll(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart, &all)) {
     const uint64_t card = desc.DedicatedVideoMemory, left = card > all ? card - all : 0;
     *budget = std::min<uint64_t>(*budget, info.CurrentUsage + left);
   }
   return true;
+}
+
+// [cardlog] (gfx.h, Device::Report) Everything read here is asked of the system and the driver now; what they do not answer is
+// said so.
+std::vector<std::string> D3D12Device::Report() {
+  std::vector<std::string> out;
+  char buf[640];
+  const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+  // the backend and its level
+  const auto levelName = [](int l) {
+    return l ? std::to_string(l >> 12) + "_" + std::to_string((l >> 8) & 0xf) : std::string("not read");
+  };
+  const std::string model = shaderModel_ ? std::to_string(shaderModel_ >> 4) + "." + std::to_string(shaderModel_ & 0xf) : std::string("not read");
+  snprintf(buf, sizeof buf, "backend: Direct3D 12, the card's highest feature level %s (the device made at 11_0), highest shader model %s; shaders by %s",
+           levelName(featureLevel_).c_str(), model.c_str(), dxil_ ? "DXC (DXIL, shader model 6.0; 6.5 where they trace rays)" : "Direct3D's old compiler (FXC, 5.1)");
+  out.push_back(buf);
+  // the card
+  DXGI_ADAPTER_DESC1 d = {};
+  const bool described = adapter3_ && SUCCEEDED(adapter3_->GetDesc1(&d));
+  if (described) {
+    const char* maker = d.VendorId == 0x10de ? "NVIDIA" : d.VendorId == 0x1002 || d.VendorId == 0x1022 ? "AMD" : d.VendorId == 0x8086 ? "Intel"
+                        : d.VendorId == 0x5143 ? "Qualcomm" : d.VendorId == 0x1414 ? "Microsoft" : "another maker";
+    snprintf(buf, sizeof buf, "adapter: %s, vendor 0x%04x (%s), device 0x%04x, subsystem 0x%08x, revision 0x%02x, adapter LUID %08lx:%08lx", adapterName_.c_str(),
+             d.VendorId, maker, d.DeviceId, d.SubSysId, d.Revision, static_cast<long>(d.AdapterLuid.HighPart), d.AdapterLuid.LowPart);
+    out.push_back(buf);
+    if (cardMemory_ > 0)
+      snprintf(buf, sizeof buf, "memory: its own %.0f MB IMITATED (--card-memory; the card's real own memory %.0f MB), the computer's it may use %.0f MB, "
+               "its own set aside in the computer's %.0f MB", mb(cardMemory_), mb(d.DedicatedVideoMemory), mb(d.SharedSystemMemory), mb(d.DedicatedSystemMemory));
+    else
+      snprintf(buf, sizeof buf, "memory: its own %.0f MB, the computer's it may use %.0f MB, its own set aside in the computer's %.0f MB", mb(d.DedicatedVideoMemory),
+               mb(d.SharedSystemMemory), mb(d.DedicatedSystemMemory));
+    out.push_back(buf);
+  } else {
+    out.push_back("adapter: " + adapterName_ + " (the adapter's description could not be read: no vendor, device or memory sizes)");
+  }
+  // its memory now: the system's budget for this program and its use, of the card's own memory and of the computer's
+  DXGI_QUERY_VIDEO_MEMORY_INFO local = {}, shared = {};
+  if (adapter3_ && SUCCEEDED(adapter3_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+      SUCCEEDED(adapter3_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared))) {
+    uint64_t budget = local.Budget, used = local.CurrentUsage;
+    if (cardMemory_ > 0 && described && d.DedicatedVideoMemory > 0)  // (as MemoryBudget scales it; without its look at the other programs)
+      budget = std::min<uint64_t>(budget, static_cast<uint64_t>(static_cast<double>(budget) * static_cast<double>(cardMemory_) / static_cast<double>(d.DedicatedVideoMemory)));
+    snprintf(buf, sizeof buf, "memory now: of the card's own, the system's budget for this program %.0f MB%s, used %.0f MB (reserved %.0f MB); of the "
+             "computer's, budget %.0f MB, used %.0f MB", mb(budget), budget != local.Budget ? " (scaled from the real one by --card-memory)" : "", mb(used),
+             mb(local.CurrentReservation), mb(shared.Budget), mb(shared.CurrentUsage));
+    out.push_back(buf);
+  } else {
+    out.push_back("memory now: not known (the system did not answer QueryVideoMemoryInfo)");
+  }
+  CardMemoryWarmUp();  // (what all programs use of the card: asked when a map has opened, World::Open; read ready on a thread now)
+  // the driver
+  LARGE_INTEGER umd = {};
+  if (adapter3_ && SUCCEEDED(adapter3_->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd))) {
+    const unsigned a = static_cast<unsigned>(umd.HighPart) >> 16, b = static_cast<unsigned>(umd.HighPart) & 0xffff,
+                   c = static_cast<unsigned>(umd.LowPart) >> 16, e = static_cast<unsigned>(umd.LowPart) & 0xffff;
+    snprintf(buf, sizeof buf, "driver: user-mode driver version %u.%u.%u.%u", a, b, c, e);
+    std::string line = buf;
+    if (described && d.VendorId == 0x10de) {  // (NVIDIA's own number: the last five digits of the last two parts, as 560.94)
+      const unsigned n = (c % 10) * 10000 + e;
+      snprintf(buf, sizeof buf, " (NVIDIA's %u.%02u)", n / 100, n % 100);
+      line += buf;
+    }
+    out.push_back(line);
+  } else {
+    out.push_back("driver: its version could not be read (CheckInterfaceSupport refused)");
+  }
+  // ray tracing
+  if (rayTracing_)
+    out.push_back("ray tracing: yes (Direct3D raytracing tier " + std::to_string(rayTier_ / 10) + "." + std::to_string(rayTier_ % 10) +
+                  ", inline ray queries with shader model 6.5): the looks that trace rays can be drawn");
+  else
+    out.push_back("ray tracing: NO: " + rayWhyNot_ + "; the looks that trace rays fall back (the looks' report says each)");
+  // the shader compiler and its cache
+  for (std::string& line : ShaderReport(shaderCache_)) out.push_back(std::move(line));
+  // the window's output
+  DXGI_SWAP_CHAIN_DESC1 sc = {};
+  if (swapChain_ && SUCCEEDED(swapChain_->GetDesc1(&sc))) {
+    snprintf(buf, sizeof buf, "output: %ux%u, swap chain %s (DXGI format %d), %u buffers, flip-discard, vsync %s, tearing %s by the system%s; "
+             "the latency limiter %s", sc.Width, sc.Height, sc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? "RGBA8" : "of another format", static_cast<int>(sc.Format),
+             sc.BufferCount, vsync_ ? "on" : "off", tearing_ ? "allowed" : "NOT allowed", tearing_ ? " (used without vsync: how variable refresh takes the "
+             "frames as they come; whether the screen has variable refresh, G-Sync or FreeSync, is not known to the program)" : "",
+             latency_ ? "on" : "off");
+    out.push_back(buf);
+  } else {
+    out.push_back("output: the swap chain's description could not be read");
+  }
+  Com<IDXGIOutput> output;
+  Com<IDXGIOutput6> output6;
+  DXGI_OUTPUT_DESC1 od = {};
+  if (swapChain_ && SUCCEEDED(swapChain_->GetContainingOutput(output.Put())) && SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(output6.Put()))) &&
+      SUCCEEDED(output6->GetDesc1(&od))) {
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof mode;
+    const bool moded = EnumDisplaySettingsW(od.DeviceName, ENUM_CURRENT_SETTINGS, &mode) != FALSE;
+    char name[64] = {};
+    WideCharToMultiByte(CP_UTF8, 0, od.DeviceName, -1, name, sizeof name, nullptr, nullptr);
+    const bool hdr = od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    snprintf(buf, sizeof buf, "screen: %s, desktop %ldx%ld at %s Hz, %u bits a colour, %s (the picture is drawn in plain 8-bit colours either way)", name,
+             od.DesktopCoordinates.right - od.DesktopCoordinates.left, od.DesktopCoordinates.bottom - od.DesktopCoordinates.top,
+             moded ? std::to_string(mode.dmDisplayFrequency).c_str() : "?", od.BitsPerColor, hdr ? "HDR on" : "HDR off");
+    out.push_back(buf);
+  } else {
+    out.push_back("screen: the window's screen could not be read (no output contains it now)");
+  }
+  out.push_back(SystemLine());
+  return out;
 }
 
 // [head2] Extra windows (gfx.h, the interface's request 48: the original's head 1 on the second screen). Each a swap chain
@@ -4436,6 +4788,23 @@ void D3D12Device::ShowExtras(bool present) {
 }
 
 }  // namespace
+
+// [vram] (gfx.h, Device::AdapterMemory) The adapter D3D12Device::Init would pick, by the same walk, and its dedicated
+// memory; no device is made (D3D12CreateDevice with no device asked for only says whether one could be).
+uint64_t D3D12AdapterMemory() {
+  Com<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.Put())))) return 0;
+  Com<IDXGIFactory6> factory6;
+  if (FAILED(factory->QueryInterface(IID_PPV_ARGS(factory6.Put())))) return 0;
+  for (UINT i = 0;; ++i) {
+    Com<IDXGIAdapter1> a;
+    if (factory6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(a.Put())) == DXGI_ERROR_NOT_FOUND) break;
+    DXGI_ADAPTER_DESC1 d;
+    if (FAILED(a->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+    if (SUCCEEDED(D3D12CreateDevice(a.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) return static_cast<uint64_t>(d.DedicatedVideoMemory);
+  }
+  return 0;
+}
 
 std::unique_ptr<Device> CreateD3D12Device(const DeviceDesc& desc, std::string* error) {
   auto d = std::make_unique<D3D12Device>();

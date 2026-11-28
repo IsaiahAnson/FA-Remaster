@@ -54,25 +54,127 @@ for _, option in import('/lua/ui/lobby/lobbyOptions.lua').globalOpts do
     options[option.key] = option
 end
 check("the game's own options are there", options.FogOfWar ~= nil and options.Victory ~= nil, true)
-for _, key in {'RemasterDayStart', 'RemasterDayLength', 'RemasterWeather', 'RemasterMapEdge'} do
+for _, key in {'RemasterDayStart', 'RemasterDayLength', 'RemasterWeather', 'RemasterMapEdge', 'RemasterWatchAfterDefeat'} do
     local option = options[key]
     local default = option and option.values[option.default]
     check("the option " .. key .. " is in the list with a default", default ~= nil, true)
 end
+check("Watch after Defeat is on unless chosen (Chris's pick), Off the original's way", options.RemasterWatchAfterDefeat.values[options.RemasterWatchAfterDefeat.default].key .. " " ..
+    options.RemasterWatchAfterDefeat.values[2].key, 'on off')
 check("a game starts in the morning unless chosen (Chris, 2026-10-18)", options.RemasterDayStart.values[options.RemasterDayStart.default].key, 'morning')
 check("and the map's own light is the first choice", options.RemasterDayStart.values[1].key, 'map')
 check("a day takes twenty minutes unless chosen", options.RemasterDayLength.values[options.RemasterDayLength.default], '20')
 check("the map's edge has no machinery unless chosen (Chris's choice)", options.RemasterMapEdge.values[options.RemasterMapEdge.default].key, 'beyond')
 check("and the original's frame is the other choice", options.RemasterMapEdge.values[2].key, 'frame')
+check("and the mirrored map, the earlier look, the third (the sculpted land is the first's since 2026-11-10)", options.RemasterMapEdge.values[3].key, 'mirror')
+check("the first says so", string.find(options.RemasterMapEdge.values[1].help, "sculpted land", 1, true) ~= nil, true)
 
--- The program's own looks: options of each player in the Options menu's Video tab, applied at
--- the start (optionslogic.Apply) and when changed.
+-- The program's own looks: options of each player in the Options menu's Remastered tab (after Video; Chris,
+-- 2026-11-08), applied at the start (optionslogic.Apply) and when changed. One map of both tabs (the game's
+-- own graphics settings stay in Video; headers have the key '').
 local video = {}
-for _, item in import('/lua/options/options.lua').options.video.items do
-    video[item.key] = item
+for _, tab in {'video', 'remaster'} do
+    for _, item in import('/lua/options/options.lua').options[tab].items do
+        video[item.key] = item
+    end
+end
+-- The Remastered tab itself (docs/ui-options-layout.md): after Video, the game's Video again its own, every key a
+-- preset level sets on the preset's own page, each option in one tab only, eight sections, and our tips shown
+do
+    local O = import('/lua/options/options.lua')
+    check("the tabs: gameplay, ui, video, remaster, sound", table.concat(O.optionsOrder, " "), "gameplay ui video remaster sound")
+    check("the Remastered tab's title", O.options.remaster.title, "Remastered")
+    local inVideo = {}
+    for _, item in O.options.video.items do
+        if type(item.key) == 'string' and string.find(item.key, '^remaster_') then table.insert(inVideo, item.key) end
+    end
+    check("the Video tab has none of ours but the signpost to the Remastered tab", table.concat(inVideo, " "), "remaster_show_tab")
+    local last, beforeLast = O.options.video.items[table.getn(O.options.video.items)], O.options.video.items[table.getn(O.options.video.items) - 1]
+    check("Video ends with the header FA Remastered and its Show button", beforeLast.type .. " " .. beforeLast.title .. " | " ..
+        last.type .. " " .. last.custom.text, "header FA Remastered | button Show")
+    local remaster, headers, empty, more = {}, {}, 0, false
+    local items = O.options.remaster.items
+    check("its first row: Go to Section", items[1].key .. " " .. items[1].type, "remaster_goto_section toggle")
+    for i, item in items do
+        if item.type == 'header' then
+            table.insert(headers, item.title)
+            if item.title == "More" then more = true end
+            if not items[i + 1] or items[i + 1].type == 'header' then empty = empty + 1 end
+        else
+            remaster[item.key] = item
+        end
+    end
+    check("eight sections under the game's header rows", table.concat(headers, "|"),
+        "Preset|Display & Performance|Sky & Light|Ground & Weather|Water|Effects & Battle|Units & Readability|Picture & Camera")
+    check("the Preset is the first option of the tab, under its header", items[2].type .. " " .. items[2].title .. " " .. tostring(items[3].key), "header Preset remaster_preset")
+    do
+        local rates = {}
+        for _, s in remaster.remaster_frame_rate.custom.states do table.insert(rates, tostring(s.key)) end
+        check("Frame Rate's choices", table.concat(rates, " "), "vsync uncapped 60 90 120 144 165 240")
+    end
+    check("none empty, and no look left over for a section More", empty .. " " .. tostring(more), "0 false")
+    check("Go to Section names the eight", table.getn(items[1].custom.states) .. " " .. items[1].custom.states[5].text, "8 Water")
+    check("61 rows: Go to Section, 8 headers, 52 options", table.getn(items), 61)
+    check("Haze & Mist is on the tab, set by no preset level (a taste setting)", tostring(remaster.remaster_haze_mist ~= nil) .. " " ..
+        tostring(O.RemasterPresetValues(4).remaster_haze_mist) .. " " .. tostring(O.RemasterPresetValues(0).remaster_haze_mist), "true nil nil")
+    local missing = {}
+    for key in O.RemasterPresetValues(4) do
+        if not remaster[key] then table.insert(missing, key) end
+    end
+    if not remaster.remaster_preset then table.insert(missing, 'remaster_preset') end
+    check("every key a preset level sets is on the preset's tab", table.concat(missing, " "), "")
+    -- the six of Display & Performance are exactly the ones no level touches
+    local before, touched, inSection = {}, {}, false
+    for i = 1, table.getn(items) do
+        if items[i].type == 'header' then
+            inSection = items[i].title == "Display & Performance"
+        elseif inSection then
+            table.insert(before, items[i].key)
+            if O.RemasterPresetValues(4)[items[i].key] ~= nil or O.RemasterPresetValues(0)[items[i].key] ~= nil then
+                table.insert(touched, items[i].key)
+            end
+        end
+    end
+    check("Display & Performance: six, none set by a preset level", table.getn(before) .. " [" .. table.concat(touched, " ") .. "]", "6 []")
+    local seen, twice = {}, {}
+    for _, tabKey in O.optionsOrder do
+        for _, item in O.options[tabKey].items do
+            if item.type ~= 'header' then
+                if seen[item.key] then table.insert(twice, item.key) end
+                seen[item.key] = tabKey
+            end
+        end
+    end
+    check("every option in one tab only", table.concat(twice, " "), "")
+    check("ours in Interface and Gameplay stayed there", tostring(seen.remaster_color_vision) .. " " .. tostring(seen.remaster_path_preview)
+        .. " " .. tostring(seen.remaster_score_extras) .. " " .. tostring(seen.remaster_import_faf_keys) .. " " .. tostring(seen.remaster_sim_order),
+        "ui ui ui ui gameplay")
+    local function headerAbove(tabKey, key)
+        local h = nil
+        for _, item in O.options[tabKey].items do
+            if item.type == 'header' then h = item.title end
+            if item.key == key then return h end
+        end
+    end
+    check("each under a header FA Remastered", tostring(headerAbove('ui', 'remaster_color_vision')) .. "|" ..
+        tostring(headerAbove('ui', 'remaster_import_faf_keys')) .. "|" .. tostring(headerAbove('gameplay', 'remaster_sim_order')),
+        "FA Remastered|FA Remastered|FA Remastered")
+    local Tips = import('/lua/ui/help/tooltips.lua').Tooltips
+    local tipless, wrong = {}, {}
+    for _, tabKey in O.optionsOrder do
+        for _, item in O.options[tabKey].items do
+            if type(item.key) == 'string' and string.find(item.key, '^remaster_') then
+                local t = Tips['options_' .. item.key]
+                if not item.tip then table.insert(tipless, item.key)
+                elseif not t or t.description ~= item.tip or t.title ~= item.title then table.insert(wrong, item.key) end
+            end
+        end
+    end
+    check("every option of ours has a tip", table.concat(tipless, " "), "")
+    check("and the dialog's tooltip shows it (Tooltips['options_' .. key])", table.concat(wrong, " "), "")
 end
 for _, key in {'remaster_effects', 'remaster_effects_quality', 'remaster_tracers', 'remaster_rich_ground', 'remaster_snow_tracks'} do
-    check("the Video tab has " .. key, video[key] ~= nil and video[key].set ~= nil, true)
+    check("the Remastered tab has " .. key, video[key] ~= nil and video[key].set ~= nil, true)
 end
 check("the remastered effects are on unless chosen", video.remaster_effects and video.remaster_effects.default, 1)
 check("the options took effect at the start", moho64ui_Looks().remasteredEffects, true)
@@ -82,11 +184,11 @@ video.remaster_tracers.set('remaster_tracers', 1, false)
 video.remaster_effects_quality.set('remaster_effects_quality', 0.5, false)
 check("and the effects quality follows", moho64ui_Looks().effectsQuality, 0.5)
 video.remaster_effects_quality.set('remaster_effects_quality', 1, false)
-check("the Video tab has Upscaling (FSR 1), off unless chosen", video.remaster_upscale and video.remaster_upscale.default, 1)
+check("the Remastered tab has Render Scale (FSR 1 or FSR 3 scale it up), off unless chosen", video.remaster_upscale and video.remaster_upscale.default, 1)
 -- FSR 3 (the renderer's request 30): off unless chosen; on, the scene is drawn with one sample a pixel
 -- (FAF 3840, 2026-11-04: new games are made by 3840's rules, and the menus name that version too: Chris)
 check("the front end's GetVersion: the version new games are made with", GetVersion(), "1.5.3840")
-check("the Video tab has Temporal Upscaling (FSR 3), off unless chosen", video.remaster_temporal_upscale and video.remaster_temporal_upscale.default, 0)
+check("the Remastered tab has Temporal Upscaling (FSR 3), off unless chosen", video.remaster_temporal_upscale and video.remaster_temporal_upscale.default, 0)
 video.remaster_temporal_upscale.set('remaster_temporal_upscale', 1, false)
 check("on: FSR 3, and the anti-aliasing gives way (one sample a pixel)", tostring(moho64ui_Looks().temporalUpscale) .. " " .. moho64ui_Looks().samplesDrawn, "true 1")
 video.remaster_temporal_upscale.set('remaster_temporal_upscale', 0, false)
@@ -97,7 +199,7 @@ check("off again: the anti-aliasing's samples (one while Frame Generation is on)
 for _, key in {'remaster_atmosphere', 'remaster_soft_shadows', 'remaster_weather_effects', 'remaster_ground_detail',
                'remaster_water_ripples', 'remaster_lens', 'remaster_battle_effects', 'remaster_energy_shields',
                'remaster_hidden_outlines'} do
-    check("the Video tab has " .. key .. ", on unless chosen", video[key] and video[key].default, 1)
+    check("the Remastered tab has " .. key .. ", on unless chosen", video[key] and video[key].default, 1)
 end
 check("Frame Generation off unless chosen", video.remaster_frame_generation.default, 0)
 check("Sea Sparkle off unless chosen (Chris, 2026-11-06: the sea is better without it)", video.remaster_sea_sparkle and video.remaster_sea_sparkle.default, 0)
@@ -109,14 +211,17 @@ do  -- (Chris, 2026-11-06: it adds input delay; no preset level, Ultra included,
 end
 -- The renderer's looks from Chris's big test (2026-11-01): each on unless chosen, the earlier look kept as Off, in no
 -- preset level; at the start the program has their defaults (the test's preferences choose none of them)
-for _, key in {'remaster_ocean_glitter', 'remaster_shore_soak', 'remaster_gateway', 'remaster_ghost_look', 'remaster_guide',
+for _, key in {'remaster_ocean_glitter', 'remaster_shore_soak', 'remaster_gateway', 'remaster_warpin_colours', 'remaster_water_mirror', 'remaster_ghost_look', 'remaster_guide',
                'remaster_cloak_look', 'remaster_stealth_veil', 'remaster_unit_detail', 'remaster_cloud_layout', 'remaster_storm_clouds', 'remaster_night_sky'} do
-    check("the Video tab has " .. key .. ", on unless chosen", video[key] and video[key].set ~= nil and video[key].default, 1)
+    check("the Remastered tab has " .. key .. ", on unless chosen", video[key] and video[key].set ~= nil and video[key].default, 1)
 end
 check("Shield Bending: Subtle unless chosen, of Off, Subtle and Full", video.remaster_shield_bend and
     video.remaster_shield_bend.default .. " " .. table.getn(video.remaster_shield_bend.custom.states), "1 3")
 check("Unit Glow at Night: a slider, 75 of 100 unless chosen", video.remaster_unit_glow and
     video.remaster_unit_glow.type .. " " .. video.remaster_unit_glow.default .. " " .. video.remaster_unit_glow.custom.max, "slider 75 100")
+check("Haze & Mist: a slider, 100 of 0..200 in steps of 10 unless chosen", video.remaster_haze_mist and
+    video.remaster_haze_mist.type .. " " .. video.remaster_haze_mist.default .. " " .. video.remaster_haze_mist.custom.min .. " " ..
+    video.remaster_haze_mist.custom.max .. " " .. video.remaster_haze_mist.custom.inc, "slider 100 0 200 10")
 check("Sharpen: a slider, 50 of 100 unless chosen", video.remaster_sharpen and
     video.remaster_sharpen.type .. " " .. video.remaster_sharpen.default .. " " .. video.remaster_sharpen.custom.max, "slider 50 100")
 do
@@ -126,6 +231,18 @@ do
         " " .. tostring(l.unitDetail) .. " " .. tostring(l.cloudMix) .. " " .. tostring(l.stormCells) .. " " .. tostring(l.starryNight),
         "true true true true true true true true true true true true")
     check("Shield Bending Subtle, the units' glow 0.75, sharpening 0.5", l.shieldBend .. " " .. l.unitGlow .. " " .. l.sharpen, "1 0.75 0.5")
+    -- Cloud Layout (the renderer's requests 56 and 75): Mixed unless chosen; Varied and Even reach the program
+    check("Cloud Layout starts Mixed", tostring(l.cloudLayout) .. " " .. tostring(l.cloudMix), "1 true")
+    local states = {}
+    for _, s in video.remaster_cloud_layout.custom.states do table.insert(states, s.text .. "=" .. tostring(s.key)) end
+    check("its three choices, Mixed the default", table.concat(states, " ") .. " | " .. tostring(video.remaster_cloud_layout.default), "Even=0 Mixed=1 Varied=2 | 1")
+    video.remaster_cloud_layout.set('remaster_cloud_layout', 2, false)
+    check("Varied is 2 in the program", tostring(moho64ui_Looks().cloudLayout) .. " " .. tostring(moho64ui_Looks().cloudMix), "2 true")
+    video.remaster_cloud_layout.set('remaster_cloud_layout', 0, false)
+    check("Even is 0", tostring(moho64ui_Looks().cloudLayout) .. " " .. tostring(moho64ui_Looks().cloudMix), "0 false")
+    video.remaster_cloud_layout.set('remaster_cloud_layout', 1, false)
+    check("and Mixed 1 again", moho64ui_Looks().cloudLayout, 1)
+    check("the haze and mist as made", l.hazeMist, 1)
 end
 video.remaster_ocean_glitter.set('remaster_ocean_glitter', 0, false)
 video.remaster_ghost_look.set('remaster_ghost_look', 0, false)
@@ -145,6 +262,17 @@ video.remaster_sharpen.set('remaster_sharpen', 0, false)
 check("the sliders at 100 and 0: the earlier glow, no sharpening", moho64ui_Looks().unitGlow .. " " .. moho64ui_Looks().sharpen, "1 0")
 video.remaster_unit_glow.set('remaster_unit_glow', 75, false)
 video.remaster_sharpen.set('remaster_sharpen', 50, false)
+video.remaster_haze_mist.set('remaster_haze_mist', 0, false)
+check("Haze & Mist at 0 in the menu: clear air", moho64ui_Looks().hazeMist, 0)
+video.remaster_haze_mist.set('remaster_haze_mist', 200, false)
+check("at 200: twice as thick", moho64ui_Looks().hazeMist, 2)
+ConExecute("remaster_haze_mist 7")
+check("the console's remaster_haze_mist stays inside 0..2", moho64ui_Looks().hazeMist, 2)
+ConExecute("remaster_haze_mist 0.6")
+ConExecute("remaster_haze_mist")
+check("and the bare name keeps the amount", string.format("%.2f", moho64ui_Looks().hazeMist), "0.60")
+video.remaster_haze_mist.set('remaster_haze_mist', 100, false)
+check("back at 100: as made", moho64ui_Looks().hazeMist, 1)
 ConExecute("remaster_shield_bend full")
 check("the console's remaster_shield_bend takes the words", moho64ui_Looks().shieldBend, 2)
 ConExecute("remaster_shield_bend subtle")
@@ -202,6 +330,23 @@ do
     check("Medium without Sharpen", line(2), "1 1 1 75 0 1 1 1 1 1 0 1 1 1 1")
     check("Low without Shore Soak too", line(1), "1 0 1 75 0 1 1 1 1 1 0 1 1 1 1")
     check("Off: the earlier looks, Ghost and Cloak the original's", line(0), "0 0 2 100 0 0 1 0 1 0 0 0 0 0 0")
+    -- Warp-in in Faction Colours (the renderer's request 67, 2026-11-10): on from Low up, the earlier warp-in in Off
+    check("Warp-in in Faction Colours: off in Off, on from Low", O.RemasterPresetValues(0).remaster_warpin_colours .. " " ..
+        O.RemasterPresetValues(1).remaster_warpin_colours .. " " .. O.RemasterPresetValues(4).remaster_warpin_colours, "0 1 1")
+    check("the program has it on at the start", moho64ui_Looks().warpInColours, true)
+    video.remaster_warpin_colours.set('remaster_warpin_colours', 0, false)
+    check("Off chosen in the menu reaches the program", moho64ui_Looks().warpInColours, false)
+    video.remaster_warpin_colours.set('remaster_warpin_colours', 1, false)
+    check("and On again", moho64ui_Looks().warpInColours, true)
+    -- Effects Mirrored in Water (the renderer's request 69, 2026-11-10): on from Medium up by its cost, off below
+    check("Effects Mirrored in Water: off in Off and Low, on from Medium", O.RemasterPresetValues(0).remaster_water_mirror .. " " ..
+        O.RemasterPresetValues(1).remaster_water_mirror .. " " .. O.RemasterPresetValues(2).remaster_water_mirror .. " " ..
+        O.RemasterPresetValues(4).remaster_water_mirror, "0 0 1 1")
+    check("the program has it on at the start", moho64ui_Looks().waterFxMirror, true)
+    video.remaster_water_mirror.set('remaster_water_mirror', 0, false)
+    check("Off chosen in the menu reaches the program", moho64ui_Looks().waterFxMirror, false)
+    ConExecute("remaster_water_mirror 1")
+    check("and its console command sets it on again", moho64ui_Looks().waterFxMirror, true)
 end
 check("the Photographic Look: Off unless chosen, and its five choices", video.remaster_photo_look and
     video.remaster_photo_look.default .. " " .. table.getn(video.remaster_photo_look.custom.states), "0 5")
@@ -228,7 +373,7 @@ do
 end
 check("Ray Tracing on unless chosen, where the card can", video.remaster_ray_tracing.default, moho64ui_RayTracingSupported() == false and 0 or 1)
 -- The Remastered Preset (Chris, 2026-10-17): the new looks set together; Custom (5) by default leaves them
-check("the Video tab has the Remastered Preset, Ultra unless chosen", video.remaster_preset and video.remaster_preset.default, 4)
+check("the Remastered tab has the Remastered Preset, Ultra unless chosen", video.remaster_preset and video.remaster_preset.default, 4)
 do
     local O = import('/lua/options/options.lua')
     local off, high, ultra = O.RemasterPresetValues(0), O.RemasterPresetValues(3), O.RemasterPresetValues(4)
@@ -291,21 +436,21 @@ video.shadow_quality.set('shadow_quality', 3, false)
 video.level_of_detail.set('level_of_detail', 2, false)
 video.fidelity.set('fidelity', 2, false)
 -- The renderer's whole look: remastered unless chosen, the original's one click away
-check("the Video tab has Look, Remastered unless chosen", video.remaster_look and video.remaster_look.default, 'remastered')
+check("the Remastered tab has Look, Remastered unless chosen", video.remaster_look and video.remaster_look.default, 'remastered')
 video.remaster_look.set('remaster_look', 'original', false)
 check("Look Original gives the renderer's original look", moho64ui_Looks().originalLook, true)
 video.remaster_look.set('remaster_look', 'remastered', false)
 check("and back", moho64ui_Looks().originalLook, false)
 -- The graphics API: Direct3D 12 unless chosen (Chris's choice), or Vulkan
-check("the Video tab has Graphics API, Direct3D 12 unless chosen", video.remaster_graphics_api and video.remaster_graphics_api.default, 'd3d12')
+check("the Remastered tab has Graphics API, Direct3D 12 unless chosen", video.remaster_graphics_api and video.remaster_graphics_api.default, 'd3d12')
 check("the pictures are drawn with Direct3D 12 at the start", moho64ui_Looks().vulkan, false)
 video.remaster_graphics_api.set('remaster_graphics_api', 'vulkan', false)
 check("Vulkan chosen: the next picture is drawn with Vulkan", moho64ui_Looks().vulkan, true)
 video.remaster_graphics_api.set('remaster_graphics_api', 'd3d12', false)
 check("and back", moho64ui_Looks().vulkan, false)
 -- The frame rate: vertical sync unless chosen (Chris's choice), uncapped, or a cap
-check("the Video tab has Frame Rate, vertical sync unless chosen", video.remaster_frame_rate and video.remaster_frame_rate.default, 'vsync')
-do  -- (as the profile has it: the suite's copy is Chris's, who may have chosen another)
+check("the Remastered tab has Frame Rate, vertical sync unless chosen", video.remaster_frame_rate and video.remaster_frame_rate.default, 'vsync')
+do  -- (as the profile has it: the suite's template may have chosen another)
     local chosen = (import('/lua/user/prefs.lua').GetFromCurrentProfile('options') or {}).remaster_frame_rate or 'vsync'
     check("the window keeps to the screen's rate at the start, unless the profile chose otherwise", moho64ui_Looks().verticalSync, chosen == 'vsync')
 end
@@ -316,7 +461,7 @@ check("uncapped has no shortest frame", moho64ui_Looks().frameMs, 0)
 video.remaster_frame_rate.set('remaster_frame_rate', 'vsync', false)
 check("and back to vertical sync", moho64ui_Looks().verticalSync, true)
 -- Low Latency (the renderer's latency limiter, render 0ed9975): on unless chosen, in no preset level
-check("the Video tab has Low Latency, on unless chosen", video.remaster_low_latency and video.remaster_low_latency.default, 1)
+check("the Remastered tab has Low Latency, on unless chosen", video.remaster_low_latency and video.remaster_low_latency.default, 1)
 check("the window's pictures are told so at the start", moho64ui_Looks().lowLatency, true)
 video.remaster_low_latency.set('remaster_low_latency', 0, false)
 check("Low Latency off in the menu reaches the program", moho64ui_Looks().lowLatency, false)
@@ -329,7 +474,7 @@ do
     check("Low Latency is in no preset level", inAny, false)
 end
 -- Options the remastered picture does its own way are not in the menu; the glow is on unless chosen
-for _, key in {'shadow_resolution', 'shadow_render_distance', 'render_skydome'} do
+for _, key in {'shadow_resolution', 'shadow_render_distance', 'render_skydome', 'vsync', 'frametime'} do
     check("the Video tab leaves out " .. key, video[key], nil)
 end
 check("Bloom Render is on unless chosen", video.bloom_render and video.bloom_render.default, 1)
@@ -358,7 +503,7 @@ check("the display modes are Windowed and one per screen", table.getn(adapter) =
     and string.find(adapter[2].key or '', '^%d+,%d+,%d+$') ~= nil, true)
 check("and a profile that never chose takes the main screen's own", video.primary_adapter.default, adapter[2] and adapter[2].key)
 local second = video.secondary_adapter and video.secondary_adapter.custom and video.secondary_adapter.custom.states or {}
-check("no second screen to choose (no second head yet)", table.getn(second) == 1 and second[1].key == 'disabled', true)
+check("no second screen to choose (no window here: no renderer's second window to show it)", table.getn(second) == 1 and second[1].key == 'disabled', true)
 ConExecute("SC_PrimaryAdapter windowed")
 check("Windowed asks the window to leave a full screen", moho64ui_Looks().displayRequest, 1)
 check("at the size it had as a window (1024x768 when none is kept)", moho64ui_Looks().windowedWidth .. "x" .. moho64ui_Looks().windowedHeight, "1024x768")
@@ -366,6 +511,32 @@ ConExecute("SC_PrimaryAdapter " .. (adapter[2] and adapter[2].key or "1,1,1"))
 check("a mode asks for a full screen", moho64ui_Looks().displayRequest, 2)
 ConExecute("SC_PrimaryAdapter overridden")
 check("and Command Line Override asks nothing new", moho64ui_Looks().displayRequest, 2)
+
+-- The window's place (ours, Chris 2026-11-13; the original's keys Windows.Main.*): read at the start for a live window
+-- the command line left free (here by the test's call); its size from width / height, a corner only when both x and
+-- y are there, "maximized" by itself (the original writes it without a corner)
+moho64ui_WindowPlaceRead()
+check("no place kept: no corner known, not maximized, the size as it was",
+    moho64ui_Looks().placeKnown .. " " .. moho64ui_Looks().placeMaximized .. " " .. moho64ui_Looks().windowedWidth .. "x" .. moho64ui_Looks().windowedHeight, "0 0 1024x768")
+SetPreference('Windows.Main.width', 1600)
+SetPreference('Windows.Main.height', 900)
+SetPreference('Windows.Main.maximized', true)
+moho64ui_WindowPlaceRead()
+check("a size and maximized kept: taken, still no corner",
+    moho64ui_Looks().placeKnown .. " " .. moho64ui_Looks().placeMaximized .. " " .. moho64ui_Looks().windowedWidth .. "x" .. moho64ui_Looks().windowedHeight, "0 1 1600x900")
+SetPreference('Windows.Main.x', -1200)
+SetPreference('Windows.Main.y', 40)
+SetPreference('Windows.Main.maximized', false)
+moho64ui_WindowPlaceRead()
+check("a corner kept (left of the main screen too): known",
+    moho64ui_Looks().placeKnown .. " " .. moho64ui_Looks().placeX .. "," .. moho64ui_Looks().placeY .. " " .. moho64ui_Looks().placeMaximized, "1 -1200,40 0")
+-- Alt+Enter (ours): the other mode, as if chosen as the Primary Adapter; the profile's option follows
+local function primaryKept() return (import('/lua/user/prefs.lua').GetFromCurrentProfile('options') or {}).primary_adapter end
+moho64ui_AltEnter(false)
+check("Alt+Enter in a full screen asks for a window, and the option follows", moho64ui_Looks().displayRequest .. " " .. tostring(primaryKept()), "1 windowed")
+moho64ui_AltEnter(true, 0)
+check("Alt+Enter in a window asks for a full screen on its screen, and the option follows",
+    moho64ui_Looks().displayRequest .. " " .. tostring(primaryKept()), "2 " .. tostring(adapter[2] and adapter[2].key))
 
 -- The camera's options and the strategic icons (other tabs of the menu): each does what it says
 local all = {}

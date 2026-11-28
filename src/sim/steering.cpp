@@ -69,10 +69,16 @@ float FpMax(const Unit* u) {
   return static_cast<float>(std::max(f.sizeX, f.sizeZ));
 }
 float Mass(const MotionBlueprint& b) { return b.averageDensity * b.sizeZ * b.sizeY * b.sizeX; }
-// Units that have a land steering (CAiSteeringImpl): mobile, not aircraft.
+// Units that have a land steering (CAiSteeringImpl): mobile, not aircraft. A unit that falls (the motion's state 2,
+// ballistic) keeps its steering: CAiSteeringImpl::OnTick 0x5d32b0 has no test of the motion's state, so the spline goes
+// on handing out a point a beat while CalcMoveBallistic (MotionTick 0x6ba078) moves the unit and leaves the points
+// alone; on landing the unit takes the point due then. Seen (oracle probe P13, FAF 3840 pro replay setons_1): army 6's
+// Aeon T3 engineer 0x600024 (ual0309), let go in the air at 13367, gets its batch toward (914.5, 211.5) at 13370 while it
+// falls and is handed points 3, 4 and 5 at 13373-13375; it lands at 13374 and at 13375 moves onto point 5 (a step of
+// 0.69). Ours left the steering out while the unit fell and made the batch from where it landed, at 13375.
 bool HasSteering(const Unit* u) {
   const MotionBlueprint* b = u->motion.bp;
-  return b && b->mobile() && b->motionType != kMotionAir && !u->motion.ballistic;
+  return b && b->mobile() && b->motionType != kMotionAir;
 }
 UnitCommand* Current(const Unit* u) { return u->commands.empty() ? nullptr : u->commands.front().get(); }
 
@@ -605,6 +611,23 @@ void ReadSameCandidates(const void* obj, void* out) {
   *static_cast<unsigned char*>(out) = same ? 1 : 0;
 }
 
+// MOHO64_SELFBOX_CHECK=1: SurfaceSearch's self test is also made at once (as before 2026-11-27) and the depth every
+// reader takes is compared with it bit for bit (a difference stops the run); the counts go to stderr at exit.
+bool SelfBoxCheck() {
+  static const bool on = getenv("MOHO64_SELFBOX_CHECK") && strcmp(getenv("MOHO64_SELFBOX_CHECK"), "0");
+  return on;
+}
+std::atomic<uint64_t> g_selfDeferred{0}, g_selfMade{0}, g_selfReads{0};
+struct SelfBoxCheckReport {
+  ~SelfBoxCheckReport() {
+    if (SelfBoxCheck())
+      std::fprintf(stderr, "moho64 MOHO64_SELFBOX_CHECK: %llu self tests deferred, %llu of them made for a reader; %llu "
+                   "depth reads compared with the test made at once: all equal\n",
+                   static_cast<unsigned long long>(g_selfDeferred.load()), static_cast<unsigned long long>(g_selfMade.load()),
+                   static_cast<unsigned long long>(g_selfReads.load()));
+  }
+} g_selfBoxCheckReport;
+
 // ProcessSurfaceCollision's search: the entities under the unit's box and what its box test finds, into out (the
 // motion's contact list and the hits DoCollisionsFor acts on). It only reads. One code path for the serial turn (log
 // null: the grid's own marking gather) and for the search made ahead (log: every read the result depends on noted;
@@ -666,8 +689,40 @@ void SurfaceSearch(Sim& sim, Unit* u, bool withProps, SurfaceContacts* out, Read
   } else {
     sim.entityGrid().GatherBox(box.c.x - hx, box.c.z - hz, box.c.x + hx, box.c.z + hz, 1, &cand);
   }
+  // CollectEntitiesInBox 0x721dc0 hands every entity's primitive the same CollisionInfo (esp+0xc), cleared once before
+  // the loop (0x721e5c..0x721e89: normal and depth +0x14 zero) and copied into the result for each entity whose test
+  // passes (0x721f2e..0x721f62). A box primitive (0x4ff260) writes normal and depth when it meets; a sphere (0x4fe860)
+  // writes the normal when IntrBox3Sphere3::Test 0xa41560 passes but the depth only when Find 0xa43420 (zero velocities)
+  // succeeds, which it does only for a sphere centre inside the box (0xa435a9..0x4fe976: depth = r - 0); a sphere that
+  // overlaps a face, an edge or a corner leaves the depth the last test wrote (0xa438e8 / 0xa421e0: "already
+  // intersecting" gives al = 0), 0 when none did. The unit itself is in the list too (no test of self in 0x721dc0; its
+  // own primitive meets its box) and writes the depth in its turn; DoCollisionsFor passes it over (UnitIgnores 0x62eea0).
+  // Ours took the sphere's overlap as its depth. Seen: FAF 3840 pro replay 4v4_1 adrastea 12804, army 5's ual0111
+  // 0x500056 brushing the corner of 0x500076's collision sphere (overlap 0.079), the first entity of its list: the
+  // original's depth is 0 there, no push (it is pushed at 12806); ours pushed it at once.
+  float infoDepth = 0.0f;
+  // The unit's own box test only ever matters as that last depth: its own entry is passed over (below), so its depth
+  // is read only by a later SPHERE that meets the box without its centre inside (the one reader that takes a depth it
+  // did not write), and only if no test in between wrote one (a box that meets, a sphere centre inside, a prop hit).
+  // So the self test (BoxBoxSat: pure, its inputs, the unit's shape and the box, fixed for the whole search) is made
+  // only when such a reader comes with it still the last writer. Before (to 2026-11-27): made at once, on every search
+  // of every moving unit (batch 197): in 6v6_2 about 40 % of the beat time the week's batches added.
+  // (MOHO64_DEBUG_COL on this unit: made at once, so its "sat" line comes where it did.)
+  const bool selfCheck = SelfBoxCheck();
+  bool selfPending = false;
+  Obb selfObb;
+  float eagerDepth = 0.0f;  // (MOHO64_SELFBOX_CHECK: the last depth as the test made at once leaves it)
+  auto selfDepth = [&]() -> float {
+    if (selfPending) {
+      selfPending = false;
+      Vec3 n;
+      float d = 0;
+      if (BoxBoxSat(selfObb, box, &n, &d)) infoDepth = d;
+      if (selfCheck) g_selfMade.fetch_add(1, std::memory_order_relaxed);
+    }
+    return infoDepth;
+  };
   auto visit = [&](Unit* e) {
-    if (e == u) return;
     if (log) {
       log->Derived(&ReadShape, e, sizeof(ShapeRead));
       log->Raw(e->dead);
@@ -689,14 +744,43 @@ void SurfaceSearch(Sim& sim, Unit* u, bool withProps, SurfaceContacts* out, Read
       // DoCollisionsFor skips a hit below 0.001: two hulls crossing corner to corner do not push each other
       Vec3 n;
       static const long dbgSat = getenv("MOHO64_DEBUG_COL") ? atol(getenv("MOHO64_DEBUG_COL")) : -1;
-      g_satDebug = dbgSat >= 0 && static_cast<long>(u->id) == dbgSat;
+      const bool dbgThis = dbgSat >= 0 && static_cast<long>(u->id) == dbgSat;
+      if (e == u && !dbgThis) {  // (the self test, deferred: above)
+        selfObb = o;
+        selfPending = true;
+        if (selfCheck) {
+          g_selfDeferred.fetch_add(1, std::memory_order_relaxed);
+          float d = 0;
+          if (BoxBoxSat(o, box, &n, &d)) eagerDepth = d;
+        }
+        return;  // (its own entry: passed over below)
+      }
+      g_satDebug = dbgThis;
       meets = BoxBoxSat(o, box, &n, &depth);
       if (!meets) depth = 0;
       g_satDebug = false;
+      if (meets) {
+        infoDepth = depth;
+        selfPending = false;
+        eagerDepth = depth;
+      }
     } else if (s.type == ShapeType::Sphere) {
       depth = ObbSphereDepth(box, s.c, s.r);
       meets = depth >= 0;
+      if (meets) {
+        // (Find's inside test 0xa435a9..0xa435d5: |(centre - box centre) . axis| <= extent on all three axes)
+        const Vec3 d = Sub(s.c, box.c);
+        const float hs[3] = {box.h.x, box.h.y, box.h.z};
+        bool inside = true;
+        for (int i = 0; i < 3; ++i) inside = inside && !(hs[i] < std::fabs(Dot(d, box.ax[i])));
+        if (inside) {
+          infoDepth = s.r;
+          selfPending = false;
+          eagerDepth = s.r;
+        }
+      }
     }
+    if (e == u) return;
     // every entity whose primitive meets the box goes into the motion's contact list (0x6b9260: the whole result of
     // CollectEntitiesInBox, touching and edge-to-edge included), the raised-platform search's candidates
     if (meets) out->contacts.push_back(EntityRef(e));
@@ -708,7 +792,17 @@ void SurfaceSearch(Sim& sim, Unit* u, bool withProps, SurfaceContacts* out, Read
            "half %.3f %.3f %.3f r %.3f) depth %.5f",
            sim.tick(), u->id, box.c.x, box.c.y, box.c.z, box.ax[2].x, box.ax[2].z, box.h.x, box.h.y, box.h.z, e->id,
            static_cast<int>(s.type), s.c.x, s.c.y, s.c.z, s.ax[2].x, s.ax[2].z, s.half.x, s.half.y, s.half.z, s.r, depth);
-    if (depth > 0) out->hits.push_back({e, depth});
+    if (!meets) return;
+    const float taken = selfDepth();
+    if (selfCheck) {
+      g_selfReads.fetch_add(1, std::memory_order_relaxed);
+      if (std::memcmp(&taken, &eagerDepth, sizeof taken) != 0) {
+        std::fprintf(stderr, "moho64 MOHO64_SELFBOX_CHECK: beat %u unit %u, entity %u: deferred depth %a, at once %a\n",
+                     sim.tick(), u->id, e->id, static_cast<double>(taken), static_cast<double>(eagerDepth));
+        std::abort();
+      }
+    }
+    if (taken > 0) out->hits.push_back({e, taken});
   };
   for (Entity* e : cand) {
     if (!e) continue;
@@ -718,7 +812,12 @@ void SurfaceSearch(Sim& sim, Unit* u, bool withProps, SurfaceContacts* out, Read
       if (log) log->Derived(&ReadShape, e, sizeof(ShapeRead));  // (a prop: PropHitTest reads its primitive)
       Vec3 n;
       float d = 0;
-      if (PropHitTest(e, box, amn, amx, &n, &d)) out->hits.push_back({nullptr, d, e, n});
+      if (PropHitTest(e, box, amn, amx, &n, &d)) {
+        infoDepth = d;
+        selfPending = false;
+        eagerDepth = d;
+        out->hits.push_back({nullptr, d, e, n});
+      }
     }
   }
 }
@@ -816,7 +915,14 @@ bool WillCollide(const Unit* Y, const Unit* X, const Vec3& vY, const Vec3& pY, c
   }
   if (Dist2(pY, pX) > (r[0] + r[1]) * (r[0] + r[1])) return false;
   for (int i = 0; i < 2; ++i) {
-    const Quat& q = U[i]->orientation;
+    // 0x596b4c..0x596be6: the unit's COMMITTED orientation (Unit+0xa4..+0xb0 = Entity+0x9c..+0xa8, w x y z), the
+    // transform AdvanceCoords writes at the beat's end (step 13): inside the entity stage, after the unit's own
+    // motion, still the one the beat began with (ours: the held shape). Seen (oracle probes PN1 / PN2, FAF 3840 pro
+    // replay 4v4_3 12854): a shell's impact runs shield.lua's IssueClearCommands on 0x1000f0 after both units' motion;
+    // its brake spline's CheckCollisions predicts 0x10005c against it with the committed orientations (q w -0.0099 /
+    // 0.5297 ...): no meeting at k = 0 or 3, one at k = 6 (record due 12860, no Resolve at 12855); ours took the new
+    // orientations, met at k = 0 and side-stepped 0x10005c at 12855.
+    const Quat& q = U[i]->shapeHeld ? U[i]->shapeOri : U[i]->orientation;
     const MotionBlueprint& b = *U[i]->motion.bp;
     float fx = 2 * (q.x * q.z + q.w * q.y), fz = 1 - 2 * (q.x * q.x + q.y * q.y);
     float rx = 1 - 2 * (q.y * q.y + q.z * q.z), rz = 2 * (q.x * q.z - q.w * q.y);
@@ -884,7 +990,14 @@ void PredictWith(Sim& sim, Unit* X, Unit* Y, const SplineView& sx, const SplineV
       prevX = pX;
     }
     if (WillCollide(Y, X, vY, pY, pX, vX, sameForm)) {
-      float dPrev = my.colUnit ? Dist2(pY, my.colPos) : 9999.0f;
+      // 0x597bd5..0x597c2b: the meeting on record counts only while the record's weak link (+0) still holds its unit
+      // (0x57d540); a unit that is gone has cleared the link, and the record's place, left by a reaction that kept the
+      // link (SetCol 0x5d3b40 writes the type and the side-step only), is then 9999 away. Ours asked whether the handle
+      // was set. Seen (oracle probe P14, FAF 3840 pro replay 4v4_1 adrastea): army 0's engineer 0x100 (url0105)
+      // guarding factory 0x3f keeps a record from 12188 whose unit has died; at 12570 0x105's new batch meets it three
+      // beats on: the original puts that on record (due 12573, resolved to a side-step: points from 12573); ours
+      // measured against the dead unit's place, 0.11 from the engineer, passed it over and the engineer stood.
+      float dPrev = sim.FindEntity(my.colUnit) ? Dist2(pY, my.colPos) : 9999.0f;
       if (Dist2(pY, pX) < dPrev) {
         my.colType = 1;
         my.colPos = pX;
@@ -1222,9 +1335,17 @@ void ProcessSplineMovement(Sim& sim, Unit* u) {
     // ACU 0xa00000 lets go of the hold at 3345 when its enhancement has ended and its BuildMobile goal is set; the
     // original's UpdatePath gets (NaN, NaN, NaN) and makes nothing (no Generate), the ACU stands until 3346; ours made a
     // batch toward the waypoint it held before the hold and stepped 0.017.
-    if (m.steerValid && (u->unitStates.Has(US("Moving")) > 0 || u->unitStates.Has(US("Patrolling")) > 0 ||
-                         u->unitStates.Has(US("Attacking")) > 0)) {
-      UpdatePath(sim, u, m.steerTarget, true, GetVal(m));
+    // But UpdatePath makes the spline object first (0x5d369a), batch or not, and the prediction 0x5d3740 follows
+    // (0x5d2e3f) either way. Ours did neither without a target: with no spline object, a SetWaypoints(0, 0) later in
+    // the beat made no brake spline and the unit coasted. Seen (oracle probe P8, 4v4_1 adrastea, FAF 3840): army 0's
+    // Salem 0x2ad (urs0201) walks ashore Immobile through 12031, rolling at 0.25 a beat with no spline; the release at
+    // 12033 leaves an empty spline, the stream's Move replaces its Attack in that beat's command stage (AbortMove ->
+    // SetWaypoints(0, 0)) and the original brakes along its hull (CAiPathSpline::Update mode 3, points handed out at
+    // 12033, 12034, 12035); ours coasted to 12036 and was 0.005 short at 12035.
+    if (u->unitStates.Has(US("Moving")) > 0 || u->unitStates.Has(US("Patrolling")) > 0 ||
+        u->unitStates.Has(US("Attacking")) > 0) {
+      if (m.steerValid) UpdatePath(sim, u, m.steerTarget, true, GetVal(m));
+      else UpdatePathNoTarget(u);
       CheckCollisions(sim, u);
     }
     m.heldLatch = false;
@@ -1314,23 +1435,29 @@ void SteeringNavStageArmy(Sim& sim, int army) { sim.navStageArmy = army; }
 
 // Parallel order's spline snapshot (step 5.2; the navigators' stage takes it too, step 5.3): every unit's spline as
 // the stage begins, what another unit's prediction reads (SeenSpline).
-void SteeringSnapshot(const std::vector<Unit*>& all) {
-  for (Unit* u : all) {
-    UnitMotion& m = u->motion;
-    // (step 5.2b: a unit without a spline needs no points; a changed batch is copied into the buffer kept from the
-    // last beat when nothing else holds it, so most beats allocate nothing)
-    if (m.hasSpline && (u->snapSplineVersion != m.splineVersion || !u->snapSpline)) {
-      if (u->snapSpline && u->snapSpline.use_count() == 1) *u->snapSpline = m.spline;
-      else u->snapSpline = std::make_shared<std::vector<UnitMotion::SplinePoint>>(m.spline);
-      u->snapSplineVersion = m.splineVersion;
-    } else if (!u->snapSpline) {
-      u->snapSpline = std::make_shared<std::vector<UnitMotion::SplinePoint>>();
-      u->snapSplineVersion = 0xffffffffu;
-    }
-    u->snapSplineIdx = m.splineIdx;
-    u->snapHasSpline = m.hasSpline;
-    u->snapSplineMode = m.splineMode;
+void SteeringSnapshotUnit(Unit* u) {
+  UnitMotion& m = u->motion;
+  // (step 5.2b: a unit without a spline needs no points; a changed batch is copied into the buffer kept from the
+  // last beat when nothing else holds it, so most beats allocate nothing)
+  if (m.hasSpline && (u->snapSplineVersion != m.splineVersion || !u->snapSpline)) {
+    if (u->snapSpline && u->snapSpline.use_count() == 1) *u->snapSpline = m.spline;
+    else u->snapSpline = std::make_shared<std::vector<UnitMotion::SplinePoint>>(m.spline);
+    u->snapSplineVersion = m.splineVersion;
+  } else if (!u->snapSpline) {
+    u->snapSpline = std::make_shared<std::vector<UnitMotion::SplinePoint>>();
+    u->snapSplineVersion = 0xffffffffu;
   }
+  u->snapSplineIdx = m.splineIdx;
+  u->snapHasSpline = m.hasSpline;
+  u->snapSplineMode = m.splineMode;
+}
+// (2026-11-13: on the worker pool. A unit's part reads and writes that unit only: its spline and its snapshot copy; the
+// copy's buffer is that unit's own, kept from the last beat when no message holds it, which no other unit's part
+// touches. So any order of the units gives the same snapshots.)
+void SteeringSnapshot(Sim& sim, const std::vector<Unit*>& all) {
+  sim.workers().ParallelFor("steering snapshot", all.size(), 256, [&](size_t b, size_t e, int) {
+    for (size_t i = b; i < e; ++i) SteeringSnapshotUnit(all[i]);
+  });
 }
 
 void SteeringTickUnits(Sim& sim, const std::vector<Unit*>& all) {  // (brain+0xac: creation order inside the army)
@@ -1339,12 +1466,11 @@ void SteeringTickUnits(Sim& sim, const std::vector<Unit*>& all) {  // (brain+0xa
     // Parallel order (docs/parallel-mode.md 3.1, step 5.2): every unit's spline as the stage begins (its snapshot:
     // what another unit's prediction reads), then the turns, which write no other unit (their writes into another
     // are messages), then the stage's commit, in the turns' order.
-    SteeringSnapshot(all);
+    SteeringSnapshot(sim, all);
     std::optional<wtrap::Phase> trap;  // (MOHO64_PAR_WRITETRAP: the turns; the snapshot before and the commit after are serial)
     if (wtrap::On()) trap.emplace(sim.tick(), "steering");
     sim.RunTurns("steering", all.size(), [&](size_t i) {
       Unit* u = all[i];
-      if (u->destroyQueued) return;
       wtrap::Turn trapTurn(u);
       tl_steerTurn = u;
       SteeringTick(sim, u);
@@ -1355,9 +1481,14 @@ void SteeringTickUnits(Sim& sim, const std::vector<Unit*>& all) {  // (brain+0xa
     sim.inSteeringStage = false;
     return;
   }
+  // (A unit whose Destroy is queued still steers in this beat: CAiSteeringImpl::OnTick 0x5d32b0 has no such test, and the
+  // steering task goes only with the unit at the destroy step (or with KillCleanup for a killed one); its own
+  // CheckCollisions does ask (vt+0x2c, 0x5d378e). Seen (probe v3840j_44_nav / _col): 4v4_4 6465, army 0's ship 0x48,
+  // handed to army 6 at the end of 6464 (ChangeUnitArmy: the new 0x600050, the old one destroy-queued), resolves its
+  // record against army 6's 0x60003c at 6465 (0x5d2e9e) and gives that one the brake record (type 5, its spline mode 4
+  // from 6466); ours passed over the old ship and 0x60003c drove on.)
   for (size_t i = 0; i < all.size(); ++i) {
     Unit* u = all[i];
-    if (u->destroyQueued) continue;
     wtrap::Turn trapTurn(u);  // (MOHO64_PAR_WRITETRAP: the unit's own pages writable for its turn)
     SteeringTick(sim, u);
   }

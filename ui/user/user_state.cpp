@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -10,6 +11,9 @@
 #include <thread>
 
 #include "user/keymap.h"
+#include "user/events.h"
+#include "user/notices.h"
+#include "user/retest.h"
 
 #include "core/log.h"
 #include "core/vfs.h"
@@ -102,19 +106,92 @@ int DoscriptAhead(lua_State* L) {
 }
 }  // namespace
 
+double LongFramesVariable() {
+  static const double value = [] {
+    const char* v = std::getenv("MOHO64UI_LONG_FRAMES");
+    if (!v) return -1.0;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "off") return 0.0;
+    char* end = nullptr;
+    const double ms = std::strtod(v, &end);
+    if (end != v) return ms > 0 ? ms : 0.0;  // (a number: "0" is off, no longer 16)
+    return 16.0;                             // (a text that is not a number: as before)
+  }();
+  return value;
+}
+
+namespace {
+bool g_liveWindowRun = false;
+}  // namespace
+
+void SetLiveWindowRun(bool live) { g_liveWindowRun = live; }
+
+bool LongFrameDetail() {
+  const double v = LongFramesVariable();
+  return v > 0 || (v < 0 && g_liveWindowRun);
+}
+
+namespace {
+// The log on at `ms` on this thread (it notes, and the Lua collections are watched from now on).
+void LongFramesOn(LongFrameLog& l, double ms) {
+  l.thresholdMs = ms;
+  l.thread = g_windowThread = std::this_thread::get_id();
+  if (lua_gpg_prof_gc != LongFrameGcHook) g_gcHookBefore = lua_gpg_prof_gc, lua_gpg_prof_gc = LongFrameGcHook;
+}
+}  // namespace
+
 LongFrameLog& LongFrames() {
   static LongFrameLog log = [] {
     LongFrameLog l;
-    if (const char* v = std::getenv("MOHO64UI_LONG_FRAMES")) {
-      l.thresholdMs = std::atof(v) > 0 ? std::atof(v) : 16.0;
-      l.thread = g_windowThread = std::this_thread::get_id();
-      g_gcHookBefore = lua_gpg_prof_gc;
-      lua_gpg_prof_gc = LongFrameGcHook;
-      Logf(LogLevel::Info, "moho64ui: frames longer than %.1f ms are logged (MOHO64UI_LONG_FRAMES)", l.thresholdMs);
+    if (const double v = LongFramesVariable(); v > 0) {
+      LongFramesOn(l, v);
+      Logf(LogLevel::Info, "moho64ui: frames longer than %.1f ms are logged (MOHO64UI_LONG_FRAMES=%s)", l.thresholdMs,
+           std::getenv("MOHO64UI_LONG_FRAMES"));
     }
     return l;
   }();
   return log;
+}
+
+void LongFramesInWindow() {
+  LongFrameLog& l = LongFrames();
+  const double v = LongFramesVariable();
+  if (v < 0 && l.thresholdMs <= 0) {
+    LongFramesOn(l, LongFrameLog::kWindowDefaultMs);
+    Logf(LogLevel::Info,
+         "moho64ui: frames longer than %.1f ms are logged with what ran long in them (a live window's default; "
+         "MOHO64UI_LONG_FRAMES=<ms> sets another, =0 or =off none), at most %d lines a minute",
+         l.thresholdMs, LongFrameLimit::kLines);
+  } else if (v == 0) {
+    Logf(LogLevel::Info, "moho64ui: long frames are not logged (MOHO64UI_LONG_FRAMES=%s)", std::getenv("MOHO64UI_LONG_FRAMES"));
+  }
+}
+
+std::string LongFrameLimit::Tick(double seconds) {
+  if (from < 0 || seconds < from + kMinuteSeconds) return "";
+  std::string line = Flush();
+  from = -1, written = 0;
+  return line;
+}
+
+bool LongFrameLimit::Take(double seconds, double ms, int frame) {
+  if (from < 0) from = seconds, written = 0, held = 0, heldLongestMs = 0, heldLongestFrame = 0;
+  if (written < kLines) return ++written, true;
+  ++held;
+  if (ms > heldLongestMs) heldLongestMs = ms, heldLongestFrame = frame;
+  return false;
+}
+
+std::string LongFrameLimit::Flush() {
+  if (held <= 0) return "";
+  char buf[200];
+  std::snprintf(buf, sizeof buf,
+                "moho64ui: long frames: %d more in the minute from %.1f s not written (at most %d lines a minute), the "
+                "longest %.1f ms (frame %d)",
+                held, from, kLines, heldLongestMs, heldLongestFrame);
+  held = 0, heldLongestMs = 0, heldLongestFrame = 0;
+  return buf;
 }
 
 void LongFrameLog::NoteAside(const std::string& what, double ms) {
@@ -183,6 +260,11 @@ UserState::UserState(Vfs* vfs, Config config) : config_(std::move(config)) {
   RegisterThreadBindings(L, threads_.get());
   RegisterUserClasses(L);
   RegisterPrefsBindings(L);
+  RegisterNoticeBindings(L);
+  RegisterEventBindings(L);
+  RegisterCardMemoryBindings(L);
+  RegisterReportBindings(L);
+  RegisterRetestBindings(L);
   RegisterBasicBindings(L);
   RegisterControlBindings(L);
   RegisterFrameBindings(L);
@@ -279,11 +361,11 @@ bool UserState::BuildSite(const std::string& blueprint, const float at[3], float
   return sim && moho::BuildSiteOf(*sim, blueprint, at, site, canBuild);
 }
 
-bool UserState::Reclaimable(const float at[3], float within, ReclaimableView* out) {
+bool UserState::Reclaimable(const float at[3], float within, ReclaimableView* out, uint32_t armyMask) {
   if (!config_.liveSim) return false;
-  if (auto snap = config_.liveSim->snapshots().Reclaim()) return moho::ReclaimableAt(*snap, at, within, out);
+  if (auto snap = config_.liveSim->snapshots().Reclaim()) return moho::ReclaimableAt(*snap, at, within, out, armyMask);
   Sim* sim = LiveSim("the reclaimable prop (before the first copy)");
-  return sim && moho::ReclaimableAt(*sim, at, within, out);
+  return sim && moho::ReclaimableAt(*sim, at, within, out, armyMask);
 }
 
 UserState* UserState::From(lua_State* L) { return static_cast<UserState*>(lua_getextra(L, 1)); }
@@ -321,6 +403,11 @@ bool UserState::RunString(const std::string& code, const std::string& chunkName)
 void UserState::SetHeadSize(int width, int height) {
   config_.width = width, config_.height = height;
   ui_->Resize(width, height);
+}
+
+void UserState::SetSecondHead(int heads, int width, int height) {
+  config_.heads = heads, config_.head1Width = width, config_.head1Height = height;
+  if (heads >= 2) ui_->Resize(1, width, height);
 }
 
 int UserState::PrecompileScripts(const char* const* names, size_t count) {
@@ -370,9 +457,11 @@ void UserState::LinkSession(const Config& links) {
   config_.pace = links.pace;
   config_.timeline = links.timeline;
   config_.gameMoments = links.gameMoments;
+  config_.watchMoment = links.watchMoment;
   config_.net = links.net;
   config_.multiplayer = links.multiplayer;
   SetHeadSize(links.width, links.height);
+  SetSecondHead(links.heads, links.head1Width, links.head1Height);
 }
 
 bool UserState::StartMainScript() {
@@ -387,8 +476,11 @@ bool UserState::StartMainScript() {
   lua_newtable(L);
   lua_rawset(L, -3);
   lua_setglobal(L, "__EngineStats");
-  if (!ui_->CreateRootFrames(L, config_.width, config_.height)) {
-    Logf(LogLevel::Error, "CUIManager::Init - unable to create root frame for head %d.", 0);
+  // (a root frame per head: 0x84cdfc in a loop over the device's heads; head 1 the original's second head, DisplayMode)
+  std::vector<std::pair<int, int>> sizes{{config_.width, config_.height}};
+  if (config_.heads >= 2) sizes.push_back({config_.head1Width, config_.head1Height});
+  if (const int failed = ui_->CreateRootFrames(L, sizes); failed >= 0) {
+    Logf(LogLevel::Error, "CUIManager::Init - unable to create root frame for head %d.", failed);
     return false;
   }
   if (!CallUiMain("SetupUI")) return false;
@@ -434,11 +526,14 @@ void UserState::GameLoaded() {
   lua_pushboolean(L, replay ? 1 : 0);
   CallProvider("CreateGameInterface", 1);
   gameInterface = true;
+  RetestScreenMade(L);  // (ours, only with --retest: the re-test panel made again over the game's screen if it was open)
 }
 
 bool UserState::StartFrontEnd() {
   uiState_ = "frontend";
-  return CallUiMain("StartFrontEndUI");
+  const bool ok = CallUiMain("StartFrontEndUI");
+  RetestScreenMade(state_->L());  // (ours, only with --retest: the re-test panel over the front end if it was open)
+  return ok;
 }
 
 double UserState::clockNow() const {

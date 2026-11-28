@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "lighting.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -52,7 +53,8 @@ float3 DropLight(float3 p, float3 toEye, out float3 small) {
           // [rainglow] a light shining all round (a structure's hull glow, a beacon, a status lamp) lights the drops a
           // third as much: over a base at night their sum drew every drop as a bright white or orange streak (Chris's third
           // test, 2026-11-05: "rain reflecting light looks a tad odd over bases now"); the lamps' beams as before
-          fade *= 0.35;
+          // ([lightshade] and a larger one behind a ridge through the ground's shadow, lights.h)
+          fade *= 0.35 * LightShadeHulls(beam, p);
         }
         small += colour.rgb * (fade * DropPhase(-l, toEye));
       }
@@ -70,7 +72,10 @@ cbuffer Fall : register(b1) {
   float4 velocity;  // xyz: how it falls, world units a second; w: a drop's length in seconds of fall (0: a flake)
   float4 shape;     // x: half its width in pixels; y: world units per pixel at distance 1; z: how see-through; w: how much it sways
   float4 tint;      // its colour, linear
-  float4 under;     // [rainunder] x: how much the fall keeps under the clouds (0: everywhere, as before; 1: none in their gaps)
+  float4 under;     // [rainunder] x: how much the fall keeps under the clouds (0: everywhere, as before; 1: none in their gaps);
+                    // [rainover] 2 more: under the clouds themselves (view.h's CloudOver), not under their shadow
+                    // [rainladder] y: how many of this box's drops show; z: over how many of them the last ones fade out
+                    // [falltrail] w: in the TRAIL variant, each drawn as its path of late, that many of the picture's pixels back
 #if LIT
   float4 lit;       // x: how much of the light on it a drop or flake sends on (on top of the sky's, `tint`); y 1: the
                     // layer near the ground, seen only where the small lights light it; z: that layer's height
@@ -94,6 +99,15 @@ struct VOut {
 
 
 float Hash1(float n) { return frac(sin(n * 12.9898) * 43758.5453); }
+
+#if TRAIL
+// [falltrail] Where drop `n` was or will be at time `t`, before its box wraps it (as VS works out where it is now).
+float3 FallenTo(float n, float3 start, float t) {
+  float3 moved = start + velocity.xyz * (t * (0.8 + 0.4 * Hash1(n + 7.7)));
+  moved.xz += shape.w * float2(sin(t * (0.7 + Hash1(n + 2.2)) + n), cos(t * (0.6 + Hash1(n + 3.3)) + n * 1.3));
+  return moved;
+}
+#endif
 
 VOut VS(uint id : SV_VertexID) {
   uint drop = id / 6, corner = id % 6;
@@ -119,6 +133,28 @@ VOut VS(uint id : SV_VertexID) {
     side = normalize(cross(float3(0, 1, 0), toEye)) * (shape.x * pixel);
     along = normalize(cross(toEye, side)) * (shape.x * pixel * 2);
   }
+  // [falltrail] for the temporal upscaler's composition mask: the flake's path of late, from a little ahead of where it is
+  // back to where it was `under.w` of the picture's pixels ago (by its own pace: its fall and its sway; at most two
+  // seconds back, a flake that hardly moves on the screen), a little wider than the flake. FSR 3 holds what it gathered
+  // to what this frame shows nearby wherever the mask is set: without it a share of the flake's light stayed behind in
+  // what it had gathered, long after the flake had moved on (a faint white line along its path). (A variant of its own,
+  // TRAIL: the fall's own shaders are compiled from the text they always had.)
+#if TRAIL
+  {
+    float3 was = FallenTo(n, start, time - 0.5);
+    float pace = length(moved - was) * 2;  // (world units a second)
+    float back = clamp(under.w * pixel / max(pace, 1e-4), 0.1, 2.0);
+    was = FallenTo(n, start, time - back);
+    float3 path = moved - was;
+    float far = length(path);
+    float3 way = far > 1e-5 ? path / far : float3(0, -1, 0);
+    float wide = shape.x * pixel * 1.25;
+    float3 across = cross(way, toEye);
+    side = (dot(across, across) > 1e-8 ? normalize(across) : float3(1, 0, 0)) * wide;
+    along = way * (far + wide);
+    p += way * wide;
+  }
+#endif
   VOut o;
   o.position = mul(viewProj, float4(p + side * uv.x - along * uv.y, 1));
   o.across = uv;
@@ -127,7 +163,14 @@ VOut VS(uint id : SV_VertexID) {
   o.fade = saturate((1 - max(edge.x, max(edge.y, edge.z))) * 6) * (0.5 + 0.5 * Hash1(n + 5.5));
   // [rainunder] (Chris, through visuals' section 99/100: rain that follows the storm's cells) where the clouds' shadow
   // says the sky above is open, less of it: the storm's rain falls from its cover, its pockets of sun dry
-  [branch] if (under.x > 0) o.fade *= lerp(1, saturate((1 - CloudShadow(p)) * 1.8), under.x);
+  // [rainover] under the clouds themselves: by the clouds' shadow the rain stood where the low sun's light came through
+  // the cover, far from the cloud it fell from, and all of it moved at once when the moon took the sun's place
+  [branch] if (under.x > 0) {
+    bool over = under.x >= 2;
+    o.fade *= lerp(1, saturate((1 - (over ? CloudOver(p) : CloudShadow(p))) * 1.8), over ? under.x - 2 : under.x);
+  }
+  // [rainladder] one of two boxes on the ladder of sizes: its last drops fade as its share of the fall goes to the other
+  if (under.z > 0) o.fade *= saturate((under.y - n) / under.z);
 #if LIT
   float3 small;
   float3 sun = DropLight(p, toEye, small);
@@ -143,6 +186,9 @@ VOut VS(uint id : SV_VertexID) {
 }
 
 float Soft(VOut i) {
+#if TRAIL
+  return saturate((1 - abs(i.across.x)) * 3);  // ([falltrail] the path: whole along its length)
+#endif
   return velocity.w > 0 ? (1 - abs(i.across.x)) * saturate(i.across.y * 4) * saturate((1 - i.across.y) * 1.5)
                         : saturate(1 - length(float2(i.across.x, i.across.y * 2 - 1)));
 }
@@ -545,11 +591,21 @@ void Precipitation::Draw(const View& view, const Camera& camera, float rain, flo
 void Precipitation::DrawReactive(const View& view) {
   if (!drawn_) return;
   drawn_ = false;
-  if (!reactiveTried_) {
-    reactiveTried_ = true;
+  if (ReactiveReady()) Fall(view, drawnCamera_, drawnRain_, drawnSnow_, false, true);
+}
+
+void Precipitation::DrawComposition(const View& view) {  // [falltrail] (the snow alone, each flake as its path of late)
+  if (WantsComposition() && ReactiveReady(true)) Fall(view, drawnCamera_, 0, drawnSnow_, false, true, trailPixels);
+}
+
+bool Precipitation::ReactiveReady(bool trail) {
+  bool& tried = trail ? trailTried_ : reactiveTried_;
+  gfx::Pipeline& pipeline = trail ? trailPipeline_ : reactivePipeline_;
+  if (!tried) {
+    tried = true;
     gfx::PipelineDesc pd;
-    std::string source = std::string(kViewShaderBlock) + kShader;
-    pd.name = "precipitation, into the reactive mask";
+    std::string source = std::string(trail ? "#define TRAIL 1\n" : "") + kViewShaderBlock + kShader;
+    pd.name = trail ? "precipitation's paths, into the composition mask" : "precipitation, into the reactive mask";
     pd.vertexSource = pd.pixelSource = source;
     pd.pixelEntry = "ReactivePS";
     pd.cull = gfx::Cull::None;
@@ -559,13 +615,13 @@ void Precipitation::DrawReactive(const View& view) {
     pd.samples = 1;
     pd.alphaWrite = false;
     std::string why;
-    reactivePipeline_ = device_->CreatePipeline(pd, &why);
-    if (!reactivePipeline_) fprintf(stderr, "render: rain and snow cannot mark the upscaler's reactive mask (%s)\n", why.c_str());
+    pipeline = device_->CreatePipeline(pd, &why);
+    if (!pipeline) fprintf(stderr, "render: rain and snow cannot mark the upscaler's %s mask (%s)\n", trail ? "composition" : "reactive", why.c_str());
   }
-  if (reactivePipeline_) Fall(view, drawnCamera_, drawnRain_, drawnSnow_, false, true);
+  return static_cast<bool>(pipeline);
 }
 
-void Precipitation::Fall(const View& view, const Camera& camera, float rain, float snow, bool lit, bool reactive) {
+void Precipitation::Fall(const View& view, const Camera& camera, float rain, float snow, bool lit, bool reactive, float trail) {
   if ((rain <= 0 && snow <= 0) || view.height <= 0) return;
   if (lit && !litTried_) {  // (the lit shader the first time it is wanted; where it cannot be made, unlit as before)
     litTried_ = true;
@@ -579,33 +635,69 @@ void Precipitation::Fall(const View& view, const Camera& camera, float rain, flo
   const float light[3] = {c.skyZenith[0] * 0.6f + c.skyHorizon[0] * 0.6f, c.skyZenith[1] * 0.6f + c.skyHorizon[1] * 0.6f,
                           c.skyZenith[2] * 0.6f + c.skyHorizon[2] * 0.6f};
   const float edge = std::clamp(camera.distance * 1.6f, 30.0f, 900.0f);
+  // [fallhigh] from high up the fall thins out to nothing (weather.h)
+  if (highFade && highTo > highFrom) {
+    const float t = std::clamp((camera.distance - highFrom) / (highTo - highFrom), 0.0f, 1.0f);
+    const float left = 1 - t * t * (3 - 2 * t);
+    if (left <= 0) return;
+    rain *= left;
+    snow *= left;
+  }
   const float perPixel = 2 * std::tan(camera.fovY * 0.5f) / static_cast<float>(view.height) * pixelScale;  // (photofix: the window's pixel)
-  device_->SetPipeline(reactive ? reactivePipeline_ : lit ? litPipeline_ : pipeline_);
+  device_->SetPipeline(trail > 0 ? trailPipeline_ : reactive ? reactivePipeline_ : lit ? litPipeline_ : pipeline_);
   device_->SetConstants(0, &c, sizeof c);
   // `low`: the lit drops' layer near the ground (seen only where the small lights light it)
-  auto draw = [&](float amount, bool flakes, bool low) {
+  // [rainladder] (the review of 2026-11-09, light 5: "rain shifts while zooming") a drop's place is its number times the
+  // box's edge, and the edge followed the zoom, so every drop jumped at every frame of a zoom. The edge now comes from a
+  // ladder of fixed sizes (each the last times the root of two), on which a drop keeps its place in the world; the two
+  // sizes round the wanted one are both drawn, each with its share of the drops by where the wanted size lies between
+  // them and as dense as the one box was, so that during a zoom some drops fade out and others in, and none moves.
+  auto draw = [&](float amount, bool flakes, bool low, int rung) {
+    const float wanted = low ? std::clamp(edge * 0.5f, 30.0f, 200.0f) : edge;
+    const float place = std::log2(wanted) * 2;
+    const float size = std::exp2((std::floor(place) + static_cast<float>(rung)) * 0.5f);
+    const float share = rung ? place - std::floor(place) : 1 - (place - std::floor(place));
+    const float ratio = size / wanted;
+    // (as dense as the one box was: by the box's volume; the layer near the ground is flat)
+    const float count = (low ? 6000.0f : flakes ? 12000.0f : 14000.0f) * std::clamp(amount, 0.0f, 1.0f) * ratio * ratio * (low ? 1.0f : ratio);
+    const float kBand = 0.15f;
     FallConstants f{};
     f.box[0] = camera.target.x;
     f.box[1] = low ? camera.target.y + kLowLayer * 0.5f : camera.target.y + edge * 0.25f;
     f.box[2] = camera.target.z;
-    f.box[3] = low ? std::clamp(edge * 0.5f, 30.0f, 200.0f) : edge;
+    f.box[3] = size;
     // [rainpace] (Chris's re-test, 2026-11-06: "the rain speeds up when zooming in and out"; it was as fast as the box is
     // large, so that from far it did not stand still) one speed at every zoom
-    const float speed = flakes ? 2.5f : 30.0f;
+    // [fallpace] (Chris's test, 2026-11-09: "snow seems to speed up as I zoom in": with one speed in the world the flakes
+    // cross the screen the faster the nearer the camera is) by default each box on the ladder falls as fast as it is large,
+    // that speed at the box of 181 (the camera 113 away: a playing distance falls as it did); a drop belongs to one box and
+    // keeps its speed, so none changes pace during a zoom. The layer near the ground, half the box's size while it follows
+    // the zoom, as fast as the fall above it.
+    constexpr float kPaceBox = 181.02f;  // (2^7.5: a rung of the ladder)
+    const float pace = steadyPace ? size * (low ? 2.0f : 1.0f) / kPaceBox : 1.0f;
+    const float speed = (flakes ? 2.5f : 30.0f) * pace;
     f.velocity[0] = speed * (flakes ? 0.25f : 0.18f);
     f.velocity[1] = -speed;
     f.velocity[2] = speed * 0.08f;
     f.velocity[3] = flakes ? 0.0f : 0.05f;
-    f.shape[0] = flakes ? 1.6f : 0.9f;
+    // [fallsize] its width in the window's pixels (windowShare: under an upscaler the picture's pixels are larger), at
+    // least 0.9 of the picture's own to each side
+    const float halfWidth = flakes ? 1.6f : 0.9f;
+    f.shape[0] = std::max(halfWidth * std::clamp(windowShare, 0.25f, 1.0f), std::min(halfWidth, 0.9f));
     f.shape[1] = perPixel;
     f.shape[2] = flakes ? 0.8f : 0.2f;
-    f.shape[3] = flakes ? edge * 0.01f : 0.0f;
+    // ([fallpace] the sway as wide as the flake's own box asks: by the zoom of the moment every flake moved with the zoom)
+    f.shape[3] = !flakes ? 0.0f : steadyPace ? size * (low ? 0.02f : 0.01f) : edge * 0.01f;
     const float bright = flakes ? 2.0f : 1.2f;
     f.tint[0] = light[0] * bright;
     f.tint[1] = light[1] * bright;
     f.tint[2] = light[2] * bright;
     f.tint[3] = 1;
     f.under[0] = std::clamp(underClouds, 0.0f, 1.0f);  // [rainunder]
+    if (underOverhead && f.under[0] > 0) f.under[0] += 2;  // [rainover]
+    f.under[1] = count * share * (1 + kBand);  // [rainladder]
+    f.under[2] = std::max(count * kBand, 1.0f);
+    f.under[3] = trail;  // [falltrail]
     // how much of the light on it goes on to the eye (snow is white); near the ground three times that, as a glint: a
     // thin drop in a beam is seen against the patch of ground the beam lights, and would hardly show (Chris, 2026-10-17:
     // the sparkle is fine as it is)
@@ -613,13 +705,15 @@ void Precipitation::Fall(const View& view, const Camera& camera, float rain, flo
     f.lit[1] = low ? 1.0f : 0.0f;
     f.lit[2] = low ? kLowLayer : 0.0f;
     device_->SetConstants(1, &f, sizeof f);
-    const uint32_t drops = static_cast<uint32_t>((low ? 6000.0f : flakes ? 12000.0f : 14000.0f) * std::clamp(amount, 0.0f, 1.0f));
+    const uint32_t drops = static_cast<uint32_t>(std::ceil(std::min(count, f.under[1])));
     if (drops) device_->Draw(drops * 6);
   };
-  if (rain > 0) draw(rain, false, false);
-  if (snow > 0) draw(snow, true, false);
-  if (lit && rain > 0) draw(rain, false, true);
-  if (lit && snow > 0) draw(snow, true, true);
+  for (int rung = 0; rung < 2; ++rung) {
+    if (rain > 0) draw(rain, false, false, rung);
+    if (snow > 0) draw(snow, true, false, rung);
+    if (lit && rain > 0) draw(rain, false, true, rung);
+    if (lit && snow > 0) draw(snow, true, true, rung);
+  }
 }
 
 }  // namespace render

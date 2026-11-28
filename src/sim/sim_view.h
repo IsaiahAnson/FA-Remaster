@@ -233,6 +233,30 @@ struct UnitPose {
   uint32_t id = 0;  // the unit's entity id
   std::vector<BonePose> bones;
 };
+// A dying unit's pose handed to another entity of the same mesh (TryCopyPose(unitFrom, entityTo,
+// bCopyWorldTransform) 0x75d0e0: FAF's Unit:CreateWreckageProp gives the wreck its unit's last pose).
+// - bones: exactly as UnitPose's (BonePose above): indices in the mesh's bone list (.scm order), each transform
+//   relative to the unit (to the entity that now wears the pose), only the bones that differ from the rest pose,
+//   taken when the call was made. The entity keeps this pose for as long as it lives: nothing updates it later.
+// - withUnitTransform (the third argument true, which FAF passes unless the wreck was moved onto the map): the
+//   original hands the entity the unit's own pose object, whose world transform is the UNIT's at the call, so the
+//   posed mesh is drawn at position / orientation below, not at the prop's own (they differ when the wreck was made
+//   elsewhere, e.g. an air unit's wreck put on the ground under it). False: a copy whose world transform is set to
+//   the entity's own (CAniPose::SetWorldTransform 0x54b550 from entity+0x9c): position / orientation below are the
+//   entity's then.
+// - beat: the simulation's tick in which the call was made (the same beat the entity was made in, for a wreck).
+// - A stream, not a state: the simulation keeps no pose with the prop. A view opened later, and a game loaded from a
+//   save, has no CopiedPose for the wrecks made before: they show the rest pose. A viewer that re-lays wrecks keeps
+//   the poses itself by entityId.
+struct CopiedPose {
+  uint32_t entityId = 0;                // the entity given the pose (the wreck)
+  uint32_t unitId = 0;                  // the unit it came from
+  uint32_t beat = 0;                    // the tick of the call
+  bool withUnitTransform = false;
+  float position[3] = {0, 0, 0};        // the pose's world transform (see withUnitTransform)
+  float orientation[4] = {0, 0, 0, 1};  // x, y, z, w
+  std::vector<BonePose> bones;
+};
 
 // The bones of a unit's mesh that its script has hidden now (Unit:HideBone / ShowBone): a commander's upgrades
 // not bought yet, a factory's arm parts, a missile not in its silo. Bone indices as in UnitPose (the mesh's bone
@@ -247,9 +271,23 @@ struct ProjectileView {
   uint32_t id = 0;
   std::string blueprint;  // the projectile blueprint's id (its path)
   int army = 0;           // 1-based, 0 = none
+  // Who fired it: the entity id of its launcher (a unit; for a shell that a shell threw, the first shell's
+  // launcher), 0xffffffff when it has none. The launcher may be dead by now: the id is still its own. And the
+  // index, in the launcher's skeleton, of the bone it left from when a weapon launched it from a muzzle
+  // (UnitWeapon:CreateProjectile), -1 otherwise (render/REQUESTS.md 60).
+  uint32_t launcher = 0xffffffffu;
+  int muzzleBone = -1;
   float position[3] = {0, 0, 0};
   float orientation[4] = {0, 0, 0, 1};
   float velocity[3] = {0, 0, 0};  // world units per second
+  // Where this beat's step began (render request, 2026-11-14: "Pillar: projectile starts a tad far from
+  // barrels"). A shell made in a beat takes its first step in that same beat (the weapons stage fires before the
+  // projectiles' stage), so the first view that lists it has `position` one step out already; `previous` is then
+  // the place it was made at (the muzzle). In every later beat it is the place of the view before, and for a shell
+  // that did not step this beat (stopped on a hit) it equals `position`. A host that draws moves the shell from
+  // `previous` to `position` over the beat, as the original does between an entity's two transforms.
+  float previous[3] = {0, 0, 0};
+  bool stepped = false;  // it took a step in this beat (previous != position unless it stood still)
   // Entity:SetScale(x, y, z) as last set (1, 1, 1 unless a script set it, or the blueprint's MeshScaleRange drew
   // another size at launch), and Entity:SetDrawScale: the raw numbers, kept for hosts that used them. They are
   // NOT factors on Display.UniformScale (an earlier line here said so): use `size` below.
@@ -317,6 +355,9 @@ struct UnitStateView {
   int fireState = 0;              // 0 return fire, 1 hold fire, 2 hold ground
   uint32_t scriptBits = 0;        // bit n set = toggle n is on
   bool paused = false, repeatQueue = false, autoMode = false, autoSurfaceMode = false;
+  // overchargePaused: what the unit's script last gave Unit:SetOverchargePaused (IsOverchargePaused for the interface);
+  // stunned: the unit's stun count is running (Unit:SetStunned's beats, IsStunned). (ui request 60)
+  bool overchargePaused = false, stunned = false;
   // what it can do right now: RULEUCC_ and RULEUTC_ bits (the blueprint's, as scripts changed them since)
   uint32_t commandCaps = 0, toggleCaps = 0;
   float shieldRatio = 0;          // as the shield's script last set it (0: none or down)
@@ -358,6 +399,13 @@ struct EffectEvent {
   // Create: where that point is when the list is taken (the entity's bone in this beat's pose; where it was at
   // the call if the entity is gone by then), or the position given (decals)
   float position[3] = {0, 0, 0};
+  // Create on an entity: how that point is turned (the entity's turn, with the bone's where one is named), taken
+  // when the place is taken; x, y, z, w like a unit's. Not set for a position given by the script. An entity turned
+  // with SetOrientation(..., true) earlier in the beat gives its new turn. (A shield's script turns a helper entity
+  // toward the hit and offsets its hit effects along that entity's own z: without the turn every hit sat at one
+  // side. Renderer's request 80, 2026-11-20.)
+  bool hasOrientation = false;
+  float orientation[4] = {0, 0, 0, 1};
   // Create with a second entity (AttachBeamEntityToEntity): where its point is, taken the same way. The far end
   // can be an entity EntityViews does not list (one without a mesh: the hubs of adjacency's links).
   bool hasPosition2 = false;
@@ -537,6 +585,36 @@ void VisionCasters(const Sim& sim, std::vector<VisionCasterView>* out);
 // Sim::collectProps set from before the first beat. (It compares every prop with what was last told: measured
 // 0.066 ms a beat with 6,200 props in a small fight, 0.46 ms with 14,000 props and 200 changes a beat.)
 void PropEvents(Sim& sim, std::vector<PropEvent>* out);
+// The poses TryCopyPose handed out since the last call (see CopiedPose), in call order. Take it once per beat,
+// after Tick(), with Sim::collectCopiedPoses set from before the first beat (off: nothing is kept).
+void CopiedPoses(Sim& sim, std::vector<CopiedPose>* out);
+// (TryCopyPose's note of one copy, while collectCopiedPoses is set: the unit's bones now.)
+class Unit;
+class Entity;
+void NoteCopiedPose(Sim& sim, const Unit* from, const Entity* to, bool withUnitTransform);
+// Which armies have seen a wreck (the option "wrecks appear only once seen"): set Sim::collectPropsSeen before the
+// first beat. Bit army - 1 (army 1-based, 16 at most). A wreck is a prop made during the game (not by the map's
+// setup) whose blueprint some unit blueprint names as its Wreckage.Blueprint (every unit's wreck: FAF's
+// Unit:CreateWreckageProp makes it with CreateProp(pos, bp.Wreckage.Blueprint); the stock
+// /props/DefaultWreckage/DefaultWreckage_prop.bp, the walls' /env/Wreckage/props/Walls/UEB5101_prop.bp and any a
+// mod's unit names), made after game tick 10 (the map's own wreck fields, which FAF's ScenarioUtilities makes from
+// the map's WRECKAGE groups during the setup and, for a unit with a death animation, a beat or two later, belong to
+// the map). An army's bit is set at the end of the first beat (that of its making included) at whose end its vision
+// sees the wreck's place: ReconAt(army, position, 0)'s seen bit, its allies' vision counting as its own at that
+// beat. A bit once set stays. Without fog of war (FogOfWar 'none') nothing is tracked.
+// PropSeenBy: the armies that have seen it; 0xffffffff (every army) for anything that is not a tracked wreck (a map
+// prop, a tree, any other prop, an id that is no prop, a wreck gone) and while collectPropsSeen is not set.
+uint32_t PropSeenBy(const Sim& sim, uint32_t propId);
+// For a host that draws: the wrecks whose set grew since the last call, each once with its whole set now. A wreck is
+// listed in the beat of its making, with the set it has at that beat's end, also when that set is empty (0): a
+// prop whose Create event (PropEvents) has no entry here in the same beat is no tracked wreck and counts as seen by
+// every army. After that it is listed in each beat its set grows. Take it once a beat after PropEvents; entries of
+// wrecks gone before they were taken are left out.
+struct PropSeenView {
+  uint32_t id = 0;      // the prop's entity id
+  uint32_t armies = 0;  // bit army - 1: the armies that have seen it
+};
+void PropsSeen(Sim& sim, std::vector<PropSeenView>* out);
 // One unit's state for the panels (false: no such unit). Not const: the live caps are read through the scripts'
 // state. Ask for the units on screen, not for all of them every beat.
 bool UnitStateOf(Sim& sim, uint32_t unitId, UnitStateView* out);
@@ -597,7 +675,8 @@ bool BuildSiteOf(Sim& sim, const std::string& blueprint, const float pos[3], flo
 // one whose centre is nearer. False: none. mass / energy: what is left in it now (the prop script's
 // MaxMassReclaim / MaxEnergyReclaim times its ReclaimLeft; 0 for a prop that holds nothing). Units are not
 // looked at: a unit under the cursor is the host's to find. Not const: the values are read from the scripts'
-// state.
+// state. armyMask (bit army - 1; Sim::collectPropsSeen): 0 = every prop as above; otherwise a prop that none of the
+// mask's armies has seen (PropSeenBy) is passed over.
 struct ReclaimableView {
   uint32_t id = 0xffffffff;       // the prop's entity id (what a Reclaim order names)
   std::string blueprint;          // the prop blueprint's id
@@ -605,7 +684,7 @@ struct ReclaimableView {
   float sizeX = 0, sizeZ = 0;     // the box it was tested with
   float mass = 0, energy = 0;
 };
-bool ReclaimableAt(Sim& sim, const float at[3], float within, ReclaimableView* out);
+bool ReclaimableAt(Sim& sim, const float at[3], float within, ReclaimableView* out, uint32_t armyMask = 0);
 // The effect events since the last call (the list is emptied by it). Call once per beat, after Tick(), with
 // Sim::collectEffects set from before the first beat.
 void EffectEvents(const Sim& sim, std::vector<EffectEvent>* out);

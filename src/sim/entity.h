@@ -54,6 +54,12 @@ class Entity : public ScriptObject {
  public:
   Entity() { typeBits |= kTypeEntity; }
   ~Entity() override;
+  // MOHO64_DEAD_TRAP: pages of its own (sim/write_trap.cpp); Unit, Projectile and Prop have their own.
+  static void* operator new(size_t n);
+  static void operator delete(void* p);
+  // Its place in Sim::owned_ (0xffffffff: not recorded): the purge deletes an entity that is no unit there, by
+  // its kind's level (Sim::FreeDeadLevel, Sim::ProcessDestroyQueue). Nothing in the simulation reads it.
+  uint32_t ownedSlot = 0xffffffffu;
   enum class Kind { Entity, Unit, Prop, Projectile, Shield, Blip, Beam };
   Kind kind = Kind::Entity;
   uint32_t id = 0;      // the game's entity id (GetEntityId; reused after a 99-beat quarantine)
@@ -114,6 +120,19 @@ class Entity : public ScriptObject {
   // transferred unit's copy): a result made ahead from the pose (core/speculate.h) notes it instead of the bones.
   uint32_t poseVersion = 0;
   std::vector<Vec3> poseP;
+  // Unit bones hung on another entity (Entity:AttachBoneToEntityBone 0x634f00: a CBoneEntityManipulator, ctor
+  // 0x634460): the bone's composite IS the stored world transform (CAniPoseBone +0x1d, GetCompositeTransform
+  // 0x54bec0), its children are placed from it. Made at once by the constructor's MoveManipulator 0x6347e0 and made
+  // again in the unit's pose pass (combat.cpp, BoneEntityAttachesTick).
+  struct BoneEntityAttach {
+    int bone = -1;
+    uint32_t target = 0;  // entity handle (EntityRef); the manipulator's weak pointer
+    int targetBone = -1;
+    Vec3 pivot;           // the bone's bounds centre (Bone::boundsCenter)
+    Vec3 pos;             // the composite (+0x30) and its rotation (+0x20)
+    Quat rot;
+  };
+  std::vector<BoneEntityAttach> boneEntityAttaches;
   Vec3 attachOffset;          // Entity:SetParentOffset: where it sits relative to the bone it is attached to
   uint32_t attachParent = 0;  // entity attached to (beams to their unit; sim/combat.cpp)
   int attachBone = -1;
@@ -138,6 +157,10 @@ class Entity : public ScriptObject {
   bool gridSeen = false;  // its cells were worked out at least once, for the transform below
   Vec3 gridPos;
   Quat gridOri;
+  // A shell's, shield's or script entity's place in the sim's dirty-entity list (Sim::LinkThird): the key of its last
+  // link and the beat it was made in. A shield or script entity leaves the list at every beat's sync, a shell never.
+  uint64_t thirdLinkSeq = 0;
+  uint32_t thirdLinkTick = 0;
 };
 
 // The engine's fields that refer to an entity store EntityRef(e): its handle, unique for the whole

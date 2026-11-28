@@ -20,7 +20,9 @@
 #include "maui/control.h"
 #include "script/script_state.h"
 #include "user/bindings.h"
+#include "user/events.h"
 #include "user/replay_timeline.h"
+#include "user/retest.h"
 #include "user/user_state.h"
 
 namespace moho::ui {
@@ -317,6 +319,9 @@ const std::vector<const char*>& ConsoleNames() {
         "remaster_ocean_glitter", "remaster_shore_soak", "remaster_shield_bend", "remaster_unit_glow", "remaster_sharpen",
         "remaster_gateway", "remaster_ghost_look", "remaster_guide", "remaster_cloak_look", "remaster_stealth_veil",
         "remaster_sea_sparkle", "remaster_unit_detail", "remaster_cloud_layout", "remaster_storm_clouds", "remaster_night_sky",
+        "remaster_menu_background", "remaster_menu_sound", "remaster_haze_mist", "remaster_warpin_colours",
+        "remaster_water_mirror", "remaster_wrecks_once_seen", "remaster_allies_pause_marks", "remaster_head_lamp_colour",
+        "remaster_wreck_poses", "remaster_land_mirror", "remaster_contrail_vapour", "remaster_outside_shadows",
         "remaster_shield_opacity", "remaster_trail_length"};
     std::sort(all.begin(), all.end(), ConNameLess);
     return all;
@@ -389,17 +394,38 @@ int l_FlushEvents(lua_State*) { return 0; }
 int l_LooksForTests(lua_State* L) {
   const LookSettings& looks = Looks();
   lua_newtable(L);
-  const char* names[32] = {"remasteredEffects", "tracers", "richGround", "snowTracks", "vulkan", "originalLook", "temporalUpscale",
+  const char* names[34] = {"remasteredEffects", "tracers", "richGround", "snowTracks", "vulkan", "originalLook", "temporalUpscale",
                            "atmosphere", "softShadows", "rayTracing", "weatherEffects", "groundDetail", "frameGeneration",
                            "waterRipples", "lens", "battleEffects", "energyShields", "hiddenOutlines", "lampsTeamColour", "softScorch",
                            "oceanGlitter", "shoreSoak", "remasteredGate", "ghostLook", "guideOverGrass", "cloakLook", "stealthLook",
-                           "seaSparkle", "unitDetail", "cloudMix", "stormCells", "starryNight"};
-  const bool values[32] = {looks.remasteredEffects, looks.tracers, looks.richGround, looks.snowTracks, looks.vulkan,
+                           "seaSparkle", "unitDetail", "cloudMix", "stormCells", "starryNight", "warpInColours", "waterFxMirror"};
+  const bool values[34] = {looks.remasteredEffects, looks.tracers, looks.richGround, looks.snowTracks, looks.vulkan,
                            looks.originalLook, looks.temporalUpscale, looks.atmosphere, looks.softShadows, looks.rayTracing,
                            looks.weatherEffects, looks.groundDetail, looks.frameGeneration, looks.waterRipples, looks.lens,
                            looks.battleEffects, looks.energyShields, looks.hiddenOutlines, looks.lampsTeamColour,
                            looks.softScorch, looks.oceanGlitter, looks.shoreSoak, looks.remasteredGate, looks.ghostLook,
-                           looks.guideOverGrass, looks.cloakLook, looks.stealthLook, looks.seaSparkle, looks.unitDetail, looks.cloudMix, looks.stormCells, looks.starryNight};
+                           looks.guideOverGrass, looks.cloakLook, looks.stealthLook, looks.seaSparkle, looks.unitDetail, looks.cloudLayout != 0, looks.stormCells, looks.starryNight, looks.warpInColours, looks.waterFxMirror};
+  lua_pushstring(L, "wrecksOnceSeen");
+  lua_pushboolean(L, looks.wrecksOnceSeen);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "alliesPauseMarks");
+  lua_pushboolean(L, looks.alliesPauseMarks);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "wreckPoses");
+  lua_pushboolean(L, looks.wreckPoses);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "strongWaterMirror");
+  lua_pushboolean(L, looks.strongWaterMirror);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "contrailVapour");
+  lua_pushboolean(L, looks.contrailVapour);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "outsideShadows");
+  lua_pushboolean(L, looks.outsideShadows);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "headLampColour");  // (0 White, 1 Faction, 2 Team)
+  lua_pushnumber(L, looks.headLampColour);
+  lua_rawset(L, -3);
   lua_pushstring(L, "shieldBend");
   lua_pushnumber(L, looks.shieldBend);
   lua_rawset(L, -3);
@@ -412,17 +438,29 @@ int l_LooksForTests(lua_State* L) {
   lua_pushstring(L, "trailLength");  // [traillength]
   lua_pushnumber(L, looks.trailLength);
   lua_rawset(L, -3);
+  lua_pushstring(L, "cloudLayout");  // (0 Even, 1 Mixed, 2 Varied; "cloudMix" above: any but Even)
+  lua_pushnumber(L, looks.cloudLayout);
+  lua_rawset(L, -3);
   lua_pushstring(L, "unitGlow");
   lua_pushnumber(L, looks.unitGlow);
   lua_rawset(L, -3);
   lua_pushstring(L, "sharpen");
   lua_pushnumber(L, looks.sharpen);
   lua_rawset(L, -3);
+  lua_pushstring(L, "hazeMist");
+  lua_pushnumber(L, looks.hazeMist);
+  lua_rawset(L, -3);
   lua_pushstring(L, "photoLook");
   lua_pushnumber(L, looks.photoLook);
   lua_rawset(L, -3);
   lua_pushstring(L, "season");
   lua_pushnumber(L, looks.season);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "menuBackground");
+  lua_pushnumber(L, looks.menuBackground);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "menuBattleSound");
+  lua_pushboolean(L, looks.menuBattleSound);
   lua_rawset(L, -3);
   lua_pushstring(L, "colorVision");
   lua_pushnumber(L, looks.colorVision);
@@ -476,15 +514,30 @@ int l_LooksForTests(lua_State* L) {
   // main one); screens: how many; secondScreen: the Secondary Adapter's at the start (-1: none); windowScreen: the
   // screen the live window is on (-1: none)
   const DisplayMode& display = Display();
-  const char* modes[7] = {"displayRequest", "windowedWidth", "windowedHeight", "displayScreen", "screens", "secondScreen", "windowScreen"};
-  const int modeValues[7] = {static_cast<int>(display.request), display.windowedWidth, display.windowedHeight,
-                             display.screen, static_cast<int>(display.screens.size()), display.secondScreen, display.windowScreen};
-  for (int i = 0; i < 7; ++i) {
+  // heads: the heads the program runs with (2: the second head), secondWidth / secondHeight: head 1's size
+  // placeKept, placeKnown, placeX, placeY, placeMaximized: the framed window's place from the preferences (1 / 0)
+  const char* modes[15] = {"displayRequest", "windowedWidth", "windowedHeight", "displayScreen", "screens", "secondScreen", "windowScreen",
+                           "heads", "secondWidth", "secondHeight", "placeKept", "placeKnown", "placeX", "placeY", "placeMaximized"};
+  const int modeValues[15] = {static_cast<int>(display.request), display.windowedWidth, display.windowedHeight,
+                              display.screen, static_cast<int>(display.screens.size()), display.secondScreen, display.windowScreen,
+                              display.heads, display.secondWidth, display.secondHeight, display.placeKept ? 1 : 0,
+                              display.placeKnown ? 1 : 0, display.placeX, display.placeY, display.placeMaximized ? 1 : 0};
+  for (int i = 0; i < 15; ++i) {
     lua_pushstring(L, modes[i]);
     lua_pushnumber(L, modeValues[i]);
     lua_rawset(L, -3);
   }
   return 1;
+}
+// moho64ui_WindowPlaceRead(): the window's place read from the preferences as at the start (ReadWindowPlace; see it
+// with moho64ui_Looks). moho64ui_AltEnter(toFull, screen): what Alt+Enter does in a live window (TogglePrimaryMode).
+int l_WindowPlaceRead(lua_State* L) {
+  ReadWindowPlace(L);
+  return 0;
+}
+int l_AltEnter(lua_State* L) {
+  TogglePrimaryMode(L, lua_toboolean(L, 1) != 0, static_cast<int>(luaL_optnumber(L, 2, 0)));
+  return 0;
 }
 int l_KeyMapAction(lua_State* L) {
   KeyMap& map = Map(L);
@@ -596,7 +649,20 @@ static bool PaletteOpen(lua_State* L) {
   return open;
 }
 
+// A key-map action run by a key, noted as one event of the interface's last events (user/events.h): the key with its
+// modifiers and the action; the console command it runs is not noted again as "console".
+static void RunKeyAction(lua_State* L, KeyMap& map, int vk, bool shift, bool ctrl, bool alt, const std::string& action) {
+  std::string key = std::string(ctrl ? "Ctrl-" : "") + (shift ? "Shift-" : "") + (alt ? "Alt-" : "") + map.names[vk & 0xff];
+  NoteEvent("key", key + " -> " + action);
+  EventsFromKey() = true;
+  ExecuteConsoleCommand(L, action);
+  EventsFromKey() = false;
+}
+
 void KeyMapKeyDown(lua_State* L, int vk, bool shift, bool ctrl, bool alt, bool repeat) {
+  // (a key action whose script error left its call by a jump never reached RunKeyAction's own reset: without this
+  // every console command after it would go unnoted for the rest of the run)
+  EventsFromKey() = false;
   KeyMap& map = Map(L);
   const bool wasDown = map.down.count(vk) != 0;
   map.down.insert(vk);
@@ -610,7 +676,7 @@ void KeyMapKeyDown(lua_State* L, int vk, bool shift, bool ctrl, bool alt, bool r
     // again (Ctrl-Shift-P at first), as the photo mode's own key closes the photo mode.
     if (it != map.actions.end() && !repeat && IsActionOf(it->second, "REMASTER_PALETTE") && PaletteOpen(L)) {
       std::string action = it->second;
-      ExecuteConsoleCommand(L, action);
+      RunKeyAction(L, map, vk, shift, ctrl, alt, action);
     }
     return;
   }
@@ -621,7 +687,7 @@ void KeyMapKeyDown(lua_State* L, int vk, bool shift, bool ctrl, bool alt, bool r
   if (PhotoModeOpen(L)) {
     if (it != map.actions.end() && !repeat && IsPhotoModeAction(it->second)) {
       std::string action = it->second;
-      ExecuteConsoleCommand(L, action);
+      RunKeyAction(L, map, vk, shift, ctrl, alt, action);
       return;
     }
     PhotoModeKey(L, vk, repeat);
@@ -630,7 +696,7 @@ void KeyMapKeyDown(lua_State* L, int vk, bool shift, bool ctrl, bool alt, bool r
   if (repeat && !map.repeats.count(code)) return;
   if (it == map.actions.end()) return;
   std::string action = it->second;  // the action may change the key map
-  ExecuteConsoleCommand(L, action);
+  RunKeyAction(L, map, vk, shift, ctrl, alt, action);
 }
 
 void KeyMapKeyUp(lua_State* L, int vk) {
@@ -775,6 +841,41 @@ std::pair<std::string, std::string> ScreenState(const DisplayMode& display, int 
 }
 }  // namespace
 
+void ReadWindowPlace(lua_State* L) {
+  DisplayMode& display = Display();
+  const int none = -1000000;
+  const int w = PreferenceNumber(L, "Windows.Main.width", 0), h = PreferenceNumber(L, "Windows.Main.height", 0);
+  if (w > 0 && h > 0) display.windowedWidth = w, display.windowedHeight = h;
+  const int x = PreferenceNumber(L, "Windows.Main.x", none), y = PreferenceNumber(L, "Windows.Main.y", none);
+  display.placeKnown = x != none && y != none;
+  display.placeX = display.placeKnown ? x : 0, display.placeY = display.placeKnown ? y : 0;
+  const int top = lua_gettop(L);
+  lua_getglobal(L, "GetPreference");
+  lua_pushstring(L, "Windows.Main.maximized");
+  display.placeMaximized = lua_isfunction(L, -2) && lua_pcall(L, 1, 1, 0) == 0 && lua_isboolean(L, -1) && lua_toboolean(L, -1);
+  lua_settop(L, top);
+}
+
+void TogglePrimaryMode(lua_State* L, bool toFull, int screen) {
+  DisplayMode& display = Display();
+  if (display.screens.empty()) return;
+  if (screen < 0 || screen >= static_cast<int>(display.screens.size())) screen = 0;
+  const std::string value = toFull ? ScreenState(display, screen, 0).second : std::string("windowed");
+  Logf(LogLevel::Info, "moho64ui: Alt+Enter: %s", toFull ? ("full screen on screen " + std::to_string(screen + 1)).c_str() : "a window");
+  if (!display.overridden) {
+    // (the option itself, so that the Options menu shows what is and the next start opens the same way; written
+    // straight into the profile: FAF's prefs.SetOption applies every option anew)
+    const std::string keep = "local p = import('/lua/user/prefs.lua') local o = p.GetFromCurrentProfile('options') or {} "
+                             "o.primary_adapter = '" + value + "' p.SetToCurrentProfile('options', o) SavePreferences()";
+    const int top = lua_gettop(L);
+    if (luaL_loadbuffer(L, keep.data(), keep.size(), "=(Alt+Enter)") != 0 || lua_pcall(L, 0, 0, 0) != 0)
+      LogScriptError(lua_isstring(L, -1) ? lua_tostring(L, -1) : "(error object is not a string)");
+    lua_settop(L, top);
+    SetupSecondaryAdapterSettings(L, !toFull);
+  }
+  ExecuteConsoleCommand(L, "SC_PrimaryAdapter " + value);
+}
+
 int ScreenOfModeKey(const std::string& key, int ownAdapter) {
   int numbers[4] = {0, 0, 0, ownAdapter};
   int count = 0;
@@ -815,8 +916,10 @@ void SetupPrimaryAdapterSettings(lua_State* L) {
 
 // READ (FA exe 0x8d26d0): "Command Line Override" alone (default "overridden") when the command line chose the
 // mode; else "Disabled", and when the primary is not a window (the argument, 0x8d27b7) each mode of adapter 1 at
-// least 1024x768, each once; its default "disabled" (0x8d29ec). Ours: every screen but the main one, and only
-// where a second head can be shown (DisplayMode::secondHeadShown).
+// least 1024x768, each once; its default "disabled" (0x8d29ec). Ours: every screen but the main one, with
+// DisplayMode::secondHeadShown (where the renderer's second window can show the second head's world: its picture in
+// the window, not --gdi, main.cpp; or the test switch MOHO64UI_SECOND_HEAD=1). The choice applies at the next start
+// (FAF's option is restart = true; main.cpp's head rule, docs/ui-dualscreen.md 3.2).
 void SetupSecondaryAdapterSettings(lua_State* L, bool windowed) {
   const DisplayMode& display = Display();
   std::vector<std::pair<std::string, std::string>> states;
@@ -826,6 +929,8 @@ void SetupSecondaryAdapterSettings(lua_State* L, bool windowed) {
     return;
   }
   states.push_back({"<LOC _Disabled>", "disabled"});
+  // (2026-11-08, the lead: no player picks a second screen whose games show a black world: listed only where the
+  // renderer's second window draws it, DisplayMode::secondHeadShown)
   if (!windowed && display.secondHeadShown)
     for (size_t i = 1; i < display.screens.size(); ++i) states.push_back(ScreenState(display, static_cast<int>(i), 1));
   SetOptionStates(L, "secondary_adapter", states, "disabled");
@@ -1290,12 +1395,32 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
   }
   // The cinematic camera for replays, the photo and the photo mode (ours: worldview.cpp)
   if (Upper(name) == "REMASTER_CINECAM") return CineCameraCommand(L, rest);
-  if (Upper(name) == "REMASTER_PHOTO") return CinePhotoCommand(L);
+  if (Upper(name) == "REMASTER_PHOTO") return CinePhotoCommand(L, rest);
   if (Upper(name) == "REMASTER_PHOTO_MODE") return PhotoModeCommand(L, rest);
   // The command palette (ours: ui/data/lua/palette.lua): remaster_palette [on|off] (no word: it turns over), in the
   // front end and in a game. Its key action "Command palette" (Ctrl-Shift-P at first) runs it.
   if (Upper(name) == "REMASTER_PALETTE") return CallScript(L, "/moho64ui/lua/palette.lua", "Command", rest);
   if (Upper(name) == "REMASTER_TIMELINE") return TimelineCommand(L, rest);  // the replay timeline (replay_timeline.cpp)
+  // The re-test panel (ours: user/retest.h, ui/data/lua/retest.lua): remaster_retest [on|off] (no word: it turns
+  // over), in the front end and in a game; its key action "Re-test list" (Ctrl-Shift-R at first) runs it. Only in a
+  // program started with --retest: without it there is no such command (it falls through to the unknown ones).
+  if (Upper(name) == "REMASTER_RETEST" && RetestCommand(L, rest)) return;
+  // The interface's last events into the log (ours: user/events.h, the report bundle's first part): remaster_events
+  // [n] writes the newest n (all 400 kept without a number).
+  // The report (ours: user/report.cpp, the report bundle's third part): remaster_report [a note] writes one zip with this
+  // run's log, the one before, the game's replay so far and the preferences into "reports" beside the preferences, and
+  // says where. The note goes into the zip's README.
+  if (Upper(name) == "REMASTER_REPORT") {
+    std::string why;
+    const std::string file = WriteReport(L, rest, &why);
+    if (file.empty()) return ConsolePrint(L, "remaster_report: no report: " + why);
+    return ConsolePrint(L, "remaster_report: written: " + file);
+  }
+  if (Upper(name) == "REMASTER_EVENTS") {
+    const int n = std::atoi(rest.c_str());
+    LogLastEvents("asked by remaster_events", n > 0 ? static_cast<size_t>(n) : 400);
+    return;
+  }
   // The follow camera (ours: ui/data/lua/followcam.lua, its camera maui/worldview.cpp): remaster_follow_cam [on|off]
   // (no word: it turns over), in a game or a replay. Its key action "Follow camera" (Ctrl-Alt-V at first) runs it.
   if (Upper(name) == "REMASTER_FOLLOW_CAM") {
@@ -1385,14 +1510,16 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
     const std::string value = at == std::string::npos ? std::string() : rest.substr(at);
     const bool on = !value.empty() && value[0] != '0' && Upper(value).rfind("FALSE", 0) != 0;
     LookSettings& looks = Looks();
-    if (key == "REMASTER_EFFECTS") return void(looks.remasteredEffects = on);
+    // (Without a value a look stays as it is, as the game's own settings below do: until the review of 2026-11-09 these
+    // four went OFF on a bare name typed in the console.)
+    if (key == "REMASTER_EFFECTS") return void(value.empty() ? false : (looks.remasteredEffects = on));
     if (key == "REMASTER_EFFECTS_QUALITY") {
       if (!value.empty()) looks.effectsQuality = std::max(0.05f, std::min(1.0f, static_cast<float>(std::atof(value.c_str()))));
       return;
     }
-    if (key == "REMASTER_TRACERS") return void(looks.tracers = on);
-    if (key == "REMASTER_RICH_GROUND") return void(looks.richGround = on);
-    if (key == "REMASTER_SNOW_TRACKS") return void(looks.snowTracks = on);
+    if (key == "REMASTER_TRACERS") return void(value.empty() ? false : (looks.tracers = on));
+    if (key == "REMASTER_RICH_GROUND") return void(value.empty() ? false : (looks.richGround = on));
+    if (key == "REMASTER_SNOW_TRACKS") return void(value.empty() ? false : (looks.snowTracks = on));
     // The game's own graphics settings (LookSettings); without a value they stay as they are.
     if (key == "GRAPHICS_FIDELITY") {
       if (!value.empty()) looks.fidelity = std::max(0, std::min(2, std::atoi(value.c_str())));
@@ -1463,9 +1590,12 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
         key == "REMASTER_FRAME_GENERATION" || key == "REMASTER_WATER_RIPPLES" || key == "REMASTER_LENS" ||
         key == "REMASTER_BATTLE_EFFECTS" || key == "REMASTER_HIDDEN_OUTLINES" ||
         key == "REMASTER_OCEAN_GLITTER" || key == "REMASTER_SHORE_SOAK" || key == "REMASTER_GATEWAY" ||
+        key == "REMASTER_WARPIN_COLOURS" || key == "REMASTER_WATER_MIRROR" ||
         key == "REMASTER_GHOST_LOOK" || key == "REMASTER_GUIDE" || key == "REMASTER_CLOAK_LOOK" ||
         key == "REMASTER_STEALTH_VEIL" || key == "REMASTER_SEA_SPARKLE" || key == "REMASTER_UNIT_DETAIL" ||
-        key == "REMASTER_CLOUD_LAYOUT" || key == "REMASTER_STORM_CLOUDS" ||
+        key == "REMASTER_STORM_CLOUDS" || key == "REMASTER_WRECKS_ONCE_SEEN" || key == "REMASTER_ALLIES_PAUSE_MARKS" ||
+        key == "REMASTER_WRECK_POSES" || key == "REMASTER_LAND_MIRROR" || key == "REMASTER_CONTRAIL_VAPOUR" ||
+        key == "REMASTER_OUTSIDE_SHADOWS" ||
         key == "REMASTER_NIGHT_SKY") {  // (the renderer's switches: 0 off, 1 on)
       bool& on = key == "REMASTER_ATMOSPHERE"         ? looks.atmosphere
                  : key == "REMASTER_SOFT_SHADOWS"     ? looks.softShadows
@@ -1479,15 +1609,22 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
                  : key == "REMASTER_OCEAN_GLITTER"    ? looks.oceanGlitter
                  : key == "REMASTER_SHORE_SOAK"       ? looks.shoreSoak
                  : key == "REMASTER_GATEWAY"          ? looks.remasteredGate
+                 : key == "REMASTER_WARPIN_COLOURS"   ? looks.warpInColours
+                 : key == "REMASTER_WATER_MIRROR"     ? looks.waterFxMirror
                  : key == "REMASTER_GHOST_LOOK"       ? looks.ghostLook
                  : key == "REMASTER_GUIDE"            ? looks.guideOverGrass
                  : key == "REMASTER_CLOAK_LOOK"       ? looks.cloakLook
                  : key == "REMASTER_STEALTH_VEIL"     ? looks.stealthLook
                  : key == "REMASTER_SEA_SPARKLE"      ? looks.seaSparkle
                  : key == "REMASTER_UNIT_DETAIL"      ? looks.unitDetail
-                 : key == "REMASTER_CLOUD_LAYOUT"     ? looks.cloudMix
                  : key == "REMASTER_STORM_CLOUDS"     ? looks.stormCells
                  : key == "REMASTER_NIGHT_SKY"        ? looks.starryNight
+                 : key == "REMASTER_WRECKS_ONCE_SEEN" ? looks.wrecksOnceSeen
+                 : key == "REMASTER_ALLIES_PAUSE_MARKS" ? looks.alliesPauseMarks
+                 : key == "REMASTER_WRECK_POSES"      ? looks.wreckPoses
+                 : key == "REMASTER_LAND_MIRROR"      ? looks.strongWaterMirror
+                 : key == "REMASTER_CONTRAIL_VAPOUR"  ? looks.contrailVapour
+                 : key == "REMASTER_OUTSIDE_SHADOWS"  ? looks.outsideShadows
                                                       : looks.weatherEffects;
       if (!value.empty()) on = value[0] == '1' || Upper(value).rfind("ON", 0) == 0 || Upper(value).rfind("TRUE", 0) == 0;
       return;
@@ -1510,6 +1647,13 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
             std::max(0.25f, std::min(1.0f, static_cast<float>(std::atof(value.c_str()))));
       return;
     }
+    if (key == "REMASTER_CLOUD_LAYOUT") {  // (Cloud Layout: even, mixed or varied; 0 / 1 / 2 too; "on" as before: mixed)
+      const std::string v = Upper(value);
+      if (v.rfind("EVEN", 0) == 0 || v == "0" || v.rfind("OFF", 0) == 0 || v.rfind("FALSE", 0) == 0) looks.cloudLayout = 0;
+      else if (v.rfind("MIXED", 0) == 0 || v == "1" || v.rfind("ON", 0) == 0 || v.rfind("TRUE", 0) == 0) looks.cloudLayout = 1;
+      else if (v.rfind("VARIED", 0) == 0 || v == "2") looks.cloudLayout = 2;
+      return;
+    }
     if (key == "REMASTER_SHIELD_BEND") {  // (Shield Bending: off, subtle or full; 0 / 1 / 2 too)
       const std::string v = Upper(value);
       if (v.rfind("OFF", 0) == 0 || v == "0") looks.shieldBend = 0;
@@ -1523,10 +1667,21 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
             std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(value.c_str()))));
       return;
     }
+    if (key == "REMASTER_HAZE_MIST") {  // (Haze & Mist: 0 clear air, 1 as made, up to 2; the bare name keeps it)
+      if (!value.empty()) looks.hazeMist = std::max(0.0f, std::min(2.0f, static_cast<float>(std::atof(value.c_str()))));
+      return;
+    }
     if (key == "REMASTER_SCORCH") {  // (Scorch Glow: soft or bright; 1 / 0 too)
       const std::string v = Upper(value);
       if (v.rfind("SOFT", 0) == 0 || v == "1") looks.softScorch = true;
       else if (v.rfind("BRIGHT", 0) == 0 || v == "0") looks.softScorch = false;
+      return;
+    }
+    if (key == "REMASTER_HEAD_LAMP_COLOUR") {  // (Head Lamp Colour: white, faction or team; 0 / 1 / 2 too)
+      const std::string v = Upper(value);
+      if (v.rfind("WHITE", 0) == 0 || v == "0") looks.headLampColour = 0;
+      else if (v.rfind("FACTION", 0) == 0 || v == "1") looks.headLampColour = 1;
+      else if (v.rfind("TEAM", 0) == 0 || v == "2") looks.headLampColour = 2;
       return;
     }
     if (key == "REMASTER_LAMP_COLOUR") {  // (Unit Glow Colour: team or faction; 1 / 0 too)
@@ -1551,6 +1706,19 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
         const int n = named >= 0 ? named : std::atoi(value.c_str());
         if (n >= 0 && n <= 4) looks.photoLook = n;
       }
+      return;
+    }
+    if (key == "REMASTER_MENU_BACKGROUND") {  // (Menu Background: flight, dusk or still; 0 / 1 / 2 too: live)
+      const std::string v = Upper(value);
+      if (v.rfind("FLIGHT", 0) == 0 || v == "0") looks.menuBackground = 0;
+      else if (v.rfind("DUSK", 0) == 0 || v == "1") looks.menuBackground = 1;
+      else if (v.rfind("STILL", 0) == 0 || v == "2") looks.menuBackground = 2;
+      return;
+    }
+    if (key == "REMASTER_MENU_SOUND") {  // (Menu Battle Sound: off or distant; 0 / 1 too: from the battle's next start)
+      const std::string v = Upper(value);
+      if (v.rfind("OFF", 0) == 0 || v == "0") looks.menuBattleSound = false;
+      else if (v.rfind("DISTANT", 0) == 0 || v == "1") looks.menuBattleSound = true;
       return;
     }
     if (key == "REMASTER_SEASON") {  // (0 summer, 1 autumn; or those words, "fall" too: from the next map opened)
@@ -1606,6 +1774,7 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
     }
     if (key == "CAM_FREE") return turn(keys.camFree);  // (CameraControls::camFree)
     if (key == "CAM_SETLOD") return CameraLodCommand(L, value);  // (a camera's LOD scale: worldview.cpp)
+    if (key == "UI_TRACKUNIT") return TrackUnitCommand(L, value);  // (a camera follows the selection: worldview.cpp)
     if (key == "REN_DECALFADEFRACTION") {  // (kept for the picture: LookSettings::decalFadeFraction)
       if (!value.empty()) Looks().decalFadeFraction = number;
       return;
@@ -1800,6 +1969,7 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
 void ExecuteConsoleCommand(lua_State* L, const std::string& text) {
   const size_t a = text.find_first_not_of(" \t");
   if (a == std::string::npos) return;
+  if (!EventsFromKey()) NoteEvent("console", text.substr(a));  // (the interface's last events: user/events.h)
   const size_t b = text.find_first_of(" \t", a);
   const std::string name = text.substr(a, b == std::string::npos ? std::string::npos : b - a);
   const ConVarNow var = ConVarOf(L, Upper(name));
@@ -1910,8 +2080,10 @@ void RegisterKeyMapBindings(lua_State* L) {
   lua_register(L, "moho64ui_KeyMapAction", l_KeyMapAction);
   lua_register(L, "moho64ui_ConsoleNames", l_ConsoleNames);
   lua_register(L, "moho64ui_Looks", l_LooksForTests);
+  lua_register(L, "moho64ui_WindowPlaceRead", l_WindowPlaceRead);
+  lua_register(L, "moho64ui_AltEnter", l_AltEnter);
   // moho64ui_RayTracingSupported() -> true or false once a picture of the renderer has opened and said whether
-  // the graphics card can ray trace, nil before (the Video tab's Ray Tracing: one state, greyed, where it cannot).
+  // the graphics card can ray trace, nil before (the Remastered tab's Ray Tracing: one state, greyed, where it cannot).
   lua_register(L, "moho64ui_RayTracingSupported", [](lua_State* S) -> int {
     const int known = Looks().rayTracingSupported;
     if (known < 0) lua_pushnil(S);
@@ -1942,6 +2114,43 @@ void RegisterKeyMapBindings(lua_State* L) {
     FrameCost().fakeMs = lua_isnumber(S, 1) ? static_cast<float>(lua_tonumber(S, 1)) : -1.0f;
     lua_pushboolean(S, 1);
     return 1;
+  });
+  // moho64ui_LongFrameLimitForTests(frames [, flush]) -> the lines, in a run with a test script only
+  // (TestFileWritesAllowed; elsewhere nil): the long-frame log's limit (LongFrameLimit) on its own, no window. Each of
+  // `frames` is {seconds, ms} (ms 0: a frame that is not long), given as the window's loop gives them (Tick, then Take
+  // for a long one; its frame number is its index); the result lists "written <index>" for each long frame whose line
+  // would be written and each line about those not written, in their order; with `flush` the window's end (Flush).
+  // Second: the long-frame log's threshold now, ms (0: off; a run without a window keeps 0 unless the variable is set).
+  lua_register(L, "moho64ui_LongFrameLimitForTests", [](lua_State* S) -> int {
+    if (!TestFileWritesAllowed() || !lua_istable(S, 1)) {  // (no top-level comma: lua_register is a macro)
+      lua_pushnil(S);
+      return 1;
+    }
+    LongFrameLimit limit;
+    std::vector<std::string> out;
+    const int n = luaL_getn(S, 1);
+    for (int i = 1; i <= n; ++i) {
+      lua_rawgeti(S, 1, i);
+      lua_rawgeti(S, -1, 1);
+      const double seconds = lua_tonumber(S, -1);
+      lua_rawgeti(S, -2, 2);
+      const double ms = lua_tonumber(S, -1);
+      lua_pop(S, 3);
+      std::string line = limit.Tick(seconds);
+      if (!line.empty()) out.push_back(line);
+      if (ms > 0 && limit.Take(seconds, ms, i)) out.push_back("written " + std::to_string(i));
+    }
+    if (lua_toboolean(S, 2)) {
+      std::string line = limit.Flush();
+      if (!line.empty()) out.push_back(line);
+    }
+    lua_newtable(S);
+    for (size_t k = 0; k < out.size(); ++k) {
+      lua_pushstring(S, out[k].c_str());
+      lua_rawseti(S, -2, static_cast<int>(k) + 1);
+    }
+    lua_pushnumber(S, LongFrames().thresholdMs);
+    return 2;
   });
   lua_register(L, "moho64ui_LifeBars", l_LifeBars);
   lua_register(L, "moho64ui_ConsolePostFromThread", l_ConsolePostFromThread);

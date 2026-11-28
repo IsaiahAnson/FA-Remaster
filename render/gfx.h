@@ -245,9 +245,46 @@ struct DeviceDesc {
   // data, "FA Remastered\shaders"; "-": none kept.
   std::string shaderCache;
   // Direct3D 12: the shaders compiled by Direct3D's own compiler (FXC, shader model 5.1) even where DXC
-  // (dxcompiler.dll) is beside the program
+  // (dxcompiler.dll) is beside the program. [nodxc] The only way to it now: a device made without this and without
+  // DXC is not made at all (ShaderCompilerReady below says why). For checks of single shaders: the old compiler does
+  // not finish the horizon's pixel shader (the interface's request 51), so a map in the modern look hangs with it.
   bool oldShaderCompiler = false;
+  // [gtx1080] (checks: the viewer's --no-ray-tracing and --card-memory; the first outside machine, Chris 2026-11-14, has a
+  // GTX 1080 of 8 GB without ray tracing) A smaller card imitated on this one. `noRayTracing`: the device made as on a card
+  // without ray tracing (RayTracing false, nothing of it asked of the driver: Direct3D 12 asks no ID3D12Device5, Vulkan
+  // enables no ray tracing extension), and its report says it was switched off so. `cardMemoryMB` (0: the card's own): the
+  // card taken to have that much memory of its own: the report says so, and MemoryBudget's budget is the system's, scaled
+  // from the card's real size to this one, without taking off what other programs hold of the real card (they are this
+  // machine's, not the imitated one's); what the renderer decides by memory follows (World's making ahead, a photo's plan).
+  // What is really used (MemoryInUse) is not changed: it is what an 8 GB card would have to hold.
+  bool noRayTracing = false;
+  int cardMemoryMB = 0;
 };
+
+// [nodxc] (Chris, 2026-11-09, the review's A4; the interface's request 51) Whether the shader compiler every device needs
+// is there: Microsoft's DXC, dxcompiler.dll, loaded from beside the program and from nowhere else (Linux and macOS: the
+// system's search for libdxcompiler). It is loaded here, so that a file that is there and cannot be loaded (the wrong
+// build, a broken copy) is found now and not at the first shader. False with one sentence for the player in `message`
+// that names the full path looked at. Device::Create asks this first and makes no device without it (its error is that
+// sentence), where it used to go on with Direct3D's own compiler, which never finished the horizon's pixel shader: a
+// frozen window at the first map frame, and no word why. A host asks it itself before it makes its window, to say so
+// in a dialog of its own (WorldPicture::ShaderCompilerReady for the interface's program).
+bool ShaderCompilerReady(std::string* message);
+
+class Device;
+// [cardlog] The device's report (Device::Report) printed, each line after "render: card: ", on stdout. A host with a log
+// file of its own gets them there only if it takes the program's stdout and stderr into that file: the interface's program
+// did not on 2026-11-14 (its game.log held none of the renderer's lines; render/REQUESTS.md 79 asks for it).
+void PrintReport(Device& device);
+// [cardlog] The shader compiler's work in this program so far, in one line: shaders compiled by DXC (and how many failed), and
+// shaders read back from the shader cache instead.
+std::string ShaderWorkLine();
+// [cardlog] (the backends' reports) The shader compiler's line (DXC: where it is taken from, and whether it is loaded) and the
+// shader cache's (its folder, how many shaders of each backend it holds and their size, what this start compiled so far).
+std::vector<std::string> ShaderReport(const std::string& cacheDir);
+// [cardlog] (the backends' reports) The system's line: its version, the processor's threads, the computer's memory and how
+// much of it is free now.
+std::string SystemLine();
 
 // [mcrec] Draws recorded on another thread (Device::BeginParallel): a recorder takes the draw calls alone, with the same
 // meanings as the device's own below. Everything else (passes, dispatches, marks, buffers' and textures' updates, what
@@ -292,6 +329,9 @@ class Device {
   // frame (between BeginFrame and EndFrame), before a draw reads it. An uncompressed texture of one
   // level and one layer (RGBA8, BGRA8, R16, ...). For what changes every frame (an interface drawn on
   // the processor), and the ground's heights where the simulation changes them.
+  // [terraform] A block-compressed texture of one level and one layer too (the map's stored normals where the game
+  // changes the ground, Terrain::HeightsChanged): x, y, width and height still in pixels, all multiples of 4 (whole
+  // blocks), `data` the blocks themselves, a row of blocks every `pitch` bytes.
   virtual void UpdateTexture(Texture texture, int x, int y, int width, int height, const void* data, uint32_t pitch) = 0;
   virtual Texture CreateTarget(const TargetDesc& desc) = 0;
   virtual Pipeline CreatePipeline(const PipelineDesc& desc, std::string* error) = 0;
@@ -353,6 +393,33 @@ class Device {
 
   // Ray tracing (above). False: the card or its driver cannot; the calls below then do nothing.
   virtual bool RayTracing() const { return false; }
+  // [cardlog] (Chris, 2026-11-14: "any logs produced are extremely detailed so we don't have to keep coming back and forth")
+  // Why RayTracing is false, in words a log can be read by (which tier, extension or feature the card lacks, or that it was
+  // switched off: DeviceDesc::noRayTracing); empty where it is true.
+  virtual std::string RayTracingWhyNot() const { return RayTracing() ? std::string() : std::string("this backend has no ray tracing"); }
+  // [cardlog] The device's report, a fact a line, for the log of a machine nobody here can look at: the backend and its
+  // level, the card (name, vendor and device ids), its memory (its own, the computer's it may use, the budget and the use
+  // now), the driver's version, ray tracing (yes, or no and why), the shader compiler (where from), the shader cache (its
+  // folder, what it holds, what this start compiled), the window's output (size, format, vsync, tearing) and the system.
+  // A fact that cannot be read says so; nothing is guessed. Hosts print each line after "render: card: " (PrintReport).
+  virtual std::vector<std::string> Report() { return {std::string(BackendName()) + " on " + AdapterName() + " (no report of its own)"}; }
+  // [devicelost] (Chris, 2026-11-09, the review's A4: a driver reset - one happened here on 2026-11-06, a bake beside the
+  // game - left a frozen window and an error line a frame) The card's device is gone: the driver was reset or updated, the
+  // card hung or was taken out (Direct3D 12: Present, a failed call or a frame's end found the device removed,
+  // GetDeviceRemovedReason; Vulkan: VK_ERROR_DEVICE_LOST from a queue's submit, a present, an acquire or a fence's wait).
+  // Said once on stderr with the reason (LostReason has the same sentence), and from then on nothing this device draws
+  // is shown and nothing it makes is made: its calls stay safe to make (they do nothing, or fail quietly: no error line
+  // a frame), but the host is to stop drawing with it, let go of everything made on it (worlds, textures; the handles
+  // mean nothing on another device) and of the device itself, and make a new one (WorldPicture::RecoverDevice does all
+  // of that for a host of its kind). Any thread; a host asks after each EndFrame.
+  virtual bool Lost() const { return false; }
+  virtual std::string LostReason() const { return {}; }
+  // [devicelost] (checks: the viewer's --lose-device-at) Loses the device on purpose, with no driver reset and nothing
+  // done to the system or to other programs. Direct3D 12: ID3D12Device5::RemoveDevice, after which the device is removed
+  // for real (every later call fails as after a reset, and the frame's end finds it). Vulkan has no such call: the next
+  // submit's or present's result is taken for VK_ERROR_DEVICE_LOST, so what is tried is this backend's noticing and what
+  // the host then does, not a real loss. False: this device cannot (Windows before 10 1809).
+  virtual bool LoseForTest() { return false; }
   // A geometry structure over `count` parts, built on the card at the next BuildScene (its buffers must
   // stay until then). None where it cannot be made.
   virtual Structure CreateGeometry(const GeometryPart*, int) { return {}; }
@@ -552,6 +619,17 @@ class Device {
     (void)used;
     return false;
   }
+  // [gtx1080] The card's own memory, bytes (Direct3D 12: the adapter's dedicated video memory; Vulkan: its largest heap of its
+  // own; DeviceDesc::cardMemoryMB's where given); 0 when not known. For a choice of settings by the card (WorldPicture's
+  // SuggestedPreset).
+  virtual uint64_t CardMemory() { return 0; }
+  // [vram] The same WITHOUT a device, bytes: the dedicated memory of the adapter a Direct3D 12 device of this program
+  // would be made on (the first of the system's high-performance order that is hardware and can do Direct3D 12: what
+  // D3D12Device::Init picks), asked of DXGI alone. For a host that shows the card's size before any picture exists.
+  // 0 where it cannot be told this way (not Windows; no such adapter): then CardMemory() once a device is there. On a
+  // machine with one card Vulkan's device is on the same one; with two it picks by its own order (a card of its own
+  // before graphics in the processor), which agrees with the system's wherever that puts the faster card first.
+  static uint64_t AdapterMemory();
   // [mcrec] A pass's draws recorded on several threads at once (Recorder above). Within a pass (after BeginFrame or
   // BeginPass, before the next pass, Resolve or Dispatch), BeginParallel(n) hands out n recorders (n from 1 to
   // ParallelRecorders()), each set up as the device is set now (its drawing pipeline, constants, textures, shader buffers,

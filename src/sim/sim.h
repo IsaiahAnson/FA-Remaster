@@ -359,9 +359,50 @@ class Sim {
   // an engine event (a manipulator) has just been signalled: its waiting threads go to the run order's end now
   // (ThreadScheduler::Signal, CTaskEvent::EventSetSignaled 0x406d90)
   void SignalEvent(const ScriptObject* o);
+  // an engine event is deleted: the threads still waiting on it die with it (ThreadScheduler::KillWaitersOn)
+  void KillEventWaiters(const ScriptObject* o);
   // PropEvents (sim/sim_view.h): while set, every prop that goes is noted (its id, its place in the map file)
+  // (PropsSeen below: see collectPropsSeen)
   bool collectProps = false;
   std::vector<std::pair<uint32_t, int>> propsGone;
+  // CopiedPoses (sim/sim_view.h): while set, every pose TryCopyPose hands to an entity (the original's list at
+  // sim+0x9e8, swapped into the beat's sync data by Sim::Sync 0x747595) is kept until taken. View-side only: not
+  // read by the simulation, not in the state hash.
+  bool collectCopiedPoses = false;
+  std::vector<CopiedPose> copiedPoses;
+  // The skeleton of a mesh blueprint (its first LOD's MeshName; nullptr: none), as AttachSkeleton finds it.
+  const Skeleton* MeshBlueprintSkeleton(lua_State* L, const std::string& meshBlueprint);
+  // Which armies have seen each wreck (sim/sim_view.h PropSeenBy, PropsSeen, ReclaimableAt's armyMask; the option
+  // "wrecks appear only once seen"). Set collectPropsSeen before the first beat (before Start or between Start and
+  // the first Tick); off, nothing below is touched. While set, the end of every Tick and PausedBeat (after the Sync,
+  // before the sync point's copies) runs PropsSeenBeat on the thread that runs the beat: the wrecks made in the beats
+  // since the last one join the table with no army, then every wreck not yet seen by every army is tested at its
+  // place against each army's vision (ArmiesSeeingPoints: ReconAt's seen bit, allies' vision counting as the
+  // army's own at that beat), and the bits found are added (a bit once set stays). View-side only: these members are
+  // no part of the simulation's state (not saved, not in the state hash, the fingerprint or the replay), nothing in
+  // the simulation reads them, and the reads make nothing in the Lua state.
+  bool collectPropsSeen = false;
+  struct PropsSeenState {
+    bool wreckBpsRead = false;
+    std::unordered_map<const BlueprintInfo*, bool> wreckBps;  // the prop blueprints a unit blueprint's Wreckage.Blueprint names
+    std::vector<uint32_t> made;  // the handles of the props made during beats since the last PropsSeenBeat
+    std::unordered_map<uint32_t, uint32_t> armies;  // wreck id -> the armies that have seen it (bit army - 1)
+    struct Work {
+      uint32_t handle = 0, id = 0, armies = 0;  // (armies: as in the table)
+    };
+    std::vector<Work> work;  // the wrecks not yet seen by every army, in the order made
+    std::vector<PropSeenView> events;  // PropsSeen's list (one entry per wreck: made, or its set grew), until taken
+    std::unordered_map<uint32_t, size_t> eventAt;  // wreck id -> its entry in events
+    // what it costs (measurements): PropsSeenBeat's last, longest and total time (the check of =2 left out), the
+    // beats, the wrecks tested
+    double lastMs = 0, maxMs = 0, totalMs = 0;
+    double madeMs = 0, gatherMs = 0, batchMs = 0;  // (of totalMs: the made props, the wrecks' places, the vision test)
+    uint64_t beats = 0, tested = 0, madeSeen = 0;  // (madeSeen: the props made during beats looked at)
+    // (MOHO64_DEBUG_PROPSSEEN=2, app/main.cpp: every point's answer against ReconAt army by army)
+    bool verify = false;
+    uint64_t verified = 0, mismatches = 0;
+  } propsSeen;
+  void PropsSeenBeat();  // (sim/sim_view.cpp)
   // The sync point's copies for an interface (sim/sim_snapshot.h): while set, the end of Start, of every Tick and of
   // every PausedBeat (after the Sync) brings snapshots() up to date, on the thread that runs the beat. snapshots()
   // is made with the Sim and never moves: a host may keep its address and read it from any thread at any time. The
@@ -412,6 +453,7 @@ class Sim {
   // Register an engine-created entity (collision beams): owned by the sim, found by id.
   void AddEntity(std::unique_ptr<Entity> e) {
     RegisterEntity(e.get());
+    e->ownedSlot = static_cast<uint32_t>(owned_.size());
     owned_.push_back(std::move(e));
   }
   // A new entity becomes findable: its handle (EntityRef) and its game id.
@@ -445,6 +487,13 @@ class Sim {
   Platoon* CreatePlatoon(lua_State* L, Army* army, const std::string& name, const std::string& plan);
   // By handle (EntityRef): byHandle_, which holds every registered entity at its handle's index.
   Entity* FindEntity(uint32_t id) const { return id < byHandle_.size() ? byHandle_[id] : nullptr; }
+  // The handles FindEntity has turned null for since the last call (the destroy drain: ProcessDestroyQueue), in that
+  // order; EffectsEndOfBeat takes them
+  std::vector<uint32_t> TakePurgedHandles() {
+    std::vector<uint32_t> r;
+    r.swap(purgedHandles_);
+    return r;
+  }
   void QueueDestroy(Entity* e);  // Entity:Destroy(): OnDestroy and removal happen at the end of the tick
   // While the destroy drain runs the units' ~Unit work (EntityDb::Purge order): an entity of the drain whose ~Unit has
   // not run yet, by handle (a weak pointer to it is still set then); null otherwise.
@@ -463,6 +512,12 @@ class Sim {
   const std::map<uint32_t, Entity*>& otherEntities() const { return others_; }
   // Live units of all armies, by entity id (kept up to date on creation and destruction).
   const std::vector<Unit*>& units() const { return units_; }
+  // The listed units (units_) whose parentId is not 0, in no order (2026-11-21): kept by SetParentId, AddUnitToLists
+  // and RemoveUnitFromLists, the only writers of parentId and of units_. A unit's parentId is set by SetParentId only
+  // (Unit::parentId's type has no other write).
+  const std::vector<Unit*>& AttachedUnits() const { return attached_; }
+  void SetParentId(Unit* u, uint32_t ref);
+  uint64_t cargoChecks = 0;  // (MOHO64_CARGO_CHECK: LoadedUnits compared with the walk of every unit)
   // How many entities QueueDestroy has queued so far (it only counts up). Destroy is the only way an entity
   // leaves the world, and destroyQueued is never cleared, so while this number stands no entity has become
   // destroy-queued or gone (prop_motor.cpp MotorsTick).
@@ -500,7 +555,21 @@ class Sim {
   // The dirty-entity list sim+0xa5c, oldest link first (the order of AdvanceBeat's AdvanceCoords walk, 0x74a239), and
   // the move of a unit to its newest end (Entity::SetHealth 0x679a3c).
   const std::vector<Unit*>& DirtyOrder();
+  // The motion, army-stage and dirty orders are kept instead of sorted again (2026-11-21; the same orders: see
+  // KeepOrder in sim.cpp): for each, the key each unit had when it was last made (motSeq, entSeq, dirtySeq), the
+  // counter's value then (every key given since is above it), and the units taken off the lists since (never read:
+  // one may be freed). kept false: the next one sorts afresh.
+  struct KeptOrder {
+    std::vector<uint64_t> keys;
+    std::vector<Unit*> removed;
+    uint64_t high = 0;
+    bool kept = false;
+  };
   void MarkDirty(Unit* u);
+  // The dirty-entity list's order for the grid's third list (shells, shields, script entities; GridAdvanceCoords):
+  // the entity is linked at the newest end; `always` false links it only if it is not linked in this beat
+  // (SetPendingTransform 0x678ed9). Serial order only (the parallel order's cells are canonical).
+  void LinkThird(Entity* e, bool always);
   void ResumeCommandThread(Unit* u);
   // A queue clear's event re-links the unit's thread BEFORE its tasks are torn down (IAiCommandDispatchImpl::OnEvent
   // 0x599030: 0x599050..0x599083, then TaskInterruptSubtasks 0x408d70). The thread is then no longer suspended
@@ -508,6 +577,13 @@ class Sim {
   // ResumeCommandThread skips the unit held here while it is torn down.
   Unit* resumeHeld = nullptr;
   uint64_t CommandSeqHigh() const { return cmdSeqNext_; }
+  // The command stage's threads made or re-linked during its pass (they run in it, after every older thread): the
+  // units of units() whose cmdSeq is above the stage's mark, in cmdSeq order, from the list of units given a new
+  // cmdSeq rather than a scan of every unit. CommandLinkBegin at the stage's start; a mark is taken where the stage
+  // reads CommandSeqHigh (no cmdSeq is given in between).
+  void CommandLinkBegin() { cmdLinked_.clear(); }
+  size_t CommandLinkMark() const { return cmdLinked_.size(); }
+  void CommandLinkedSince(size_t mark, uint64_t hi, std::vector<Unit*>* out);
   // The stamp of a unit that takes a new parent (Unit::attachSeq). The original keeps a parent's children in a list
   // (entity+0x17c): Entity::AttachTo 0x679550 appends the child (0x6795d5..0x67961c), Entity::DetachFrom 0x6796f0
   // takes it out and moves the rest down (0x679725..0x67974f), so the list is in attach order; Entity::SyncInterface
@@ -618,9 +694,29 @@ class Sim {
   std::vector<DeferredCall> deferred_;
   bool deferring_ = false;
   // parallel order's phase D (step 4.5): the units whose economy step added to their army this beat (Unit::econAdd),
-  // and the sum of those additions into the armies, unit by unit in creation order (rule 7: a fixed order of float sums)
-  std::vector<Unit*> econAdders_;
+  // and the sum of those additions into the armies, unit by unit in creation order (rule 7: a fixed order of float sums).
+  // Each kept with its creation serial (Unit::entSeq, set once in AddUnitToLists, before any economy step of the unit),
+  // so the order is had from the list alone, without a read of every unit.
+  std::vector<std::pair<uint64_t, Unit*>> econAdders_;
   void SumUnitEconomy();
+  // parallel order: the units made since the entity pass's last combat data prefill (MakeCombatData). Only they can
+  // still lack their combat data (Unit::combat is set at its first read and never cleared), so the prefill reads
+  // these instead of every unit of the pass. combatCutoff_: entSeqNext_ when the pass's order was taken (the units
+  // made after it are not in that order and wait for the next pass, as before).
+  std::vector<Unit*> combatPending_;
+  // (2026-11-20: the weapons stage's walk of the units without combat data: every unit added to the lists since the
+  // last walk, whatever the order; one taken off the lists leaves it. TakeCombatPendingW hands it over and empties it.)
+  std::vector<Unit*> combatPendingW_;
+  std::vector<Unit*> TakeCombatPendingW() { return std::move(combatPendingW_); }
+  uint64_t combatCutoff_ = 0;
+  // (a unit noted for the sum: into econAdders_, or, inside phase D's turns on the worker pool, into its worker's own
+  // list (econAddersW_), joined to econAdders_ after the phase; the sum sorts them by creation serial either way)
+  void NoteEconAdder(Unit* u);
+  std::vector<std::vector<std::pair<uint64_t, Unit*>>> econAddersW_;
+  // (phase D on the pool, 2026-11-20: the first unit each turn notes, by the turn's place; joined in the turns' order,
+  // the worker lists after them. MOHO64_ECONSUM_CHECK=1: every note in the worker lists as well, compared)
+  std::vector<std::pair<uint64_t, Unit*>> econAddSlot_;
+  std::vector<std::vector<std::pair<uint64_t, Unit*>>> econAddersCheckW_;
   uint32_t deferKey_ = 0, deferSeq_ = 0;
   void DeferTurn(uint32_t key) {
     deferKey_ = key;
@@ -655,6 +751,10 @@ class Sim {
   // game's Lua are the hook files of the repository's data/fixes/hook, given to the sim state only with `fixes`
   // (and to the rules state, loaded again, in a game with a mod a blueprint fix is for: RulesFixesWanted).
   bool fixes = false;
+  // The last key given to an object's script values (entities.cpp SetObjectValue; ScriptObject::valuesKey): numbers
+  // in the order the objects first got a value, so that the values table's hash, sizes and rehashes are the same in
+  // every run (a light userdata key hashes the object's address).
+  uint32_t nextValuesKey = 0;
   // The beat's order (docs/parallel-mode.md 5), decided by Start(SessionDescription) after `fixes`: the session's
   // simOrder, else the scenario's Options.RemasterSimOrder (missing: the original's); MOHO64_SIM_ORDER=original |
   // parallel overrides it. Parallel order needs the fixes (a session asking for it without them does not start).
@@ -704,6 +804,11 @@ class Sim {
   bool frozen = false;                // sim+0x8dd (= endGame after the next Sync): beats do nothing
   bool Paused() const { return frozen || (pauseOwner != -1 && !singleStep); }
   bool OkayToMessWith(const Army* a) const;  // 0x747320
+  // Ours, a game option (replay.h ScenarioOrdersAfterDefeat; MOHO64_ORDERS_AFTER_DEFEAT=1 for a test): with cheats
+  // on, an army that is out of the game is ordered as any other army the source does not command (a cheat test).
+  // Off: the original's, no orders for it at all.
+  bool ordersAfterDefeat = false;
+  bool DefeatedArmyTakesOrders() const { return ordersAfterDefeat && cheats; }
   // Sim::CheatsEnabled 0x747180: every cheat test of the sim goes through it (the stream's CreateUnit, CreateProp,
   // WarpEntity, ExecuteLuaInSim, a DestroySelf order, a debug command that is not safe; OkayToMessWith when the
   // source does not command the army; the scripts' CheatsEnabled() and OkayToMessWithArmy). With cheats off it
@@ -738,6 +843,7 @@ class Sim {
   const Navigation* NavigationIfMade() const { return nav_.get(); }  // (the snapshots: never makes it)
   std::deque<Unit*> pathQueue;
   uint64_t walkSeqNext = 0;  // Unit::walkSeq: the order task walks were made in (their listeners' link order)
+  std::vector<uint32_t> airFollowDeferred;  // AirFormationFollow turns waiting for the path queues (air.cpp)
   std::vector<ResourceDeposit> deposits;
   std::map<uint32_t, std::weak_ptr<UnitCommand>> commandsById;  // by UnitCommand::serial (the scripts' handles)
   uint32_t nextCommandId = 1;  // the next serial
@@ -770,12 +876,53 @@ class Sim {
   std::shared_ptr<struct OrderLatency> orderLatency;  // sim/sim.cpp: MOHO64_PROFILE's order latency (ProfileTrackOrder)
   // Counts for the debug and stats lines (MOHO64_DEBUG_COMBAT, MOHO64_STATS); nothing in the simulation reads them
   uint64_t firesSeen = 0, projectilesMade = 0, impactsSeen = 0;
+  uint64_t cmdOrderChecks = 0;  // (MOHO64_CMDORDER_CHECK: the orders and lists compared)
+  uint64_t catCacheChecks = 0;  // (MOHO64_CATCACHE_CHECK: the kept category answers compared)
+  uint64_t unitGridChecks = 0;  // (MOHO64_UNITGRID_CHECK: the unit grids compared with the one loop's)
+  uint64_t econSumChecks = 0, econSumSorts = 0;  // (MOHO64_ECONSUM_CHECK: the joins compared; the sums that sorted)
+  uint64_t cbWalkChecks = 0;  // (MOHO64_CBWALK_CHECK: the walks compared)
+  uint64_t orderKeepChecks = 0, orderKeepSorts = 0;  // (MOHO64_ORDERKEEP_CHECK: the orders compared; the full sorts)
   int unitsCreated = 0;
   mutable std::shared_ptr<void> caches[kSimCacheSlots];  // sim/sim_cache.h: each SimCache site's container
+  // MOHO64_DEBUG_OWNED (sim.cpp): what owned_ holds, by class, live and dead; `when` names the moment. Reads only.
+  void ReportOwned(const char* when) const;
+  uint64_t shellsFreed = 0;  // purged shells deleted so far (ProcessDestroyQueue); for the stats lines only
   // Keep an engine object alive for the session (objects scripts may still hold).
   ScriptObject* Own(std::unique_ptr<ScriptObject> o) {
     owned_.push_back(std::move(o));
+    if (FreeDead()) NoteOwned(owned_.back().get());  // (a task: its place, for SweepTasks)
     return owned_.back().get();
+  }
+  // Which dead objects are deleted during the game (read once): 0 = none, everything stays to the Sim's end
+  // (MOHO64_KEEP_DEAD=1: the way it was until 2026-11-11); 1 = purged shells and ended tasks; 2 = also purged
+  // props and their motors; 3 = also every other purged entity that is no unit (script entities, shields, beams,
+  // recon blips): the default. MOHO64_FREE_DEAD=<n> asks for level n (1 or 2: a lower level; a class above 3,
+  // when one is added, starts there).
+  static int FreeDeadLevel();
+  static bool FreeDead() { return FreeDeadLevel() >= 1; }
+  void NoteOwned(ScriptObject* o);
+  // The tasks no holder reaches any more are deleted (sim.cpp; the end of ProcessDestroyQueue); FreeDead()
+  void SweepTasks();
+  // The mark of SweepTasks: every task a registered unit's task reaches gets reachedSweep = the returned number
+  uint32_t MarkReachedTasks();
+  bool Freeable(const BuildTask* t, uint32_t sweep) const;  // (SweepTasks' test: unreached, no Lua object, its slot)
+  uint64_t tasksFreed = 0;  // (for the stats lines only)
+  // MOHO64_SWEEP_EVERY / MOHO64_SWEEP_CHECK (sim.cpp, SweepTasks): the drains since the last sweep; in the check mode
+  // the tasks a full sweep would have freed on a skipped beat, still waiting, and the counts for the end's line
+  uint32_t sweepSkips_ = 0;
+  std::vector<BuildTask*> sweepWaiting_;
+  size_t sweepWaitingPeak = 0;
+  uint64_t sweepChecks = 0, sweepCheckedTasks = 0;
+  uint64_t propsFreed = 0, motorsFreed = 0;  // (the same; props: ProcessDestroyQueue, motors: MotorsSweep)
+  uint64_t entitiesFreed = 0;  // (the same: script entities, shields, beams, blips; level 3)
+  // For a file that owns a class of objects through Own and deletes its dead ones (prop_motor.cpp, level 2): the
+  // place the next owned object will take, and the deletion of the object at a place (only if it is `o`).
+  uint32_t OwnedCount() const { return static_cast<uint32_t>(owned_.size()); }
+  const ScriptObject* OwnedAt(uint32_t slot) const { return slot < owned_.size() ? owned_[slot].get() : nullptr; }
+  bool FreeOwned(uint32_t slot, const ScriptObject* o) {
+    if (slot >= owned_.size() || owned_[slot].get() != o) return false;
+    owned_[slot].reset();
+    return true;
   }
 
  private:
@@ -797,11 +944,17 @@ class Sim {
   bool hasGauss_ = false;
   uint32_t tick_ = 0;
   std::vector<std::unique_ptr<ScriptObject>> owned_;
+  std::vector<BuildTask*> tasks_;  // (FreeDead(): the tasks owned_ holds; SweepTasks)
+  uint32_t taskSweep_ = 0;
   std::map<uint32_t, Entity*> others_;  // (otherEntities(): the fingerprint walks it)
   // The same by handle as an array (handles are given out one after another from 1 and never again): FindEntity
   // without the map's search (265 M calls in B1, ~280 ns each in the map). A removed entity's slot is null.
   std::vector<Entity*> byHandle_;
+  std::vector<uint32_t> purgedHandles_;  // (TakePurgedHandles)
   std::vector<Unit*> units_;
+  std::vector<Unit*> attached_;  // (AttachedUnits; Unit::inAttached: in it)
+  void AttachedAdd(Unit* u);
+  void AttachedErase(Unit* u);
   std::vector<std::string> pendingSync_;
   std::vector<std::string> prints_;  // print's lines until TakePrints (the original's sim+0xa18)
   mutable std::vector<int> cheaters_;  // sim+0x8e8: the sources that met CheatsEnabled since the last Sync
@@ -814,19 +967,43 @@ class Sim {
   std::vector<Unit*> cmdOrder_;
   uint64_t cmdSeqNext_ = 0;
   bool cmdOrderDirty_ = true;
+  // CommandOrder kept instead of sorted again (the same order: see CommandOrder): each unit's cmdSeq when the order
+  // was last made, and what changed a unit's place since (a new cmdSeq: made or re-linked; or taken off the lists),
+  // with the cmdSeq it had before
+  struct CmdChange {
+    uint64_t oldSeq;  // 0: none (a new unit)
+    Unit* u;
+    bool removed;
+  };
+  std::vector<uint64_t> cmdOrderSeq_;
+  std::vector<CmdChange> cmdChanges_;
+  bool cmdOrderKept_ = false;  // cmdOrder_ / cmdOrderSeq_ hold the last order made (else: the next one sorts afresh)
+  std::vector<Unit*> cmdLinked_;  // the units given a new cmdSeq since the command stage began (CommandLinkedSince)
+  bool UnitListed(const Unit* u) const;  // u is in units_ (binary search by id)
   std::vector<Unit*> motionOrder_;
   uint64_t entSeqNext_ = 0;
   uint64_t attachSeqNext_ = 0;
   bool motionOrderDirty_ = true;
+  // the units made while the entity pass runs (a shell's OnImpact, a unit's death), in creation order: their tasks
+  // are linked at the stage's run list's end and take their first turn in that same pass (Sim tick, entity pass)
+  bool entityPassOpen_ = false;
+  std::vector<Unit*> madeInEntityPass_;
   std::vector<Unit*> armyOrder_;
   bool armyOrderDirty_ = true;
   std::vector<Unit*> dirtyOrder_;
   uint64_t dirtySeqNext_ = 0;
+  uint64_t thirdSeqNext_ = 0;  // (LinkThird's keys)
+  std::vector<Entity*> plainTurnScratch_;  // (Tick: the attached plain entities' turns in the entity pass)
   bool dirtyOrderDirty_ = true;
+  KeptOrder motionKept_, armyKept_, dirtyKept_;  // (KeptOrder: the orders kept instead of sorted again)
+  // MOHO64_ORDERKEEP_CHECK: a kept order against the sort of units_ by less; stops at the first difference
+  void CheckKeptOrder(const char* what, const std::vector<Unit*>& order, bool (*less)(const Unit*, const Unit*));
   std::vector<std::vector<UnitGridEntry>> grid_;
   int gridW_ = 0, gridH_ = 0;
   bool gridDirty_ = true;
   void RebuildUnitGrid();
+  std::vector<uint32_t> gridCellOf_;     // (RebuildUnitGrid on the pool: each unit's cell, ~0u for none, by its place)
+  std::vector<const Army*> gridArmyOf_;  // (and its army)
   std::vector<std::vector<Prop*>> propGrid_;
   bool propGridDirty_ = true;
   void RebuildPropGrid();

@@ -9,11 +9,13 @@
 // (/lua/sim/unit.lua Unit, /lua/sim/prop.lua Prop, /lua/sim/projectile.lua Projectile).
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "core/backtrace.h"
+#include "core/crash.h"
 #include "core/dmath.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -660,6 +662,8 @@ int l_SetPosition(lua_State* L) {  // SetPosition(vector, immediate): a warp
     // once, where the original's GetPosition answers the old one until AdvanceCoords.
     if (lua_toboolean(L, 3)) GridUpdate(*S(L), e, false);
     else MotorsNoteMoved(*S(L), e);
+  } else {
+    S(L)->LinkThird(e, false);  // (SetPendingTransform 0x678e90 links the entity if it is not linked: Sim::LinkThird)
   }
   return 0;
 }
@@ -719,6 +723,15 @@ int l_BeenDestroyed(lua_State* L) {
   return 1;
 }
 int l_Destroy(lua_State* L) {
+  // cfunc_EntityDestroyL 0x691a80 (read): lua_gettop must be 1 (0x691ab3), else LuaState::Error 0x90c1d0 "%s\n  expected
+  // %d args, but got %d" (0xe0a220) with the help text "Entity:Destroy()" (0xe28a7c): no position in front. Seen (oracle
+  // scene upg, FAF 3840): the scene's method wrapper calls U.Destroy with five arguments; the original raised this inside
+  // the factory's DestroyUnitBeingBuilt (cells destr: "Error running OnDestroy script") and its OnStopBuild (cells
+  // clear), so there the upgrade was destroyed by the engine, not by the script; ours destroyed it from the script.
+  if (const int n = lua_gettop(L); n != 1) {
+    lua_pushfstring(L, "%s\n  expected %d args, but got %d", "Entity:Destroy()", 1, n);
+    return lua_error(L);
+  }
   static const bool dbgDestroy = getenv("MOHO64_DEBUG_DESTROY") != nullptr;  // (read once)
   if (dbgDestroy) {
     Entity* de = ToObject<Entity>(L, 1);
@@ -810,6 +823,51 @@ int l_SetMesh(lua_State* L) {
   Entity* e = E(L);
   e->mesh = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
   return 0;
+}
+// TryCopyPose(unitFrom, entityTo, bCopyWorldTransform) cfunc_TryCopyPoseL 0x75d0e0 (read 2026-11-15):
+// - lua_gettop must be 3, else LuaState::Error 0x90c1d0 "%s\n  expected %d args, but got %d" (0xe0a220) with the help
+//   text 0xe3523c (no position in front); then SCR_FromLua_Unit 0x5936c0 (arg 1) and SCR_FromLua_Entity 0x5a8020
+//   (arg 2);
+// - the copy is made only when both have the same mesh resource (Entity::GetMesh 0x5bdb90: entity+0x78, compared at
+//   0x75d1f0) and the same skeleton (RScmResource::GetSkeleton 0x538db0 of each, 0x75d256). Ours: the skeleton of
+//   each one's mesh (Entity:SetMesh's mesh blueprint, else the blueprint's Display.MeshBlueprint), from the cache
+//   keyed by the .scm file, so one skeleton = one mesh file;
+// - then the unit's pose (its actor unit+0x540, CAniActor::GetPoseShared 0x5bdd50) and arg 3 (GetBoolean 0x415560:
+//   a boolean or nil, read only on this path). True: the unit's own pose object is handed out, with the unit's
+//   world transform; false: a new CAniPose copied from it (0x54b290) whose world transform is set to the entity's
+//   (CAniPose::SetWorldTransform 0x54b550 from entity+0x9c);
+// - {entity id (entity+0x68), pose} is appended to the sim's list sim+0x9e8 (0x75f050), which Sim::Sync
+//   (0x747595, 0x747aa8..0x747aec) swaps into the beat's sync data for the user side. Nothing else: the entity's own
+//   transform, collision, bones and the unit are left as they were; the simulation never reads the list;
+// - it returns one boolean: whether the copy was made (0x75d533 / 0x75d585).
+// FAF: Unit:CreateWreckageProp (sim/Unit.lua 1824) gives its wreck the unit's last pose, the third argument true
+// unless the wreck was moved onto the playable area. Ours keeps the copies only for a host (Sim::collectCopiedPoses,
+// CopiedPoses in sim/sim_view.h).
+int l_TryCopyPose(lua_State* L) {
+  const int n = lua_gettop(L);
+  if (n != 3) {
+    lua_pushfstring(L, "%s\n  expected %d args, but got %d", "TryCopyPose(unitFrom,entityTo,bCopyWorldTransform)", 3,
+                    n);
+    return lua_error(L);
+  }
+  Unit* u = CheckObject<Unit>(L, 1);
+  Entity* e = CheckObject<Entity>(L, 2);
+  Sim& sim = *S(L);
+  auto skeletonOf = [&](Entity* x) { return x->mesh.empty() ? x->skeleton : sim.MeshBlueprintSkeleton(L, x->mesh); };
+  const Skeleton* from = skeletonOf(u);
+  const bool same = from && from == skeletonOf(e);
+  if (same) {
+    const int t = lua_type(L, 3);
+    if (t != LUA_TBOOLEAN && t != LUA_TNIL) luaL_typerror(L, 3, "boolean");
+    NoteCopiedPose(sim, u, e, lua_toboolean(L, 3) != 0);
+  }
+  static const bool debug = std::getenv("MOHO64_DEBUG_COPYPOSE") != nullptr;
+  if (debug)
+    Logf(LogLevel::Info, "copypose %u unit 0x%x %s -> entity 0x%x %s: %s (arg3 %d)", sim.tick(), u->id,
+         u->blueprint ? u->blueprint->id.c_str() : "-", e->id, e->mesh.c_str(), same ? "copied" : "no",
+         lua_toboolean(L, 3));
+  lua_pushboolean(L, same);
+  return 1;
 }
 int l_SetDrawScale(lua_State* L) {
   Entity* e = E(L);
@@ -1087,6 +1145,8 @@ int l_AttrSet(lua_State* L) {
   const char* key = lua_tostring(L, lua_upvalueindex(1));
   SetObjectValue(L, o, key, 2);
   // (the shield's ratio is also kept where the plain unit view can read it without asking the script state)
+  if (key && !strcmp(key, "OverchargePaused"))  // (for UnitStateView::overchargePaused, ui request 60)
+    if (Unit* u = ToObject<Unit>(L, 1)) u->overchargePaused = lua_toboolean(L, 2) != 0;
   if (key && !strcmp(key, "ShieldRatio"))  // (the keys are the setters' names without "Set")
     if (Unit* u = ToObject<Unit>(L, 1)) {
       u->shieldRatio = static_cast<float>(lua_tonumber(L, 2));
@@ -1277,11 +1337,14 @@ void EntityAdjustHealth(lua_State* L, Entity* e, Entity* /*instigator*/, float a
   // (Entity::SetHealth 0x679a3c..0x679a6b: the entity goes to the newest end of the dirty list, linked or not)
   // (parallel order's phases: in the phase's commit, in the turns' order, so the dirty order is the same whichever turn
   // ran first)
-  if (e->kind == Entity::Kind::Unit)
+  if (e->kind == Entity::Kind::Unit) {
     if (Sim* sim = S(L)) {
       if (sim->DeferringScripts()) sim->DeferAction([sim, u = static_cast<Unit*>(e)] { sim->MarkDirty(u); });
       else sim->MarkDirty(static_cast<Unit*>(e));
     }
+  } else if (Sim* sim = S(L)) {
+    sim->LinkThird(e, true);  // (a shell, shield or script entity the same: Sim::LinkThird; serial order only)
+  }
   if (Sim* sim = S(L); sim && sim->collectHealth) {  // (a host's list; reads only. Parallel order's phases: in the commit)
     if (sim->DeferringScripts()) sim->DeferAction([sim, e, before, mx = e->maxHealth] { RecordHealth(*sim, e, before, mx); });
     else RecordHealth(*sim, e, before, e->maxHealth);
@@ -1297,6 +1360,13 @@ void EntityAdjustHealth(lua_State* L, Entity* e, Entity* /*instigator*/, float a
 
 // ---- per-object script values ---------------------------------------------------------------
 
+// registry["moho64.values"][obj->valuesKey] = the object's table of values. The key is a number the sim gives the
+// object when it first gets a value (Sim::nextValuesKey), never its address: a light userdata hashes the pointer
+// (ltable.c hashpointer), so where the keys landed, which dead slots (DropObjectValues) new keys reused and with it
+// the moments and sizes of the table's rehashes changed from run to run with the C++ heap's layout. That moved the
+// Lua heap's byte count (the fingerprint's lua= figure, 1280 bytes at beats 253-255 of lab_20261008_073633), and
+// through it a classic collection's trigger (lgc.h luaC_checkGC) and the incremental collector's units for the
+// table's traversal (lgcinc.c). A number hashes by its value (and sits in the array part while the keys are dense).
 void SetObjectValue(lua_State* L, ScriptObject* obj, const char* key, int valueIdx) {
   if (valueIdx < 0) valueIdx = lua_gettop(L) + valueIdx + 1;
   lua_pushstring(L, kValuesKey);
@@ -1308,14 +1378,13 @@ void SetObjectValue(lua_State* L, ScriptObject* obj, const char* key, int valueI
     lua_pushvalue(L, -2);
     lua_rawset(L, LUA_REGISTRYINDEX);
   }
-  lua_pushlightuserdata(L, obj);
-  lua_rawget(L, -2);
+  if (obj->valuesKey == 0) obj->valuesKey = ++S(L)->nextValuesKey;
+  lua_rawgeti(L, -1, static_cast<int>(obj->valuesKey));
   if (lua_isnil(L, -1)) {
     lua_pop(L, 1);
     lua_newtable(L);
-    lua_pushlightuserdata(L, obj);
-    lua_pushvalue(L, -2);
-    lua_rawset(L, -4);
+    lua_pushvalue(L, -1);
+    lua_rawseti(L, -3, static_cast<int>(obj->valuesKey));
   }
   lua_pushstring(L, key);
   lua_pushvalue(L, valueIdx);
@@ -1327,8 +1396,7 @@ void PushObjectValue(lua_State* L, ScriptObject* obj, const char* key) {
   lua_pushstring(L, kValuesKey);
   lua_rawget(L, LUA_REGISTRYINDEX);
   if (lua_isnil(L, -1)) return;
-  lua_pushlightuserdata(L, obj);
-  lua_rawget(L, -2);
+  lua_rawgeti(L, -1, static_cast<int>(obj->valuesKey));  // (0: no value set yet, so nil)
   lua_remove(L, -2);
   if (lua_isnil(L, -1)) return;
   lua_pushstring(L, key);
@@ -1339,15 +1407,13 @@ void PushObjectValue(lua_State* L, ScriptObject* obj, const char* key) {
 // (rawset of nil only on a key that is there: a new key would grow the table)
 void DropObjectValues(lua_State* L, ScriptObject* obj) {
   lua_gpg_rawgetstr(L, LUA_REGISTRYINDEX, kValuesKey);
-  if (lua_istable(L, -1)) {
-    lua_pushlightuserdata(L, obj);
-    lua_rawget(L, -2);
+  if (lua_istable(L, -1) && obj->valuesKey != 0) {
+    lua_rawgeti(L, -1, static_cast<int>(obj->valuesKey));
     const bool had = !lua_isnil(L, -1);
     lua_pop(L, 1);
     if (had) {
-      lua_pushlightuserdata(L, obj);
       lua_pushnil(L);
-      lua_rawset(L, -3);
+      lua_rawseti(L, -2, static_cast<int>(obj->valuesKey));
     }
   }
   lua_pop(L, 1);
@@ -1357,8 +1423,7 @@ void DropObjectValues(lua_State* L, ScriptObject* obj) {
 void PeekObjectValue(lua_State* L, ScriptObject* obj, const char* key) {
   lua_gpg_rawgetstr(L, LUA_REGISTRYINDEX, kValuesKey);
   if (!lua_istable(L, -1)) return;
-  lua_pushlightuserdata(L, obj);
-  lua_rawget(L, -2);
+  lua_rawgeti(L, -1, static_cast<int>(obj->valuesKey));
   lua_remove(L, -2);
   if (!lua_istable(L, -1)) return;
   lua_gpg_rawgetstr(L, -1, key);
@@ -1371,6 +1436,7 @@ void RegisterEntityBindings(lua_State* L) {
   SetGlobal(L, "CreateInitialArmyUnit", l_CreateInitialArmyUnit);
   SetGlobal(L, "CreatePropHPR", l_CreatePropHPR);
   SetGlobal(L, "CreateProp", l_CreateProp);
+  SetGlobal(L, "TryCopyPose", l_TryCopyPose);
   SetGlobal(L, "GenerateRandomOrientation", l_GenerateRandomOrientation);
   SetGlobal(L, "SetArmyStart", l_SetArmyStart);
   SetGlobal(L, "GenerateArmyStart", l_GenerateArmyStart);
@@ -1507,6 +1573,26 @@ void Sim::AttachSkeleton(lua_State* L, Entity* e) {
   lua_settop(L, top);
 }
 
+const Skeleton* Sim::MeshBlueprintSkeleton(lua_State* L, const std::string& meshBlueprint) {
+  const BlueprintInfo* mesh = bps_.Find(meshBlueprint);
+  if (!mesh) return nullptr;
+  // (raw reads with lua_gpg_rawgetstr: no string made, no collector check, so the Lua state goes on as if the
+  // call had made none: the original's TryCopyPose reads its arguments and pushes one boolean, nothing else)
+  const int top = lua_gettop(L);
+  const Skeleton* sk = nullptr;
+  bps_.PushTable(L, *mesh);
+  lua_gpg_rawgetstr(L, -1, "LODs");
+  if (lua_istable(L, -1)) {
+    lua_rawgeti(L, -1, 1);
+    if (lua_istable(L, -1)) {
+      lua_gpg_rawgetstr(L, -1, "MeshName");
+      if (lua_type(L, -1) == LUA_TSTRING && lua_strlen(L, -1)) sk = skeletons_->Get(lua_tostring(L, -1));
+    }
+  }
+  lua_settop(L, top);
+  return sk;
+}
+
 // Unit::InitializeArmor: the unit's Defense.ArmorType names a row of /lua/armordefinition.lua
 // ({ 'Name', 'DamageType multiplier', ... }); the module is imported on first use.
 void Sim::InitializeArmor(lua_State* L, Unit* u) {
@@ -1517,7 +1603,7 @@ void Sim::InitializeArmor(lua_State* L, Unit* u) {
       Logf(LogLevel::Warning, "can't load the armordefinition module -- no armor for you.");
     } else {
       lua_pushstring(L, "armordefinition");
-      lua_gettable(L, -2);
+      GetTableProtected(L, -2);
       if (!lua_istable(L, -1)) {
         Logf(LogLevel::Warning, "The armor module didn't define any armors.  Hmm Odd?");
       } else {
@@ -1604,7 +1690,7 @@ void Sim::PushScriptClass(lua_State* L, const BlueprintInfo& bp, const char* def
   lua_settop(L, top);
   if (!module.empty() && PushImport(L, module)) {
     lua_pushstring(L, cls.c_str());
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     lua_remove(L, -2);
     if (lua_istable(L, -1)) return;
     lua_pop(L, 1);
@@ -1613,7 +1699,7 @@ void Sim::PushScriptClass(lua_State* L, const BlueprintInfo& bp, const char* def
   }
   if (PushImport(L, defModule)) {
     lua_pushstring(L, defClass);
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     lua_remove(L, -2);
     return;
   }
@@ -1633,7 +1719,7 @@ bool Sim::CallMethod(lua_State* L, ScriptObject* obj, const char* method, int na
   PushObject(L, obj);
   int self = lua_gettop(L);
   lua_pushstring(L, method);
-  lua_gettable(L, self);
+  GetTableProtected(L, self);
   if (!lua_isfunction(L, -1)) {
     lua_settop(L, base);
     return true;
@@ -1679,6 +1765,13 @@ bool Sim::CallMethod(lua_State* L, ScriptObject* obj, const char* method, int na
       hitchLabel += " (a weapon of " + w->unit->blueprint->id + ")";
     if (!hitchNested) prof::NextLabel(L, "callback " + hitchLabel);
   }
+  // A crash inside the callback names its entity and method (core/crash.h CrashPlace); a weapon's is its unit's.
+  const Entity* placeOf = !obj ? nullptr
+                          : (obj->typeBits & kTypeEntity) ? static_cast<const Entity*>(obj)
+                          : (obj->typeBits & kTypeWeapon) ? static_cast<const UnitWeapon*>(obj)->unit
+                                                          : nullptr;
+  CrashEntityScope crashPlace(placeOf ? placeOf->id : 0,
+                              placeOf && placeOf->blueprint ? placeOf->blueprint->id.c_str() : nullptr, method);
 #if defined(TRACY_ENABLE)  // the profiler build (core/trace.h): the callback is a zone "callback <method>"
   const bool traced = trace::Connected();
   const TracyCZoneCtx zone = ___tracy_emit_zone_begin(traced ? trace::PlaceFor(method, "callback ", 0xe67e22) : nullptr, traced);
@@ -1906,6 +1999,7 @@ Unit* Sim::CreateUnit(lua_State* L, const BlueprintInfo& bp, Army* army, Vec3 po
   // any typed cell hears OnTerrainTypeChange(type, nil) before its weapons and OnCreate)
   UpdateTerrainType(*this, u, pos.x, pos.z);
   MotionCreated(*this, u);  // (the CUnitMotion ctor follows SetCurrentLayer: 0x6a5b65, 0x6a5df2)
+  IntelCtorForceUpdate(*this, u);  // (the ctor's AdvanceCoords 0x6a5c59: the intel handles' first ForceUpdate)
 
   // Weapons: one per bp.Weapon entry; class from unit:GetWeaponClass(label) (FA exe
   // UnitWeapon::CreateInstance), falling back to /lua/sim/Weapon.lua's Weapon.
@@ -1962,7 +2056,7 @@ Unit* Sim::CreateUnit(lua_State* L, const BlueprintInfo& bp, Army* army, Vec3 po
              label.c_str());
         if (PushImport(L, "/lua/sim/Weapon.lua")) {
           lua_pushstring(L, "Weapon");
-          lua_gettable(L, -2);
+          GetTableProtected(L, -2);
           lua_remove(L, -2);
         } else {
           lua_pushnil(L);
@@ -2089,7 +2183,6 @@ Prop* Sim::CreateProp(lua_State* L, const BlueprintInfo& bp, Vec3 pos, Quat q, V
   RevertCollisionShape(L, p);
   props.push_back(p);
   propGridDirty_ = true;
-  NotePropTouched(p);  // (the sync point's reclaim copy)
   bps_.PushTable(L, bp);
   int bpIdx = lua_gettop(L);
   PushPath(L, bpIdx, "Defense", "MaxHealth");
@@ -2105,8 +2198,13 @@ Prop* Sim::CreateProp(lua_State* L, const BlueprintInfo& bp, Vec3 pos, Quat q, V
     return nullptr;
   }
   BindObject(L, -1, p);
+  p->ownedSlot = static_cast<uint32_t>(owned_.size());
   owned_.push_back(std::move(owned));
   RegisterEntity(p);
+  // (the sync point's reclaim copy; after RegisterEntity: the note is the prop's handle, which is 0 before it, so a
+  // new prop reached the copy only through its rolling window, up to 256 beats late)
+  NotePropTouched(p);
+  if (collectPropsSeen && beatStarted_) propsSeen.made.push_back(p->handle);  // (view-side: sim/sim_view.h PropsSeen)
   lua_settop(L, top);
   CallMethod(L, p, "OnCreate", 0);
   // Prop::Prop, after OnCreate (0x6f9f1f..0x6f9fde): a prop whose blueprint gives reclaim (Economy.ReclaimMassMax or
@@ -2186,10 +2284,12 @@ Entity* Sim::AdoptScriptEntity(lua_State* L, int t, int spec, bool shield) {
   }
   e->id = ReserveId(e->army, shield ? 0x4 : 0x5);  // shields 0x4AAxxxxx, script entities 0x5AAxxxxx
   BindObject(L, t, e);
+  e->ownedSlot = static_cast<uint32_t>(owned_.size());
   owned_.push_back(std::move(owned));
   RegisterEntity(e);
   if (shield) shields.push_back(static_cast<ShieldEntity*>(e));
   scriptEntities.push_back(e);
+  LinkThird(e, true);  // (Entity::StandardInit 0x678483..: on the dirty-entity list from its making)
   return e;
 }
 

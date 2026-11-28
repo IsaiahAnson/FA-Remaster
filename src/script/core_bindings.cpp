@@ -104,7 +104,10 @@ int l_DiskGetFileInfo(lua_State* L) {
     const std::string what = name + 14;
     const bool watch = mode && std::strcmp(mode, "watch") == 0;
     const bool on = mode && (watch || std::strcmp(mode, "on") == 0);
-    if ((what == "on" && on) || (what == "watch" && watch)) {
+    // "range": the weapons test range (the overlay's wtr_range.lua, started by the score.lua hook), on its own:
+    // the probe itself stays off, so the game is the replay plus the range and nothing else.
+    const bool range = mode && std::strcmp(mode, "range") == 0;
+    if ((what == "on" && on) || (what == "watch" && watch) || (what == "range" && range)) {
       lua_newtable(L);
       lua_pushstring(L, "IsFolder");
       lua_pushboolean(L, 0);
@@ -476,12 +479,19 @@ int l_Vector_index(lua_State* L) {
   return 1;
 }
 
-int l_Vector_newindex(lua_State* L) {
-  int axis = VectorAxis(L);
-  lua_pushvalue(L, 3);
-  lua_rawseti(L, 1, axis);
-  return 0;
-}
+// The original's metatable holds a __newindex too (0x4cf9c0: the axis test, then lua_rawseti), but it is never run:
+// luaV_settable 0x929450 is patched (jmp 0x128c5d6, FAF's exe patch; luaV_execute's three stores 0x92a12e / 0x92a1b3 /
+// 0x92a1d9 and lua_settable 0x90d28d all go through it), and the patched settable calls a __newindex only when it is a
+// Lua function (0x128c659: tt == 7; a C function is tt 6, "cfunction" in the type names 0xd474d8, which the stock body
+// 0x9294dd accepted by `or 1`). Any other __newindex is taken as the next table to store into (0x128c65e), and
+// luaT_gettmbyobj 0x928450 hands back a per-type object for a function (G + 0xd4 + tt * 8): no error, and the vector
+// keeps its [1], [2], [3]. The slot luaH_set 0x927560 made for the key stays nil, so v.y still reads [2] (luaV_index
+// 0x929bf0 runs a C __index). So `v.y = n` changes nothing. Seen (weapons range m_aeoland1, BlackOps bal0401
+// BoomWeapon, BAL0401_Script.lua 86-93: pos = GetCurrentTargetPos(); pos.y = pos.y + 200; pos.x / pos.z + Random(-8, 8);
+// Warp(shell, pos)): the original's shells land on the target point in the beat after they are made (the 2000 + 800
+// rings of GoldLaserBombEffectController01 hit the target every time, two beats after each shell), ours went 200 up
+// and fell somewhere near it.
+int l_Vector_newindex(lua_State*) { return 0; }
 
 int l_Vector(lua_State* L) {
   PushVector(L, luaL_checknumber(L, 1), luaL_checknumber(L, 2), luaL_checknumber(L, 3));
@@ -1120,14 +1130,15 @@ float moho_lua_pow(float x, float y) {
     if (k == 0) return LuaIndefinite();
     negate = (k == 1);
   }
-  const double L = std::log2(std::fabs(static_cast<double>(x)));
+  // (dmath's log2 and 2^f, here and in exp below: the C library's are not the same in every library and version)
+  const double L = moho::dmath::Log2d(std::fabs(static_cast<double>(x)));
   const double hi = yd * L;
   const double lo = std::fma(yd, L, -hi);
   double n = std::nearbyint(hi);  // frndint of the wide z = hi + lo
   if (hi - n == 0.5 && lo > 0.0) n += 1.0;  // (a tie in hi only: the wide z lies past it)
   else if (hi - n == -0.5 && lo < 0.0) n -= 1.0;
   const float f = static_cast<float>((hi - n) + lo);              // fsubr at PC_24 (and fchs)
-  const float one = static_cast<float>(std::exp2(static_cast<double>(f)));  // f2xm1, fld1 faddp at PC_24
+  const float one = static_cast<float>(moho::dmath::Exp2d(static_cast<double>(f)));  // f2xm1, fld1 faddp at PC_24
   const double e = n > 4096.0 ? 4096.0 : (n < -4096.0 ? -4096.0 : n);
   const float r = static_cast<float>(std::ldexp(static_cast<double>(one), static_cast<int>(e)));  // fscale, fstp
   return negate ? -r : r;
@@ -1139,7 +1150,7 @@ float moho_lua_exp(float x) {
   if (t < -200.0f) return 0.0f;
   const float n = std::nearbyint(t);
   const float f = t - n;
-  const float g = static_cast<float>(1.0 + (std::exp2(static_cast<double>(f)) - 1.0));
+  const float g = static_cast<float>(1.0 + (moho::dmath::Exp2d(static_cast<double>(f)) - 1.0));
   return std::ldexp(g, static_cast<int>(n));
 }
 }

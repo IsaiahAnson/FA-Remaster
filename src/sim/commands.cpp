@@ -3,10 +3,12 @@
 #include "sim/commands.h"
 #include "sim/entity_grid.h"
 #include "sim/formation.h"
+#include "sim/intel.h"
 #include "sim/landnav.h"
 #include "sim/combat.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -196,6 +198,24 @@ void PopHeadQuiet(Unit* u) {
   u->headState = kNotStarted;
 }
 
+// MoveFirstCommandToBackOfQueue 0x6edfc0 by itself: the head order goes behind the others when the queue holds more
+// than one (0x6edff6: nothing moves otherwise), and the unit goes on holding it: the order's units and its formation
+// are not touched (no FormRemoveUnit, no release). The head's task is over either way.
+void HeadToBack(Unit* u) {
+  EndMoveTaskRect(u);
+  if (u->engageId) ClearEngagement(*Sim::From(u->luaState()), u);
+  if (u->task) {
+    EndBuildTask(*Sim::From(u->luaState()), u, *u->task, true);
+    u->task = nullptr;
+  }
+  if (u->commands.size() > 1) {
+    std::shared_ptr<UnitCommand> head = u->commands.front();
+    u->commands.pop_front();
+    u->commands.push_back(std::move(head));
+  }
+  u->headState = kNotStarted;
+}
+
 bool NextIsMove(const Unit* u) { return u->commands.size() > 1 && MoveLike(u->commands[1]->type); }
 
 // IAiCommandDispatchImpl::TaskTick 0x598e80, once DispatchTask made no task for the head order (0x598eea..0x598f67):
@@ -308,6 +328,42 @@ bool RefusesUpgradeAgain(Sim& sim, Unit* u, const std::string& bpId) {
 }  // namespace
 
 void EndMoveTaskReservation(Unit* u) { EndMoveTaskRect(u); }
+
+uint64_t NextCommandCreateSeq() {
+  static std::atomic<uint64_t> n{0};
+  return ++n;
+}
+
+// CUnitCommandQueue::AddCommandToQueue 0x6edd80 (read): the index is the queue's length, except when the queue holds
+// more than one command, the new one is a Patrol or FormPatrol (cmd+0x98 0x10 / 0x12) and so is the head
+// (0x6eddc3..0x6ede0f): then it is the place of the queued command with the smallest creation number cmd+0x13c (the
+// first such, unsigned compare from 0xffffffff, 0x6ede11..0x6ede43), if that place is past the head (0x6ede45..
+// 0x6ede4b), else the length; InsertCommandToQueue 0x6edcb0 puts it there. A patrol's legs go round by moving the
+// finished point to the back (0x6edfc0), so the oldest point marks where the loop began: a point added while the unit
+// patrols joins the loop after its last point, not after whatever leg is flying now. Seen: FAF 3840 pro replay 6v6_2
+// 8422, army 6's spy plane 0x600043 patrols five points; three more come at 8320 / 8322 / 8324 while its leg to
+// (924, 624) runs: the original flies to the first new point (935, 350) after (897, 701) at 8422; ours had queued
+// them behind the loop's rotation and flew back to (858, 661).
+void AppendCommandToQueue(Unit* u, const std::shared_ptr<UnitCommand>& c) {
+  auto& q = u->commands;
+  size_t at = q.size();
+  auto patrolType = [](const UnitCommand* x) {
+    return x && (x->type == CommandType::Patrol || x->type == CommandType::FormPatrol);
+  };
+  if (q.size() > 1 && patrolType(c.get()) && patrolType(q.front().get())) {
+    size_t best = 0;
+    uint64_t bestSeq = ~0ull;
+    for (size_t i = 0; i < q.size(); ++i) {
+      const uint64_t s = q[i] ? q[i]->createSeq : 0;
+      if (s < bestSeq) {
+        bestSeq = s;
+        best = i;
+      }
+    }
+    if (best > 0) at = best;
+  }
+  q.insert(q.begin() + static_cast<std::ptrdiff_t>(at), c);
+}
 
 uint32_t AssignEngineCommandId(Sim& sim, const std::shared_ptr<UnitCommand>& c) {
   // MOHO64_DEBUG_CMDID=1: every engine id taken ("cmdid alloc <tick> <index> slot <s> from <frames>") and given back
@@ -618,9 +674,8 @@ bool AtPatrolGoal(Sim& sim, Unit* u, const PatrolData& p) {
 // Seen: Skirmish 1268, engineer 0x700007 on AggressiveMove reclaims a prop 1 cell away first (its navigator idle
 // until the reclaim child moves it at 1274); ours walked off toward the goal.
 Entity* PatrolReclaimTarget(Sim& sim, Unit* u, PatrolData& p) {
-  if (!BpInCategory(sim, u->blueprint, "PATROLHELPER")) return nullptr;
-  if (p.aggressive && (BpInCategory(sim, u->blueprint, "COMMAND") || BpInCategory(sim, u->blueprint, "SACU_BEHAVIOR")))
-    return nullptr;
+  if (!PatrolHelperOf(u)) return nullptr;  // (the blueprint's answer kept in its combat data: combat.h)
+  if (p.aggressive && CommandOrSacuOf(u)) return nullptr;
   if (!u->army) return nullptr;
   const ArmyEconomy& eco = u->army->econ;
   const bool energyHigh = eco.stored[kEnergy] > static_cast<float>(static_cast<double>(eco.maxStorage[kEnergy]) * 0.75);
@@ -761,7 +816,8 @@ int TickPatrol(Sim& sim, Unit* u, BuildTask& t) {
     const UnitCommand* hc = u->commands.empty() ? nullptr : u->commands.front().get();
     const bool ownForm = hc && hc->form && (t.type == CommandType::FormPatrol || t.type == CommandType::FormAggressiveMove);
     if (!ownForm)
-      if (Unit* P = FindPlatform(sim, u))
+      if (Unit* P = FindPlatform(sim, u)) {
+        TransportResetReservation(P);  // 0x61c1a5..0x61c1b7
         if (BuildTask* c = MakeRefuelTask(sim, u, P)) {
           u->dispatchResult = 0;  // (its CCommandTask ctor clears the parent's result, 0x5f095f)
           p.child = c;
@@ -770,6 +826,7 @@ int TickPatrol(Sim& sim, Unit* u, BuildTask& t) {
           t.waitUntil = next;
           return kTaskRunning;
         }
+      }
   }
   // (b) enemies
   if (Unit* e = PatrolFindTarget(sim, u, p.box)) {
@@ -986,6 +1043,27 @@ void RetargetMobileBuildTasks(Sim& sim, UnitCommand& c) {
   }
 }
 
+// A Capture order whose target was set again while its task runs (order audit D9.4; seen in ours with the scene
+// d9_4: before, nothing listened and the engineer went on capturing the old target). The task's listener
+// (CaptureTaskCommandEvent) first, then the walk's own (the move task links the same command after it), and the
+// thread woken; the holders in unit id order (the listener order is inferred, as for the mobile build's).
+void RetargetCaptureTasks(Sim& sim, UnitCommand& c) {
+  if (c.type != CommandType::Capture) return;
+  std::vector<Unit*> holders(c.units.begin(), c.units.end());
+  std::sort(holders.begin(), holders.end(), [](const Unit* a, const Unit* b) { return a->id < b->id; });
+  for (Unit* u : holders) {
+    if (!IsAlive(u) || u->commands.empty() || u->commands.front().get() != &c) continue;
+    if (u->headState != kRunning || !u->task || u->task->type != CommandType::Capture) continue;
+    const bool asleep = TaskThreadAsleepOnMove(u, u->task);  // (asked before the event changes the task)
+    CaptureTaskCommandEvent(sim, u, *u->task, c);
+    u->task->waitUntil = 0;  // (woken: counter 0)
+    if (asleep && IsAlive(u)) {
+      TaskWalkCommandEvent(sim, c, u);
+      sim.ResumeCommandThread(u);
+    }
+  }
+}
+
 namespace {
 
 void StartHead(Sim& sim, Unit* u) {
@@ -1021,6 +1099,8 @@ void StartHead(Sim& sim, Unit* u) {
   while (!u->commands.empty()) {
     UnitCommand& c = *u->commands.front();
     u->headType = static_cast<int>(c.type);  // (HeadTaskType)
+    u->headStartTick = sim.tick();
+    if (c.type == CommandType::FormMove) FormationTaskStarted(c, u);
     if (c.type == CommandType::Stop) {
       // DispatchTask's case for Stop (0x608f98 -> 0x60a490) does not touch the motion: it clears the attacker's
       // desired target (0x5d56f0), calls unit+0x558's vt+0x2c and sets unit+0xa2. What stops the unit is the
@@ -1107,6 +1187,13 @@ void StartHead(Sim& sim, Unit* u) {
       default:
         break;
     }
+    // A FormMove whose formation is made here, by its first dispatch, runs a CUnitFormAndMoveTask too (DispatchTask
+    // 0x608ef0, type 4 at 0x609335: GetFormation after GenerateFormation, then 0x619a90), whose ctor suspends the thread
+    // (0x6194b8): FormationTaskStarted (above) ran before the formation existed. Seen: FAF 3840 pro replay 6v6_1, army
+    // 4's 0x400055 given a FormMove with clear at 7970 (a new formation): the original re-links it at its group's
+    // at-goal event of 8047 (its formation slot asked after 0x400054's at 8049, so 0x400054 keeps its raw slot (123,541));
+    // ours had no suspended mark and left it in place.
+    if (c.type == CommandType::FormMove && c.form) u->formMoveAsleep = true;
     // (no Immobile test anywhere in DispatchTask 0x608ef0: a unit standing unpacked (Unit:SetImmobile) is given its
     // move or patrol task as any other; the task's ctor packs it up (AttackerUnpackStop) and the steering holds
     // still while the state lasts. Seen: LAND 1679, two heavy artillery (url0304) unpacked and firing were given a
@@ -1189,27 +1276,36 @@ void StartHead(Sim& sim, Unit* u) {
       if (MoveLike(c.type)) AirSpeedThroughEvent(sim, u);  // the move task ctor
       return;
     }
-    // Not carried out yet: finish it at once so the scripts see an idle unit.
+    // Not carried out yet: finish it at once so the scripts see an idle unit. A tripwire (core/log.h LogTripwire;
+    // audit of 2026-11-09, B9): the order is lost without a trace in the game, so every case is counted as a warning
+    // (MOHO64_WARNINGS: the gate's lists) and the log names each kind once: the order's type, the unit's blueprint,
+    // mobile or not, an entity target or not. Log only; the game is the same with it.
     // MOHO64_DEBUG_TASKS=1: every (command type, blueprint) this happens to, once, with the tick and the count
     // so far for the type
     {  // (the process's lists, to log each case once; the lock: two sims may run at once)
       static std::mutex logMutex;
       static std::map<int, int> notDone;
       static std::set<std::pair<int, std::string>> notDoneFor;
-      static std::set<int> logged;
       static const bool dbgTasks = getenv("MOHO64_DEBUG_TASKS") != nullptr;
+      const std::string bp = u->blueprint ? u->blueprint->id : "?";
+      // Not a gap, so not counted: an air staging platform's own copy of a load order. The platform is the dispatching
+      // unit of a TransportLoadUnits with no task in the original as well (the aircraft's copies do the docking):
+      // scene d3_2 run in the original 2026-11-10, the platform's two commands are gone the beat after the issue,
+      // line for line as ours. (An AI that docks aircraft all game made 716 such lines in 9000 beats.)
+      const bool platformCopy = c.type == CommandType::TransportLoadUnits && !mobile &&
+                                BpInCategory(sim, u->blueprint, "AIRSTAGINGPLATFORM");
+      if (!platformCopy)
+        LogTripwire(std::string("moho64 tripwire: command ") + kCommandNames[static_cast<int>(c.type)] +
+                    " has no task for " + bp + (mobile ? " (mobile" : " (immobile") +
+                    (c.targetId ? ", entity target" : "") + "): the order is finished at once, not carried out");
       std::lock_guard<std::mutex> logLock(logMutex);
       if (dbgTasks) {
         const int n = ++notDone[static_cast<int>(c.type)];
-        const std::string bp = u->blueprint ? u->blueprint->id : "?";
         if (notDoneFor.insert({static_cast<int>(c.type), bp}).second)
           Logf(LogLevel::Info, "moho64: tick %u: command %s not carried out for %s (unit %#x, %s%s; x%d for the type)",
                sim.tick(), kCommandNames[static_cast<int>(c.type)], bp.c_str(), u->id, mobile ? "mobile" : "immobile",
                c.targetId ? ", entity target" : "", n);
       }
-      if (logged.insert(static_cast<int>(c.type)).second)
-        Logf(LogLevel::Debug, "moho64: command %s is not carried out yet (finished at once)",
-             kCommandNames[static_cast<int>(c.type)]);
     }
     PopHead(u);
   }
@@ -1249,6 +1345,16 @@ static bool PatrolTaskDecidesAbort(const Unit* u) {
 static bool ThreadAsleepOnMove(const Unit* u) {
   if (u->commands.empty() || u->headState == kNotStarted) return false;
   if (HeadTaskType(u) == CommandType::Move) return true;
+  // A form move dispatched with its formation runs a CUnitFormAndMoveTask, whose ctor suspends the thread (0x6194b8:
+  // +0x18 = 1) until a listener wakes it (formMoveAsleep: FormMoveTaskOf); the queue's clear event re-links a suspended
+  // thread first (OnEvent 0x599030, 0x599050..0x599083), whatever task suspended it. Seen (probe P5F5, FAF 3839 pro
+  // replay Seton's 3): at 9765 army 3's eight ships, seven of them on a FormMove and the battleship 0x300082 idle, get
+  // a formation Move with clear; at 9766 the original dispatches 0x300082 first, then 0x300024, 0x300045, 0x30005c,
+  // 0x300063, 0x300067, 0x30006c, 0x30006e (the message's order: re-linked at the run list's end), and each reserves
+  // its slot (FindSlotFor 0x59aa20) in that order: 0x30005c takes the raw slot (99.74, 429.05) and 0x30006c rings out
+  // to (95.74, 425.05), goal [95,424]. Ours re-linked none of them, kept their old thread order (0x300063, 0x30006c,
+  // ...), and 0x30006c took the raw slot, goal (99,428) (the first unit difference at 9773).
+  if (HeadTaskType(u) == CommandType::FormMove && FormationHas(*u->commands.front(), u)) return u->formMoveAsleep;
   // an attack task with its target in reach suspends the thread until its weapon reports (TaskTick's in-range branch
   // returns -2, 0x5f3a63; ours marks it waitUntil = ~0); the queue's events re-link a suspended thread whatever
   // suspended it (OnEvent 0x599030). Seen (probe mp1_5234): MP1 5232, eleven of army 1's ships given a formation
@@ -1302,11 +1408,27 @@ bool NavEventWakesCommandThread(const Unit* u) {
   const BuildTask* t = u->task;
   if (IsPatrolType(HeadTaskType(u))) {  // only the patrol's child's walk listens
     const BuildTask* c = t && t->pdata ? t->pdata->child : nullptr;
+    // a refuel child (FindPlatform's IssueRefuelTask) sleeps in its landing / take-off move task (NewMoveTask 0x6190a0
+    // at 0x621c38 / 0x621e5b), whose listener re-links the thread. Seen (oracle probe v3840k_61_order): FAF 3840 pro
+    // replay 6v6_1, army 7's patrolling 0x70002d lands on staging platform 0x70005a at 7783: the original's
+    // CUnitRefuel::Execute runs first at 7783 (the thread asleep before), and from then on AFTER 0x700040's patrol
+    // (7784, 7802); at 7802 0x700040 asks FindPlatform before 0x70002d takes off, finds no room and patrols on. Ours
+    // had not re-linked 0x70002d: its take-off freed the slot first and sent 0x700040 to refuel.
+    if (c && c->tdata) return TransportTaskAsleepOnMove(c);
     return c && (c->moving || (c->sub && c->sub->moving));
   }
   if (t && t->adata) return false;
   if (t && !t->tdata && !t->pdata) return TaskThreadAsleepOnMove(u);  // (its walking child, or its guard child's)
   return true;
+}
+
+// Whether the unit's running head task is the CUnitFormAndMoveTask of formation `form` and its thread is still suspended
+// in it (formation.cpp: the at-goal broadcast's listener resumes only a suspended thread, 0x6197ab..0x6197b3; one the
+// navigator's event already woke is not linked again. Seen: MP2 9402, army 1's 0x1000ef / 0x100114 / 0x10012d, each
+// re-linked at its own arrival (9304 / 9362 / 9393) before their group's at-goal event).
+bool FormMoveTaskOf(const Unit* u, const void* form) {
+  return IsAlive(u) && !u->commands.empty() && u->headState == kRunning && HeadTaskType(u) == CommandType::FormMove &&
+         u->commands.front()->form.get() == form && u->formMoveAsleep;
 }
 
 void ForgetUnitCommands(Unit* u) {
@@ -1340,9 +1462,14 @@ bool ArrivalStep(Sim& sim, Unit* u) {
   }
   UnitCommand& c = *u->commands.front();
   const CommandType task = HeadTaskType(u);  // (the move task's kind: the type the head was dispatched as)
-  // CUnitFormAndMoveTask: arriving does not end it; it waits for its group to be at goal (formations.md 11)
-  if (task == CommandType::FormMove && !m.failed && FormationHas(c, u)) {
-    m.arrived = false;
+  // CUnitFormAndMoveTask: arriving does not end it; it waits for its group to be at goal (formations.md 11). Nor does
+  // the navigator's failure: its navigator listener OnEvent 0x619680 only writes the result word (events 0 / 1 -> 2,
+  // event 2 -> 1) and re-links a suspended thread (0x6196a8..0x6196db), and its TaskTick 0x619650 ends on the latch
+  // +0x64, a missing formation +0x60 or u+0x590 only, never on that word. Seen: FAF 3840 pro replay 6v6_3 8765, army 8's
+  // 0x8000d0 on a FormMove (from the stream, 8760) whose continuations find no way (dead end, navigator failed at
+  // 8765): the original keeps the FormMove (cmd 4) and turns in place; ours ended the order that beat.
+  if (task == CommandType::FormMove && FormationHas(c, u)) {
+    m.arrived = m.failed = false;
     return false;
   }
   // The dispatcher reads the command's type as it is NOW (cmd+0x98, TaskTick 0x598ebb / 0x598f47): a Patrol or
@@ -1354,13 +1481,23 @@ bool ArrivalStep(Sim& sim, Unit* u) {
   // task.
   const bool patrol = c.type == CommandType::Patrol || c.type == CommandType::FormPatrol;
   const bool failed = m.failed;
-  std::shared_ptr<UnitCommand> keep = u->commands.front();
-  PopHead(u);
-  m.arrived = false;
-  if (patrol && (failed || !u->commands.empty())) {  // patrols cycle through their points
-    u->commands.push_back(keep);
-    keep->units.insert(u);
+  if (patrol && failed) {
+    // The result-2 branch is MoveFirstCommandToBackOfQueue 0x6edfc0 alone (0x598ebb -> 0x598ee0): the unit keeps
+    // holding the order and stays in its formation (FormRemoveUnit 0x6e8d70 is only the other branch's, 0x598ff8).
+    // Seen (oracle probes P5U1 / P5U2): FAF 3840 pro replay 4v4_4 12259, army 7's 0x7000bb, the last member of patrol
+    // point 0x7000008's formation, walks a move task under that Patrol to an unreachable cell: its navigator fails, the
+    // dispatcher ends with result 2 and no FormRemoveUnit; the formation lives on, and the scouts 0x70008d / 0x700076
+    // still fly to their cached cells of it at 12321. Ours released the unit, the formation emptied and was dropped.
+    HeadToBack(u);
+  } else {
+    std::shared_ptr<UnitCommand> keep = u->commands.front();
+    PopHead(u);
+    if (patrol && !u->commands.empty()) {  // patrols cycle through their points
+      u->commands.push_back(keep);
+      keep->units.insert(u);
+    }
   }
+  m.arrived = false;
   m.failed = false;
   SetMoving(u, false);  // the move task's dtor clears it; a following move sets it again
   // ... and the same destructor (0x618700) calls the navigator's AbortMove when the task ends by itself
@@ -1433,11 +1570,27 @@ void CommandStep(Sim& sim, Unit* u) {
         break;
       } else if (task->pdata && (task->type == CommandType::Patrol || task->type == CommandType::FormPatrol) &&
                  !u->commands.empty()) {
-        // a patrol point goes to the back of the queue (the loop); attack-moves are removed
-        std::shared_ptr<UnitCommand> keep = u->commands.front();
-        PopHead(u);
-        u->commands.push_back(keep);
-        keep->units.insert(u);
+        // a patrol point goes to the back of the queue (the loop); attack-moves are removed. IAiCommandDispatchImpl::
+        // TaskTick 0x598e80 (read): with its result word at 2 the Patrol / FormPatrol goes to the back at once
+        // (0x598ebb -> 0x598ee0 MoveFirstCommandToBackOfQueue); otherwise (0x598f47 -> 0x598fed) only when the queue
+        // holds a second command (CUnitCommandQueue::GetNextCommand 0x6edc20 non-null -> 0x599001), and a patrol
+        // ALONE in the queue is removed (RemoveFirstCommandFromQueue 0x599013); the dispatcher answers 1 either way.
+        // Seen (oracle scene patrol_one, FAF 3840): IssuePatrol with one point, the unit's queue is empty on the beat
+        // its leg ends (tank 345: q 0) and it coasts to a stop 58.1 from its start; ours kept the order and drove
+        // on to the point (60.2) and kept re-patrolling.
+        // In the result-2 branch the order goes to the back by 0x6edfc0 alone (0x598ee0): the unit stays in the
+        // order's formation there; FormRemoveUnit 0x6e8d70 is only the other branch's (0x598ff8), which PopHead's
+        // release does. (Read 2026-11-18; ours took the unit out of the formation in both.)
+        if (u->dispatchResult == 2) {
+          HeadToBack(u);
+        } else {
+          std::shared_ptr<UnitCommand> keep = u->commands.front();
+          PopHead(u);
+          if (!u->commands.empty()) {
+            u->commands.push_back(keep);
+            keep->units.insert(u);
+          }
+        }
         // IAiCommandDispatchImpl::TaskTick 0x598ebb: with its result word at 2 (the patrol's last child failed) the
         // point goes to the back (0x598ee0) and the next one is dispatched at once (0x598f6d); otherwise (0x598fed)
         // the next patrol leg starts a beat later (seen: one beat with neither "Patrolling" nor the drive-through
@@ -1484,9 +1637,19 @@ void CommandStep(Sim& sim, Unit* u) {
     return;
   }
   // a form move ends when its group (or every group) is at goal: FormationAtGoal / u+0x590
+  // CUnitFormAndMoveTask::TaskTick 0x619650: done when its latch +0x64 is set, or it has no formation, or the unit's
+  // all-at-goal byte u+0x590 is set; else it waits (1). The latch is set by its formation listener 0x619770 (event 1,
+  // when the formation's vt+0x50 says the unit's group is at goal), and the formation raises that event in its Update
+  // (step 11, after the command stage) each time the group passes its at-goal test (0x59bd0d..0x59bd19: group +0x39 = 1,
+  // then the broadcast 0x56b070 with 1), and wakes the task, whose next tick ends it. A task otherwise sleeps: it is
+  // not asked about u+0x590 every beat, only when it is made (its first tick) or woken. So: in the beat it is made,
+  // u+0x590; later, only the latch (FormationHeardAtGoal). Seen: FAF 3840 pro replay 4v4_4, army 5's aircraft:
+  // 0x500044 ends its two Moves at 8085 and starts its FormMove in a group at goal: the original keeps the FormMove at
+  // 8085 (u+0x590 = 1 from that beat's update) and ends it at 8086; 0x500013 and 0x50003b start theirs at 8092 and keep
+  // them with u+0x590 = 1 from 8092 on (no event: their group does not pass again). Ours ended each in its first beat.
   if (st == kRunning && !u->commands.empty() && HeadTaskType(u) == CommandType::FormMove &&
       FormationHas(*u->commands.front(), u) &&
-      (u->formAllAtGoal || FormationGroupAtGoal(sim, *u->commands.front(), u))) {
+      (u->headStartTick == sim.tick() ? u->formAllAtGoal : FormationHeardAtGoal(*u->commands.front(), u))) {
     PopHead(u);
     u->motion.arrived = u->motion.failed = false;
     SetMoving(u, false);
@@ -1526,16 +1689,29 @@ void CommandStage(Sim& sim) {
     if (!ArrivalStep(sim, u)) CommandStep(sim, u);
   };
   std::vector<Unit*> order = sim.CommandOrder();
+  sim.CommandLinkBegin();
   uint64_t hi = sim.CommandSeqHigh();
-  for (Unit* u : order) step(u);
+  size_t mark = sim.CommandLinkMark();
+  // The stage's run list is a linked list: a thread re-linked while the pass runs (a listener met it suspended) is
+  // unlinked from its place and put at the end, so it does not run at the place it had: a unit whose cmdSeq is above
+  // the pass's start was re-linked in it and waits for its new place below. Seen (oracle probe P22, FAF 3840 pro
+  // replay 6v6_3): at 7007 a Guard's new target wakes army 8's 0x800055 (its Repair child's walk, suspended); the
+  // original's 0x800079 / 0x80006a, whose guards end too, take [436,405] and [434,405] for their BuildMobile walks
+  // (NewMoveTask goals), so 0x800055's BuildMobile reserves after them; ours ran 0x800055 at its old place first,
+  // it took [436,405], and 0x800079 / 0x80006a took [434,405] / [438,406].
+  for (Unit* u : order)
+    if (u->cmdSeq <= hi) step(u);
+  std::vector<Unit*> more;
   for (;;) {
-    std::vector<Unit*> more;
-    for (Unit* u : sim.units())
-      if (u->cmdSeq > hi) more.push_back(u);
+    // the units whose cmdSeq is above hi, in cmdSeq order (Sim::CommandLinkedSince: from the list of the units given a
+    // new cmdSeq since the mark, not a scan of every unit; the same list)
+    sim.CommandLinkedSince(mark, hi, &more);
     if (more.empty()) break;
-    std::sort(more.begin(), more.end(), [](const Unit* x, const Unit* y) { return x->cmdSeq < y->cmdSeq; });
-    hi = sim.CommandSeqHigh();
-    for (Unit* u : more) step(u);
+    const uint64_t passHi = sim.CommandSeqHigh();
+    hi = passHi;
+    mark = sim.CommandLinkMark();
+    for (Unit* u : more)
+      if (u->cmdSeq <= passHi) step(u);
   }
   // path searches, first come first served
   auto& q = sim.pathQueue;
@@ -1589,10 +1765,15 @@ void PushCommand(lua_State* L, const std::shared_ptr<UnitCommand>& c) {
   lua_rawset(L, -3);
 }
 
-// Commands a factory passes on to what it builds (its rally point, patrols, ...).
+// Commands a factory passes on to what it builds (its rally point, patrols, ...): FilterByCommandCap 0x6eecf0 drops
+// an immobile unit with a factory builder (unit +0x554, vt+4) only for the caps Move 0x1, Guard 0x8, Patrol 0x10
+// (0x6eed25: test al, 0x19) and Ferry 0x2000 (0x6eed29). IssueAttack and IssueFormAttack ask for the cap Attack 0x4
+// (0x6f3763, 0x6f3c76), which that test does not hold: a structure in FACTORY that has RULEUCC_Attack and a weapon
+// takes the Attack itself. Seen (weapons range m_aeostr1, att0 1971: BlackOps' air staging platform bab5205, FACTORY,
+// IssueAttack on a ura0107): the original's unit holds Attack x1 and is Attacking from 1971, its AA guns take the
+// target at 1973 through the attack task; ours dropped the order and the guns found the target by themselves at 1972.
 bool FactoryCommand(CommandType t) {
-  return MoveLike(t) || t == CommandType::Attack || t == CommandType::FormAttack || t == CommandType::Guard ||
-         t == CommandType::Ferry;
+  return MoveLike(t) || t == CommandType::Guard || t == CommandType::Ferry;
 }
 
 // ProcessUnitCommand (ValidateIssue) 0x6ef9e0, before its type switch: a unit being built (vt+0x34, 0x6efabe) takes
@@ -1760,7 +1941,7 @@ std::shared_ptr<UnitCommand> Issue(lua_State* L, const std::vector<Unit*>& units
     if (c->units.empty()) {
       AssignEngineCommandId(*sim, c);
     }
-    u->commands.push_back(c);
+    AppendCommandToQueue(u, c);  // (AddCommandToQueue 0x6edd80: the patrol rule)
     c->units.insert(u);
     AirSpeedThroughEvent(*sim, u);  // queue event 0
   }
@@ -2087,6 +2268,17 @@ std::shared_ptr<UnitCommand> IssueFromStream(Sim& sim, const std::vector<Unit*>&
     if (d.type == static_cast<int>(CommandType::Reclaim) &&
         !ReclaimOrderValid(sim.L(), u, const_cast<Entity*>(seen)))
       continue;
+    // The Capture case (0x6f043c: type 21, index 9 of the type switch 0x6efdc2), its unit side (read): the unit does
+    // not take the order (0x6efe44) when it rides a transport and is no POD (GetTransportedBy 0x5e3c30, 0x6f043c..
+    // 0x6f04a7) or when it is not in CAPTURE (0xe2ec50, IsInCategory 0x67b050 at 0x6f04d0, 0x6f04ee); its queue is
+    // untouched by the clear. (Then, with a target (0x6f04f6), the target side: no unit behind it (vt+0x1c blip ->
+    // 0x579670, else vt+0x10), not capturable (vt+0x40 +0x69), an ally (GetAllianceWith 0x579430 == 1), dead (vt+0x28)
+    // or being built (vt+0x34) refuse too: not modelled here.) Seen (FAF 3840 pro replay eonnacia): at 9465 army 0's
+    // player gives a Capture to three engineers and the Cybran build drones 0xb0, 0xd3, 0xef (ura0001o / ura0002o:
+    // POD, no CAPTURE); the original's drones keep their queues (0xb0 none, 0xd3 / 0xef one order), ours queued it.
+    if (d.type == static_cast<int>(CommandType::Capture) &&
+        ((u->transportedBy && !BpInCategory(sim, u->blueprint, "POD")) || !BpInCategory(sim, u->blueprint, "CAPTURE")))
+      continue;
     // (with the entity slot zeroed the place test reads the order's own point, cmd+0x18 (0x6efcad), which a stream order
     // on an entity leaves at (0, 0, 0): outside a map whose playable rect starts above 0. Seen: 6v6_1 (FAF 3840) 6143,
     // army 2's player gives an Attack (blip 0x30900000) to two units and the point defence 0x20004f (uab2301: CQUEMOV)
@@ -2174,6 +2366,14 @@ std::shared_ptr<UnitCommand> IssueFromStream(Sim& sim, const std::vector<Unit*>&
       // point in the message and the second in the beat's steering, two steps at once.
       const bool undispatched = hadCommands && u->headState == kNotStarted;
       const bool patrolSelf = PatrolTaskDecidesAbort(u);
+      // Nor is a guard that steers itself (its follow goal handed to the navigator, no move task, no child): its dtor
+      // 0x611850 aborts only when the unit moved this beat (0x611947..0x611972; EndGuard), as for IssueClearCommandsTo.
+      // Seen (oracle probe PM1, FAF 3840 pro replay 6v6_3): at 8128 the stream's Stop with clear reaches army 4's
+      // engineers on a Guard; 0x40006f, its follow spline (idx 5 of 20) at the place it stood the beat before, gets no
+      // AbortMove from ~CUnitGuardTask (only the moved 0x400084 does, 0x611974) and its navigator drives on to the next
+      // waypoint (190.5, 569.5) at 8129 (speed-through 0, moving); ours stopped it at the clear. (Land units only, as
+      // there.)
+      const bool guardSelf = !u->motion.air && hadCommands && u->headState == kRunning && GuardSteersItself(u);
       // Nor is a mobile build without its walking child (CUnitMobileBuildTask dtor 0x5f6ac0: arm, NoReclaim, OnStopBuild,
       // OnFailedToBuild, FreeOgridRect; neither the navigator nor CUnitMotion::Stop 0x6b8460, as IssueClearCommandsTo's
       // buildSelf below). A walk SIM_TryToBuild 0x51ed80 gave the builder to step off the site (state 3, a navigator
@@ -2202,13 +2402,13 @@ std::shared_ptr<UnitCommand> IssueFromStream(Sim& sim, const std::vector<Unit*>&
       // down puts its record on the neighbour that still moves; the neighbour's own teardown wipes that record
       // and, both standing now, the formation rule decides: one of the two brakes hard, not both.
       if (moveAsleep || formTask) SetMoving(u, false);
-      if (!keep && hadCommands && !stopped && !undispatched && !patrolSelf && !buildNoWalk) MotionStop(u);
+      if (!keep && hadCommands && !stopped && !undispatched && !patrolSelf && !guardSelf && !buildNoWalk) MotionStop(u);
       SetMoving(u, false);
       at = -1;
     }
     if (d.insertBefore != -1 && at < 0) continue;  // not in this unit's queue: it does not get the command
     if (at < 0) {
-      u->commands.push_back(c);
+      AppendCommandToQueue(u, c);  // (AddCommandToQueue 0x6edd80: the patrol rule)
     } else {
       // CUnitCommandQueue::InsertCommandToQueue 0x6edcb0 (read): the command goes into the queue at that place and the
       // queue tells its listeners event 0 (0x6edd19..0x6edd21), which the dispatcher takes for its speed-through
@@ -2513,6 +2713,35 @@ void KeepUnitsWithCap(lua_State* L, std::vector<Unit*>& units, uint32_t cap) {
               units.end());
 }
 
+// The error of the script Issue functions whose target must be a point or an entity (read): after SCR_GetTarget
+// 0x6eef60 and CAiTarget::EncodeToSSTITarget 0x5e27d0, IsValid_Vector3f 0x5657f0 (no coordinate __isnan 0xa83f03)
+// and the SSTI type != 0, else luaL_error 0x90c1d0 with the function's own text: IssueMove 0x6f2857 (0xe2ed0c),
+// IssueFormMove 0x6f2f79 (0xe2ed98), IssueGuard 0x6f324e (0xe2ed50: GPG's text says "IssueMoveOffFactory"),
+// IssuePatrol 0x6f4afb (0xe2ee80), IssueFormPatrol 0x6f4f9a (0xe2eec0), IssueAggressiveMove 0x6f51f7 (0xe2ef08),
+// IssueFormAggressiveMove 0x6f56c9 (0xe2ef58). A nil target gives SSTI type 0 (SCR_GetTarget 0x6eef98) and an entity
+// type 1 with a zero point (0x5e2838), so the error is a nil target or a position with a NaN in it. IssueAttack and
+// the others have no such test. Seen: m_serair2 / m_sernav2 (weapons range) 161, BlackOps' drone bsa0001 spawned
+// without a carrier: its GuardCarrier (BSA0001_Script.lua 190-191) runs IssueClearCommands then IssueGuard({self},
+// nil); the original's log shows this error from IssueGuard and the drone stays idle (it moves with the other
+// aircraft from 163); ours gave it a Guard with no target, which held it still until 174.
+constexpr const char* InvalidTargetPointError(CommandType t) {
+  switch (t) {
+    case CommandType::Move: return "IssueMove: Passed in an invalid target point.";
+    case CommandType::FormMove: return "IssueFormMove: Passed in an invalid target point.";
+    case CommandType::Guard: return "IssueMoveOffFactory: Passed in an invalid target point.";
+    case CommandType::Patrol: return "IssuePatrol: Passed in an invalid target point.";
+    case CommandType::FormPatrol: return "IssueFormPatrol: Passed in an invalid target point.";
+    case CommandType::AggressiveMove: return "IssueAggressiveMove: Passed in an invalid target point.";
+    case CommandType::FormAggressiveMove: return "IssueFormAggressiveMove: Passed in an invalid target point.";
+    default: return nullptr;
+  }
+}
+bool ScriptTargetPointValid(lua_State* L, int idx, const Entity* te) {
+  if (te) return true;
+  Vec3 p;
+  return PosArg(L, idx, &p) && !std::isnan(p.x) && !std::isnan(p.y) && !std::isnan(p.z);
+}
+
 template <CommandType T>
 int l_IssueTarget(lua_State* L) {
   // SCR_GetTarget 0x6eef60 converts the target first: an entity target picks a target point (one draw,
@@ -2525,7 +2754,13 @@ int l_IssueTarget(lua_State* L) {
   constexpr bool kTargetFirst = T == CommandType::Guard || T == CommandType::Patrol || T == CommandType::AggressiveMove;
   std::vector<Unit*> units;
   constexpr uint32_t kCap = ScriptIssueCap(T);
-  if (kGetTarget && !kTargetFirst) {
+  // (IssueReclaim / Repair / Capture / OverCharge take their unit list first too: cfunc_IssueRepairL 0x6f60d0 reads the
+  // list (0x6f616e), filters it by the cap (0x6f6183, FilterByCommandCap 0x6eecf0) and ends when none is left
+  // (0x6f61bf), before it looks at the entity (UpdateTarget 0x5d55b0 at 0x6f622f: the target point's draw); the
+  // same in 0x6f69d0, 0x6f6c90 and 0x6f1df0. Ours drew first. Seen: FAF 3840 pro replay 4v4_1 10493, FAF's shield
+  // (shield.lua 606-608) tells the shield's guards to repair and then guard it again; the guard here is a mobile
+  // flak, which has no Repair cap: the original draws nothing for the IssueRepair, ours drew one target point.)
+  if (!kTargetFirst) {
     units = UnitsArg(L, 1);
     KeepUnitsWithCap(L, units, kCap);
     if (units.empty()) {  // (0x6f3797: nothing left -> nil before SCR_GetTarget)
@@ -2536,7 +2771,19 @@ int l_IssueTarget(lua_State* L) {
   if (kGetTarget) CheckScriptTarget(L, 2);
   Entity* te = ToObject<Entity>(L, 2);
   TargetPointDraw(*S(L), te);
-  if (!kGetTarget || kTargetFirst) {
+  constexpr const char* kBadPoint = InvalidTargetPointError(T);
+  constexpr bool kForm = T == CommandType::FormMove || T == CommandType::FormAttack || T == CommandType::FormPatrol ||
+                         T == CommandType::FormAggressiveMove;
+  if (kBadPoint && kTargetFirst && !ScriptTargetPointValid(L, 2, te)) luaL_error(L, "%s", kBadPoint);
+  // (IssueMove 0x6f27c4 and the Form* ones: units first; the test comes only when FilterByCommandCap 0x6eecf0 kept
+  // one, and that leaves out immobile factories for the Move / Patrol caps, which ours drops later in Issue)
+  auto validateKeptOne = [&] {
+    Sim& sim = *S(L);
+    return std::any_of(units.begin(), units.end(), [&](const Unit* u) { return !IsImmobileFactory(sim, u); });
+  };
+  if (kBadPoint && !kTargetFirst && !kForm && !ScriptTargetPointValid(L, 2, te) && validateKeptOne())
+    luaL_error(L, "%s", kBadPoint);
+  if (kTargetFirst) {
     units = UnitsArg(L, 1);
     KeepUnitsWithCap(L, units, kCap);
     if (units.empty()) {
@@ -2547,13 +2794,13 @@ int l_IssueTarget(lua_State* L) {
   if (T == CommandType::Reclaim)
     units.erase(std::remove_if(units.begin(), units.end(), [&](Unit* u) { return !ReclaimOrderValid(L, u, te); }),
                 units.end());
-  constexpr bool kForm = T == CommandType::FormMove || T == CommandType::FormAttack || T == CommandType::FormPatrol ||
-                         T == CommandType::FormAggressiveMove;
   int formIndex = -1;
   if (kForm) {  // IssueForm*: the formation name -> script index; nothing is issued for an unknown one
     std::string name = lua_isstring(L, 3) ? lua_tostring(L, 3) : "";
     formIndex = FormationScriptIndex(L, name, units);
     if (formIndex < 0) return 0;
+    // (IssueFormMove 0x6f2f79 and its kin: the point test comes after the formation lookup)
+    if (kBadPoint && !ScriptTargetPointValid(L, 2, te) && validateKeptOne()) luaL_error(L, "%s", kBadPoint);
   }
   Vec3 targetAt{};  // (the target as ProcessUnitCommand tests it: RefusesTargetOutside)
   const bool hasTarget = te ? (targetAt = te->position, true) : PosArg(L, 2, &targetAt);
@@ -2592,6 +2839,24 @@ int l_IssueTarget(lua_State* L) {
   }
   PushCommand(L, c);
   return 1;
+}
+
+// IssueSiloBuildTactical 0x6f3fb0 / IssueSiloBuildNuke 0x6f4110 (Lua's): exactly one argument (0x6f3fe3), the units
+// (func_GetUnitList 0x6eee40), and for each one with a silo builder (unit+0x558) that builder's add-one (vt+0x20 with
+// the kind, 0x6f404a: CAiSiloBuildImpl::SiloAddBuild) at once; no command is made or queued, nothing is returned
+// (0x6f4084). Ours issued a BuildSiloTactical order that the dispatcher took to the silo only at the unit's next turn,
+// so the missile was started a beat late. Seen: FAF 3840 pro replay 6v6_2, 11779: a script gives army 0's anti-nuke
+// xsb4302 0x6b IssueSiloBuildTactical: the original's queue stays empty and it is SiloBuildingAmmo at 11780; ours
+// held the order through 11779 and began a beat later.
+template <int Kind>
+int l_IssueSilo(lua_State* L) {
+  if (const int n = lua_gettop(L); n != 1)
+    return luaL_error(L, "%s\n  expected %d args, but got %d", Kind ? "IssueSiloBuildNuke" : "IssueSiloBuildTactical", 1,
+                      n);
+  Sim& sim = *S(L);
+  for (Unit* u : UnitsArg(L, 1))
+    if (u && HasSiloBuilder(sim, u)) SiloQueueAmmo(sim, u, Kind);
+  return 0;
 }
 
 // Issue<Type>(units [, ...]) without a position (blueprint ids, counts, script tables...)
@@ -2820,6 +3085,16 @@ int l_GetCommandQueue(lua_State* L) {
   if (!u) {
     if (lua_istable(L, 1)) luaL_error(L, "UnitScript:GetCommandQueue Passed in an invalid unit");
     u = U(L);
+  }
+  // cfunc_UnitGetCommandQueueL 0x6ce280 (read): a unit whose command queue (unit+0x4b4) is null raises "UnitScript:
+  // GetCommandQueue invalid UnitCommandQueue" (0x6ce32d -> 0x6ce337, the text at 0xe2c814). Unit::KillCleanup 0x6a8790
+  // deletes the queue the beat after a kill, so a killed unit's script that asks in its death thread gets the error.
+  // Seen (oracle scene upg, FAF 3840): the scene's probe asks every killed upgrader each beat: the original's lines
+  // stop at the kill's beat and 9921 such errors follow (the beat after the kill on); ours answered an empty list.
+  // (LuaState::Error 0x90c1d0 at 0x6ce33d: lua_pushvfstring + lua_error, no "chunk(line):" in front.)
+  if (u->commandQueueGone) {
+    lua_pushstring(L, "UnitScript:GetCommandQueue invalid UnitCommandQueue");
+    return lua_error(L);
   }
   Sim* sim = S(L);
   lua_newtable(L);
@@ -3232,10 +3507,19 @@ int l_GetUnitsAroundPoint(lua_State* L) {
   const int alliance = lua_gettop(L) == 5 ? EnumArgAt(L, 5, kEnumAlliance) : -1;
   Sim* sim = S(L);
   std::vector<Unit*> found;
+  // The binding 0x58e450 goes through func_GetUnitsAroundPoint 0x57b290 (0x58e68a) like the brain's native callers:
+  // of the entities around the point it drops the dead (+0x99, 0x57b37d) and those whose Destroy() was called
+  // (+0x1b9, 0x57b38a), then the alliance, and a unit of ANOTHER army counts only when the brain's army holds a blip
+  // of it (the recon DB's vt+0x4c, 0x57b3dc..0x57b3fc); the category comes last (0x57b408). Seen (weapons range,
+  // scene serland, cell 15, 4221): the Seraphim energy being xsl0402 asks for the LAND units around it in the beat
+  // the range made an enemy scout 12 away: the original's list is empty (no blip yet: it fires at a random spot,
+  // two draws), ours held the scout (one draw) and the random streams parted.
+  const int ownArmy = b->army ? b->army->index - 1 : -1;
   sim->ForUnitsInRect(p.x - r, p.z - r, p.x + r, p.z + r, [&](Unit* u) {
-    if (u->dead) return;
+    if (u->dead || u->destroyQueued) return;
     float dx = u->position.x - p.x, dz = u->position.z - p.z;
     if (dx * dx + dz * dz > r * r) return;
+    if (b->army && u->army != b->army && !ArmyHasBlip(u, ownArmy)) return;
     if (cat && !(u->blueprint && u->blueprint->entityIndex >= 0 && CategoryHas(cat, u->blueprint->entityIndex)))
       return;
     if (alliance >= 0 && b->army && u->army) {
@@ -3282,8 +3566,8 @@ void RegisterCommandBindings(lua_State* L) {
   SetGlobal(L, "IssueBuildFactory", l_IssueBuildFactory);
   SetGlobal(L, "IssueUpgrade", l_IssueOther<CommandType::Upgrade>);
   SetGlobal(L, "IssueScript", l_IssueScript);
-  SetGlobal(L, "IssueSiloBuildTactical", l_IssueOther<CommandType::BuildSiloTactical>);
-  SetGlobal(L, "IssueSiloBuildNuke", l_IssueOther<CommandType::BuildSiloNuke>);
+  SetGlobal(L, "IssueSiloBuildTactical", l_IssueSilo<0>);
+  SetGlobal(L, "IssueSiloBuildNuke", l_IssueSilo<1>);
   SetGlobal(L, "IssueDive", l_IssueOther<CommandType::Dive>);
   SetGlobal(L, "IssueKillSelf", l_IssueOther<CommandType::KillSelf>);
   SetGlobal(L, "IssueDestroySelf", l_IssueOther<CommandType::DestroySelf>);

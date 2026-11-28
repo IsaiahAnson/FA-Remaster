@@ -889,6 +889,7 @@ WorldView* MainView(Control* c);  // further down: the first world view that is 
 uint32_t g_viewsGathered = 0;
 int g_insetView = -1;                     // (the follow camera's number among them as last gathered; -1: none)
 std::vector<WorldViewSpec> g_viewsGiven;  // (the views as last gathered: moho64ui_Views)
+size_t g_viewsToSource = 0;               // ([head2] how many of them, from the first, the source was given)
 
 class WorldView : public Control {
  public:
@@ -940,6 +941,9 @@ class WorldView : public Control {
   bool composite_ = false;
   int compositeW_ = 0, compositeH_ = 0;
   int ViewNumber() const { return viewsGathered_ == g_viewsGathered ? viewIndex_ : 0; }
+  // [head2] The head this view is on (its root frame's): 0, or 1 for the original's second head (FAF's
+  // CreateSecondView puts the world view of "CameraHead2" on GetFrame(1)). Its rectangle is in that head's pixels.
+  int Head() const { return root() ? root()->head : 0; }
   bool SrcProject(WorldSource* s, const float p[3], float* x, float* y) const {
     const int v = ViewNumber();
     return v > 0 ? s->ViewProject(v, p, x, y) : s->Project(p, x, y);
@@ -979,10 +983,21 @@ class WorldView : public Control {
   // Split view at its own rectangle with its own camera; then the follow camera's picture while it is on and its frame
   // shows (FollowCamFrame). Empty when this view is the only one: the picture as it always was. `views` gets the world
   // views in their order.
+  // [head2] The world views of the other heads (the original's second head: FAF's CreateSecondView, the camera
+  // "CameraHead2" on GetFrame(1)) are gathered too, each a full view (Split) with `window` = its head, its place in that
+  // head's pixels. While the source's second window is on (WorldSource::SecondWindowOn: the renderer's answer to ui
+  // request 48) they are views of the picture as the split screen's are, after head 0's (before the follow camera's
+  // inset): drawn in the second window, picked by their view numbers (ViewProject, ViewGroundAt, ViewUnitAt). Else they
+  // are kept on this side only (g_viewsGiven, moho64ui_Views), have no picture (EnsurePicture) and their input works by
+  // the plain view from above (ProjectPoint, Unproject); nothing changes for head 0 then.
   std::vector<WorldViewSpec> GatherViews(lua_State* L, std::vector<WorldView*>* views) {
     UserState* user = UserState::From(L);
     views->assign(1, this);
     CollectOthers(user->ui().GetFrame(0), views);
+    std::vector<WorldView*> otherHeads;
+    for (int head = 1; head < user->ui().NumFrames(); ++head) CollectOthers(user->ui().GetFrame(head), &otherHeads);
+    WorldSource* source = user->config().world;
+    if (source && source->SecondWindowOn()) views->insert(views->end(), otherHeads.begin(), otherHeads.end()), otherHeads.clear();
     ++g_viewsGathered;
     viewIndex_ = 0, viewsGathered_ = g_viewsGathered;
     const UserState::FollowCamState& f = user->followCam;
@@ -990,18 +1005,35 @@ class WorldView : public Control {
     std::vector<WorldViewSpec> specs;
     g_insetView = -1;
     g_viewsGiven.clear();
-    if (views->size() == 1 && !inset) return specs;
-    for (size_t i = 0; i < views->size(); ++i) {
-      WorldView* v = (*views)[i];
-      v->viewIndex_ = static_cast<int>(i), v->viewsGathered_ = g_viewsGathered;
+    g_viewsToSource = 0;
+    auto specOf = [L](WorldView* v, WorldViewSpec::Kind kind) {
       Rect r;
       v->GetRect(&r.x0, &r.y0, &r.x1, &r.y1);
       WorldViewSpec s;
       s.x = static_cast<int>(r.x0), s.y = static_cast<int>(r.y0);
       s.width = std::max(1, static_cast<int>(r.x1 - r.x0)), s.height = std::max(1, static_cast<int>(r.y1 - r.y0));
       s.camera = v->PictureCameraFor(L);
-      s.kind = i == 0 ? WorldViewSpec::Kind::Main : WorldViewSpec::Kind::Split;
-      specs.push_back(s);
+      s.kind = kind;
+      s.window = v->Head();
+      return s;
+    };
+    // (the other heads' views without the second window, after the picture's own: kept for moho64ui_Views)
+    auto keepOtherHeads = [&]() {
+      if (otherHeads.empty()) return;
+      if (g_viewsGiven.empty()) g_viewsGiven.push_back(specOf(this, WorldViewSpec::Kind::Main));
+      for (WorldView* v : otherHeads) {
+        v->viewIndex_ = -1, v->viewsGathered_ = g_viewsGathered;
+        g_viewsGiven.push_back(specOf(v, WorldViewSpec::Kind::Split));
+      }
+    };
+    if (views->size() == 1 && !inset) {
+      keepOtherHeads();
+      return specs;
+    }
+    for (size_t i = 0; i < views->size(); ++i) {
+      WorldView* v = (*views)[i];
+      v->viewIndex_ = static_cast<int>(i), v->viewsGathered_ = g_viewsGathered;
+      specs.push_back(specOf(v, i == 0 ? WorldViewSpec::Kind::Main : WorldViewSpec::Kind::Split));
     }
     if (inset) {
       WorldViewSpec s;
@@ -1016,6 +1048,8 @@ class WorldView : public Control {
       specs.push_back(s);
     }
     g_viewsGiven = specs;
+    g_viewsToSource = specs.size();
+    keepOtherHeads();
     return specs;
   }
   static constexpr float kFollowFovY = 0.75f;  // (the follow camera's upright field of view, radians: ours)
@@ -1043,10 +1077,11 @@ class WorldView : public Control {
   // The world view the mouse is over among the picture's (the main view's scene: the unit under the mouse, the building
   // being placed there, the path preview's cursor): `flag` by the views' mouse-over flag (the hover, as the original's
   // frame update of the view with the mouse in), else by their rectangles; null over none.
+  // ([head2] by the rectangles: on the head the mouse is on, whose pixels mouseX and mouseY are)
   WorldView* PointedView(lua_State* L, const std::vector<WorldView*>& views, bool flag) const {
     const UiManager& ui = UserState::From(L)->ui();
     for (WorldView* v : views)
-      if (flag ? v->mouseIn : v->HitTest(ui.mouseX, ui.mouseY)) return v;
+      if (flag ? v->mouseIn : ui.mouseHead == v->Head() && v->HitTest(ui.mouseX, ui.mouseY)) return v;
     return nullptr;
   }
 
@@ -1089,9 +1124,17 @@ class WorldView : public Control {
     UserState* user = UserState::From(L);
     WorldSource* source = user->config().world;
     if (!source || miniMap) return false;
+    // [head2] A world view on another head (the second head's CameraHead2): its picture is the main view's, drawn in the
+    // second window, while the source's second window is on (below, as the split screen's); else none (its spec kept
+    // by the main view's GatherViews), nor one kept from when it was on.
+    if (Head() != 0 && !source->SecondWindowOn()) {
+      pixels_ = nullptr;
+      return false;
+    }
     // [views] Another world view than the main one (the split screen's right): its picture is the main view's, which
     // draws it as one of its views (GatherViews); none while it is not among them.
     WorldView* main = MainView(user->ui().GetFrame(0));
+    if (!main && Head() != 0) return false;  // ([head2] no main view on head 0 to draw it)
     if (main && main != this) return main->EnsurePicture(L) && ViewNumber() > 0 && pixels_ != nullptr;
     Rect r;
     GetRect(&r.x0, &r.y0, &r.x1, &r.y1);
@@ -1306,6 +1349,14 @@ class WorldView : public Control {
         return true;
       };
       RangeRingsForWorld(L, rings, &scene.ranges);
+      // (the ends the renderer goes between by each view's own camera distance: range_rings.cpp, ToGroups. The
+      // original's share is zoom / the farthest zoom; the renderer's is the EYE's distance over zoomFar, and the eye
+      // stands at zoom / (2 tan(fov / 2)) with a field of view that narrows from 65 to 60 degrees as the zoom grows
+      // (EyeDistance), so the two are not one straight line. zoomFar is therefore the distance at which THIS view's
+      // share is the original's exactly: the main view's rings are as thick as before to the last digit, and a
+      // second view's, at its own distance, within a tenth of the original's rule)
+      scene.zoomNear = 0;
+      scene.zoomFar = rings.zoomShare > 0 ? EyeDistance(c) / rings.zoomShare : 1000;
     }
     lap("(the picture's scene: range rings)");
     // The meshes the game's script has placed in the world, and the marks of orders just given.
@@ -1656,15 +1707,18 @@ class WorldView : public Control {
       for (const Outline& o : outlines) DrawMainViewOutline(L, target, r, o.corners);
       return;
     }
-    if (!EnsurePicture(L)) return;
+    // ([head2] a world view of the second head without the renderer's second window has no picture: only the box of a
+    // selection being drawn is drawn there)
+    const bool picture = EnsurePicture(L);
+    if (!picture && Head() == 0) return;
     GetRect(&r.x0, &r.y0, &r.x1, &r.y1);
     // (else the renderer lays the world under the interface; [views] another world view's part is in the main view's
     // picture, which then is the window's: the views laid into it at their places)
-    if (!UserState::From(L)->config().world->DrawsToWindow() && ViewNumber() == 0) {
+    if (picture && !UserState::From(L)->config().world->DrawsToWindow() && ViewNumber() == 0) {
       if (composite_) target.DrawPixels(pixels_, compositeW_, compositeH_, 0, 0);
       else target.DrawPixels(pixels_, pictureW_, pictureH_, static_cast<int>(r.x0), static_cast<int>(r.y0));
     }
-    if (!UserState::From(L)->photoMode.open) {  // (none of the interface's texts over the world in the photo mode)
+    if (picture && !UserState::From(L)->photoMode.open) {  // (none of the interface's texts over the world in the photo mode)
       DrawOrderEtas(L, target, r);
       DrawCustomNames(L, target, r);
       DrawEconomyOverlay(L, target, r);
@@ -1847,7 +1901,11 @@ class WorldView : public Control {
     // An order chosen by its button or key: for the unit under the cursor when there is one
     // (attack it, guard it, repair, reclaim, capture it), else for the place. (INFERRED: the
     // original's rule for which of the two an order mode takes is not read.)
-    if (leftUnder_ != 0xffffffffu && order != "Move" && order != "Patrol" && IssueToSelectionAt(L, order, leftUnder_, clear, leftCtrl_)) return true;
+    // (a transport's Unload and Ferry are orders for a place: a unit under the cursor there is not their target.
+    // INFERRED with the rule above.)
+    if (leftUnder_ != 0xffffffffu && order != "Move" && order != "Patrol" && order != "Transport" && order != "Ferry" &&
+        IssueToSelectionAt(L, order, leftUnder_, clear, leftCtrl_))
+      return true;
     // Reclaim by its button on what is not a unit: the tree, rock or wreck nearest the click,
     // with more room than a right click gets (the player has said what is meant). With nothing
     // there the order still goes out with the place, as the original sends it; the simulation
@@ -1891,7 +1949,7 @@ class WorldView : public Control {
     WorldSource* source = UserState::From(L)->config().world;
     Rect r;
     GetRect(&r.x0, &r.y0, &r.x1, &r.y1);
-    out->cursorInWorld = !miniMap && pixels_ && source && HitTest(ui.mouseX, ui.mouseY) &&
+    out->cursorInWorld = !miniMap && pixels_ && source && ui.mouseHead == Head() && HitTest(ui.mouseX, ui.mouseY) &&
                          SrcGroundAt(source, ui.mouseX - r.x0, ui.mouseY - r.y0, out->cursor);
     if (out->cursorInWorld) SnapToDeposit(L, out->cursor);
     CommandMode(L, &out->mode, &out->name);
@@ -2028,7 +2086,9 @@ class WorldView : public Control {
     }
     Control::Destroy(L);
     UserState* user = UserState::From(L);
-    if (!ShowsCamera(user->ui().GetFrame(0), cameraName, this)) user->cameras.erase(cameraName);
+    bool shown = false;  // ([head2] by a view of any head)
+    for (int head = 0; head < user->ui().NumFrames() && !shown; ++head) shown = ShowsCamera(user->ui().GetFrame(head), cameraName, this);
+    if (!shown) user->cameras.erase(cameraName);
   }
   // A living world view other than `except` under `c` with the camera `name`.
   static bool ShowsCamera(Control* c, const std::string& name, const WorldView* except) {
@@ -2063,6 +2123,7 @@ class WorldView : public Control {
       return true;
     }
     if (e.type != EventType::ButtonPress && e.type != EventType::ButtonDClick) return true;
+    if (user->ui().engineDragger == this && user->ui().draggerKey != e.keyCode) return true;  // (a drag is open: as below)
     if (e.right) {
       photoTurn_ = true;
       lastX_ = e.x, lastY_ = e.y;
@@ -2445,6 +2506,10 @@ class WorldView : public Control {
     if (!dead() && !miniMap &&
         (e.type == EventType::MouseMotion || e.type == EventType::ButtonPress || e.type == EventType::ButtonDClick || e.type == EventType::ButtonRelease))
       UpdateWaypointHover(L, e.x, e.y);
+    // (another button pressed while a drag of this view is open: not taken, nor shown to the script's handler, which
+    // may post a dragger of its own and so cancel the open one; the reasons are at the press's handling below)
+    if (!dead() && (e.type == EventType::ButtonPress || e.type == EventType::ButtonDClick))
+      if (UiManager& uim = UserState::From(L)->ui(); uim.engineDragger == this && uim.draggerKey != e.keyCode) return true;
     if (Control::HandleEvent(L, e)) return true;
     if (dead() || inputLocked) return false;
     // Each event the script leaves to the view works out again whether the selection's moves could become a patrol
@@ -2491,6 +2556,14 @@ class WorldView : public Control {
     }
     // (A second press soon after the first comes as a double click: it is a press too.)
     if (e.type != EventType::ButtonPress && e.type != EventType::ButtonDClick) return false;
+    // Another button pressed while a drag of this view is open (the camera's by the middle button, a selection box, a
+    // row of buildings, a right press held for a formation's facing, a waypoint): not taken. Before, the press began a
+    // drag of its own, which cancelled the open one without ending it (UiManager::PostEngineDragger: the same control
+    // posting again), and the first button's release then came as a plain release: after a camera drag and a right
+    // click the pointer stayed hidden and held and the screen's edges no longer scrolled; a selection box stood until
+    // the next left click; a row of buildings was ordered at the other button's release (the review of 2026-11-09,
+    // toolkit H3). Ours: INFERRED that the original's separate dragger objects do not end each other this way.
+    // (The test itself is at the handler's top, before the script's own handler: OtherButtonInDrag.)
     if (e.middle) {
       if (miniMap) return false;
       TakeCameraBack(L, GetCameraObject(L, cameraName));  // (the drag's start already hands the camera back)
@@ -2756,7 +2829,7 @@ int l_ViewRightMouseButtonOrder(lua_State* L) {
   }
   std::string mode, name, order;
   v->CommandMode(L, &mode, &name);  // none while the script is in a command mode, as the original
-  if (mode.empty() && v->HitTest(ui.mouseX, ui.mouseY)) {
+  if (mode.empty() && ui.mouseHead == v->Head() && v->HitTest(ui.mouseX, ui.mouseY)) {
     // (Its parts are timed under their own names in the binding profile.)
     using Clock = std::chrono::steady_clock;
     const bool timed = BindingProfileOn();
@@ -2826,6 +2899,9 @@ WorldView* MouseInView(Control* c) {
     if (WorldView* v = MouseInView(k)) return v;
   return nullptr;
 }
+// [head2] The same on the head the mouse is on (each head's views hear their own MouseEnter / MouseExit: the hover
+// moves across heads, input.cpp UpdateHover).
+WorldView* MouseInView(UiManager& ui) { return MouseInView(ui.GetFrame(ui.mouseHead)); }
 
 // The world view the place under the mouse is asked of (GetMouseWorldPos, MouseWorldPlace): the one that last heard
 // an event (UiManager::cursorView: the original's session cursor info is written by each view's cursor update, so over
@@ -2856,7 +2932,9 @@ WorldView* ViewOf(Control* c, const std::string& camera) {
 // out leaves the focus where it is.
 void AdvanceCamera(lua_State* L, Camera* c, float seconds) {
   if (!c->placed) return;
-  WorldView* v = ViewOf(UserState::From(L)->ui().GetFrame(0), c->name);
+  UiManager& heads = UserState::From(L)->ui();
+  WorldView* v = nullptr;  // ([head2] the view of any head: the second head's CameraHead2 takes its view's shape too)
+  for (int head = 0; head < heads.NumFrames() && !v; ++head) v = ViewOf(heads.GetFrame(head), c->name);
   if (v) v->TakeAspect(c);
   // The camera's clock (Frame, FA exe 0x7a9030): the system's, or the game's (UseGameClock: its
   // time with the frame's share of a beat; the frame's step is then game time too).
@@ -2871,9 +2949,16 @@ void AdvanceCamera(lua_State* L, Camera* c, float seconds) {
   }
   FollowTargets(L, c);  // (the followed unit's place and turn)
   // A spin (UpdateTargets 0x7a9110, mode 4): the heading's target turns, the zoom's target goes.
+  // OURS, the floor: a spin's zoom rate does not take the target nearer than the nearest zoom (or than it already is,
+  // where a script's MoveTo put it nearer). The original has no floor (0x7a91a2-0x7a91b6 add rate times seconds and
+  // store it), so a cinematic that zooms in for too long (lua/cinematics.lua 191, lua/usercamera.lua 119) takes its
+  // target to 0 and below; its zoom step then takes the logarithm of that (fyl2x at 0x7a962e), the zoom is not a
+  // number, and so stays the picture until the turn ends (there its bounds make it the farthest zoom, 0x7a96de). The
+  // one difference in what worked in the original: a spin that zooms in between the nearest zoom and 0 stops here.
   if (c->mode == 4 && c->moveSeconds <= 0 && (c->spinRate != 0 || c->spinZoomRate != 0)) {
     c->toHeading += c->spinRate * 2 * kPi * seconds;
-    c->targetZoom += c->spinZoomRate * seconds;
+    const float next = c->targetZoom + c->spinZoomRate * seconds;
+    c->targetZoom = next >= kNearZoom ? next : std::max(next, std::min(c->targetZoom, kNearZoom));
   }
   if (c->moveSeconds > 0) {  // a timed command (InterpolateBasis 0x7a9ba0)
     const double t = (c->clockNow - c->moveStart) / c->moveSeconds;
@@ -2960,7 +3045,9 @@ void AdvanceCamera(lua_State* L, Camera* c, float seconds) {
       towards = true;
     }
   }
-  if (c->zoom != c->targetZoom && c->zoom > 0) {
+  // (OURS: no step towards a target of 0 or less, which a script's MoveTo or SetZoom may give a held camera: its
+  // logarithm is not a number, and the zoom would be none until the turn ends. The zoom stays where it is.)
+  if (c->zoom != c->targetZoom && c->zoom > 0 && c->targetZoom > 0) {
     float left = std::log2(c->targetZoom) - std::log2(c->zoom);
     float step = std::min(std::fabs(left), (std::fabs(left) * kZoomSpeedLarge + kZoomSpeedSmall) * seconds);
     const float z = c->zoom * std::pow(2.0f, left < 0 ? -step : step);
@@ -2982,8 +3069,10 @@ void AdvanceCamera(lua_State* L, Camera* c, float seconds) {
     float dx = 0, dy = 0;
     // The mouse at the screen's edge (the original: its switch ui_ScreenEdgeScrollView, which the
     // option "screen_edge_pans_main_view" sets, and only on a screen the game fills).
+    // [head2] Only while the mouse is on head 0 (FAF's option is "Screen Edge Pans Main View"; the mouse leaving head 0
+    // for head 1 across their shared edge would otherwise leave mouseX at the edge and pan on). Ours, INFERRED.
     UiManager& ui = UserState::From(L)->ui();
-    if (ui.edgeScroll && !ui.holdPointer && keys.edgePans) {
+    if (ui.edgeScroll && ui.mouseHead == 0 && !ui.holdPointer && keys.edgePans) {
       if (ui.mouseX <= 0) dx += rate;
       if (ui.mouseY <= 0) dy += rate;
       if (ui.mouseX >= static_cast<float>(ui.width() - 1)) dx -= rate;
@@ -3011,12 +3100,16 @@ void AdvanceCamera(lua_State* L, Camera* c, float seconds) {
   }
   // The way back (0x7a99eb): heading and lean go towards north up and the zoom's lean by a tenth
   // of a radian a frame (here: as much in a sixtieth of a second), and it is over when both are there.
+  // The original ends it once both are within a tenth of a radian (0x7a9b27, 0x7a9b4d), which is its step of one
+  // frame. OURS: the step here goes with the frame's time, so that fixed tenth was a jump of up to four steps at 240
+  // frames a second (2.4 at 144); it is over when both have arrived (the two bounds land on their ends exactly), so
+  // no frame turns by more than its step. At 60 frames a second that is at most one frame later than the original.
   if (c->swingBack) {
     float step = 0.1f * kPanFramesPerSecond * seconds;
     float wanted = ZoomPitchOf(c), north = c->heading > 0 ? kPi : -kPi;
     c->turnedPitch = std::max(c->turnedPitch - step, std::min(wanted, c->turnedPitch + step));
     c->heading = std::max(c->heading - step, std::min(north, c->heading + step));
-    if (std::fabs(c->heading - north) < 0.1f && std::fabs(c->turnedPitch - wanted) < 0.1f) {
+    if (c->heading == north && c->turnedPitch == wanted) {
       c->heading = kPi;
       c->turned = c->swingBack = false;
     }
@@ -3295,6 +3388,39 @@ std::string NextPhotoPath(lua_State* L) {
   for (int n = 2; hostfs::IsFile(path) && n < 1000; ++n) path = folder + "/" + stamp + "_" + std::to_string(n) + ".png";
   return path;
 }
+// The photo being saved (one at a time): on a thread of its own, as a large one takes a while (a stored PNG of 4 times
+// a 4K screen is some 400 MB; remaster_photo's, twice a 4K view, held its frame for about a second: the review of
+// 2026-11-09, Chris 2026-11-13); the frame tells of it once it is written (PhotoModeFrame). Joined at the program's end.
+// `command`: whose photo it is, for the console's lines.
+struct PhotoSaver {
+  std::thread worker;
+  std::atomic<bool> written{false};
+  bool busy = false, ok = false;
+  std::string path;
+  int width = 0, height = 0;
+  const char* command = "remaster_photo";
+  ~PhotoSaver() {
+    if (worker.joinable()) worker.join();
+  }
+};
+PhotoSaver& Saver() {
+  static PhotoSaver saver;
+  return saver;
+}
+// The pixels handed to the saver's thread (not while it is busy: ask Saver().busy first).
+void SavePhotoOnThread(lua_State* L, std::vector<uint32_t> pixels, int width, int height, const char* command) {
+  PhotoSaver& saver = Saver();
+  saver.busy = true, saver.ok = false, saver.written = false;
+  saver.path = NextPhotoPath(L), saver.width = width, saver.height = height, saver.command = command;
+  saver.worker = std::thread([&saver, pixels = std::move(pixels)] {
+    saver.ok = SavePngPixels(saver.path, pixels.data(), saver.width, saver.height);
+    saver.written = true;
+  });
+}
+std::string FileNameOf(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
 }  // namespace
 
 // cam_SetLOD <camera> <scale> (user_state.h; FA exe 0x7adfc0, READ): with fewer than two words after its name nothing
@@ -3314,6 +3440,41 @@ void CameraLodCommand(lua_State* L, const std::string& rest) {
   auto it = user->cameras.find(words[0]);
   if (it == user->cameras.end()) return;
   static_cast<Camera*>(it->second.get())->lodScale = static_cast<float>(std::atof(words[1].c_str()));
+}
+
+// UI_TrackUnit <camera> [<camera> ...] (Moho::UI_TrackUnit 0x834460, READ): without a session "<LOC _No_session>" to the
+// console (0x834493); else, with at least one word after the name (0x834524), each camera so named (RCamManager::
+// GetCamera 0x7aaaf0: none, passed over; no camera is made): nothing selected, it targets nothing (vtable +0x24,
+// CameraImpl::TargetNothing 0x7a6bf0: free, following ends); the first selected unit already the one it follows
+// (+0x3c GetTargetEntity 0x7a7290, modes 2 and 3), the same (a second press lets go); else it follows the selection
+// (+0x30 TargetEntities 0x7a8640 with the selection, 1, and its target zoom, +0x4c CameraGetTargetZoom 0x7a6ca0). FAF's
+// key action track_unit_second_mon sends it for CameraHead2. INFERRED: "the first selected" is our selection's first
+// (the original's is its weak set's first), and the move to the units is at once (TargetEntities' time not read).
+void TrackUnitCommand(lua_State* L, const std::string& rest) {
+  UserState* user = UserState::From(L);
+  if (!user->gameInterface) return ConsoleNoSession(L);
+  std::vector<std::string> words;
+  size_t at = 0;
+  while ((at = rest.find_first_not_of(" \t", at)) != std::string::npos) {
+    const size_t end = rest.find_first_of(" \t", at);
+    words.push_back(rest.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    at = end;
+  }
+  std::vector<uint32_t> selected;
+  UserUnitIds(L, true, &selected);
+  for (const std::string& name : words) {
+    auto it = user->cameras.find(name);
+    if (it == user->cameras.end()) continue;
+    Camera* c = static_cast<Camera*>(it->second.get());
+    const bool following = (c->mode == 2 || c->mode == 3) && c->entityAt < c->entities.size();
+    if (selected.empty() || (following && c->entities[c->entityAt] == selected[0])) {
+      c->mode = 0;  // (TargetNothing)
+      c->entities.clear();
+      continue;
+    }
+    TakeCameraBack(L, c);
+    TargetEntities(L, c, selected, true, c->targetZoom, 0);
+  }
 }
 
 // The cinematic camera's switch (user_state.h). In a replay only: the original's camera is the game's to the
@@ -3341,30 +3502,46 @@ void CineCameraCommand(lua_State* L, const std::string& value) {
   user->cineCamera = v->cameraName;
 }
 
-// The photo (user_state.h): the world at twice the main view's size (the renderer's TakePhoto: drawn larger again and
-// made smaller for smooth edges, nothing of the interface), from the cinematic camera while it is on, else from the
+// The photo (user_state.h): the world at the main view's own size, or with the word "fine" at twice that (the
+// renderer's StartPhoto, as the photo mode's: made over the next frames while the window goes on being drawn, where
+// TakePhoto held one frame for 0.7 to 1 s; nothing of the interface), from the cinematic camera while it is on,
+// else from the
 // game's camera; saved as <the preferences' folder>/screenshots/photo_<date>_<time>.png by the PC clock (a second
-// one in the same second gets _2, _3, ...); the console says where. In any game: a photo changes nothing in it.
-void CinePhotoCommand(lua_State* L) {
+// one in the same second gets _2, _3, ...); the console says where, once the file is written: on a thread of its own
+// (PhotoModeFrame takes the finished picture and gives it to SavePhotoOnThread). In any game: a photo changes nothing
+// in it.
+void CinePhotoCommand(lua_State* L, const std::string& rest) {
   UserState* user = UserState::From(L);
+  // (remaster_photo fine: twice the view's size with the renderer's own supersampling, as every photo of this command
+  // was until 2026-11-13; the world's picture stands still about a second for it at 4K. The key's photo is the plain one.)
+  std::string word;
+  for (char c : rest)
+    if (c != ' ' && c != '	') word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  const bool fine = word == "fine";
   if (!user->gameInterface) return ConsoleNoSession(L);
   WorldSource* source = user->config().world;
   WorldView* v = MainView(user->ui().GetFrame(0));
   Rect r;
   if (v) v->GetRect(&r.x0, &r.y0, &r.x1, &r.y1);
   const int w = v ? static_cast<int>(r.x1 - r.x0) : 0, h = v ? static_cast<int>(r.y1 - r.y0) : 0;
-  std::vector<uint32_t> pixels;
-  int madeW = 0, madeH = 0;
   if (!source || w <= 0 || h <= 0) return ConsolePrint(L, "remaster_photo: there is no picture of the world");
-  if (user->photoMode.taking) return ConsolePrint(L, "remaster_photo: the photo mode's photo is being made");
-  if (!source->TakePhoto(v->PictureCameraFor(L), 2 * w, 2 * h, &pixels, &madeW, &madeH) || madeW <= 0 || madeH <= 0 ||
-      pixels.size() != static_cast<size_t>(madeW) * static_cast<size_t>(madeH))
-    return ConsolePrint(L, "remaster_photo: the photo could not be made");
-  const std::string path = NextPhotoPath(L);
-  if (!SavePngPixels(path, pixels.data(), madeW, madeH)) return ConsolePrintf(L, "remaster_photo: cannot write %s", path.c_str());
-  g_lastPhoto = path;
-  Logf(LogLevel::Info, "moho64ui: a photo of %dx%d: %s", madeW, madeH, path.c_str());
-  ConsolePrintf(L, "Photo saved: %s (%dx%d)", path.c_str(), madeW, madeH);
+  if (user->photoMode.taking) return ConsolePrint(L, "remaster_photo: a photo is being made");
+  if (Saver().busy) return ConsolePrint(L, "remaster_photo: the last photo is still being saved");
+  // (the view's own size, drawn once: the world's picture stands still while a photo's frames are drawn (the renderer
+  // shows the world as it was), and at twice the view's size they took 75 to 146 ms each at 4K, nine or ten of them:
+  // Chris's test of 2026-11-13, "Game freezes for a second". Asking only for no supersampling changed nothing: at
+  // 7680x4320 the renderer draws once anyway (measured 2026-11-14; the numbers of both ways: docs/ui-benchmarks.md).
+  // The photo mode's own photos are 1 to 4 times the view: the game is paused there.)
+  // (two settling frames in place of the renderer's eight: at the window's own size and camera the clouds and the
+  // light in the air are settled already and carried over; his answer to ui request 56, render 3e7618fa: against 24
+  // frames a mean difference of 0.02 to 0.05 of 255, no pixel off by more than 2. The photo's camera is the one the
+  // window shows, the cinematic camera's while that is on. The fine photo, of another size, keeps the eight.)
+  const int k = fine ? 2 : 1;
+  const int settle = fine ? 8 : 2;
+  if (!source->StartPhotoFrom(v->PictureCameraFor(L), k * w, k * h, fine ? 0 : 1, settle)) return ConsolePrint(L, "remaster_photo: the photo could not be made");
+  user->photoMode.taking = true;  // (PhotoModeFrame: its frames, then the file and the console's line)
+  user->photoMode.takingFor = "remaster_photo";
+  PhotoSettings().progress = 0;
 }
 
 // --- the photo mode (ours, not the original's: Chris's approval of 2026-10-18, the visuals session's look 7) ---
@@ -3419,26 +3596,6 @@ void CallPhotoPanel(lua_State* L, const char* fn) {
     Logf(LogLevel::Warning, "moho64ui: the photo mode's panel (/moho64ui/lua/photomode.lua) is not there: %s", lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
   }
   lua_settop(L, top);
-}
-// The photo being saved (one at a time): on a thread of its own, as a large one takes a while (a stored PNG of 4 times
-// a 4K screen is some 400 MB); the frame tells of it once it is written (PhotoModeFrame). Joined at the program's end.
-struct PhotoSaver {
-  std::thread worker;
-  std::atomic<bool> written{false};
-  bool busy = false, ok = false;
-  std::string path;
-  int width = 0, height = 0;
-  ~PhotoSaver() {
-    if (worker.joinable()) worker.join();
-  }
-};
-PhotoSaver& Saver() {
-  static PhotoSaver saver;
-  return saver;
-}
-std::string FileNameOf(const std::string& path) {
-  const size_t slash = path.find_last_of("/\\");
-  return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 // Whether the photo mode pauses the game: in a replay, and in a game with one command source (one player; AIs have
 // none, an observer has one of his own).
@@ -3541,7 +3698,7 @@ void PhotoModeFrame(lua_State* L, float seconds) {
       ConsolePrintf(L, "Photo saved: %s (%dx%d)", saver.path.c_str(), saver.width, saver.height);
     } else {
       settings.note = "The photo could not be saved";
-      ConsolePrintf(L, "remaster_photo_mode: cannot write %s", saver.path.c_str());
+      ConsolePrintf(L, "%s: cannot write %s", saver.command, saver.path.c_str());
     }
   }
   if (p.taking && source) {
@@ -3557,17 +3714,18 @@ void PhotoModeFrame(lua_State* L, float seconds) {
       double sum[3] = {0, 0, 0};
       for (uint32_t c : pixels) sum[0] += (c >> 16) & 0xff, sum[1] += (c >> 8) & 0xff, sum[2] += c & 0xff;  // (ARGB)
       for (int i = 0; i < 3; ++i) settings.mean[i] = static_cast<float>(sum[i] / static_cast<double>(pixels.size()));
-      saver.busy = true, saver.ok = false, saver.written = false;
-      saver.path = NextPhotoPath(L), saver.width = w, saver.height = h;
-      saver.worker = std::thread([&saver, pixels = std::move(pixels)] {
-        saver.ok = SavePngPixels(saver.path, pixels.data(), saver.width, saver.height);
-        saver.written = true;
-      });
+      // (what it cost: the world's picture stood still for its frames. Chris's test of 2026-11-13: "freezes for a second")
+      const WorldSource::PhotoCost cost = source->LastPhotoCost();
+      Logf(LogLevel::Info,
+           "moho64ui: the photo's frames: %d in %.2f s (%.0f ms a frame; %dx%d drawn %d time(s) as large, %d x %d tile(s)), put together in %.2f s",
+           cost.frames, cost.drawSeconds, cost.frames > 0 ? cost.drawSeconds * 1000.0 / cost.frames : 0.0, w, h, cost.by, cost.columns, cost.rows,
+           cost.assembleSeconds);
+      SavePhotoOnThread(L, std::move(pixels), w, h, p.takingFor);
     } else if (progress >= 1) {  // (done, and nothing handed over: the card had no room for it)
       p.taking = false;
       settings.progress = 0;
       settings.note = "The photo could not be made";
-      ConsolePrint(L, "remaster_photo_mode: the photo could not be made");
+      ConsolePrintf(L, "%s: the photo could not be made", p.takingFor);
     } else {
       settings.progress = progress;
     }
@@ -3730,6 +3888,7 @@ int l_PhotoModeTake(lua_State* L) {
   const int k = PhotoSettings().size, w = static_cast<int>(r.x1 - r.x0), h = static_cast<int>(r.y1 - r.y0);
   if (w <= 0 || h <= 0 || !source->StartPhoto(w * k, h * k)) return refuse("the photo could not be begun");
   user->photoMode.taking = true;
+  user->photoMode.takingFor = "remaster_photo_mode";
   PhotoSettings().progress = 0;
   PhotoSettings().note = "Taking the photo...";
   Logf(LogLevel::Info, "moho64ui: the photo mode takes a photo of %dx%d", w * k, h * k);
@@ -3781,7 +3940,7 @@ bool MainPathPreviewView(lua_State* L, PathPreviewView* out) {
 // +0x4b0 says the cursor is in the world).
 uint32_t UnitUnderMouse(lua_State* L) {
   UiManager& ui = UserState::From(L)->ui();
-  WorldView* v = MouseInView(ui.GetFrame(0));
+  WorldView* v = MouseInView(ui);
   return v ? v->UnitUnder(L, ui.mouseX, ui.mouseY, false) : 0xffffffffu;
 }
 
@@ -3944,6 +4103,17 @@ int l_CameraLodScaleForTests(lua_State* L) {
   auto it = user->cameras.find(luaL_checkstring(L, 1));
   if (it == user->cameras.end()) return 0;
   lua_pushnumber(L, static_cast<Camera*>(it->second.get())->lodScale);
+  return 1;
+}
+// moho64ui_CameraStep(name, seconds) -> true: one frame of `seconds` of the camera of that name, beside the program's
+// own frames (the host's own function for tests: a frame of a 144th or a 240th of a second in a run whose own frames
+// are a 60th); nil when there is no such camera.
+int l_CameraStepForTests(lua_State* L) {
+  UserState* user = UserState::From(L);
+  auto it = user->cameras.find(luaL_checkstring(L, 1));
+  if (it == user->cameras.end()) return 0;
+  AdvanceCamera(L, static_cast<Camera*>(it->second.get()), static_cast<float>(luaL_checknumber(L, 2)));
+  lua_pushboolean(L, 1);
   return 1;
 }
 // moho64ui_CameraShake() -> {max, min, radius, seconds, time, offset} of the main camera's shake
@@ -4149,6 +4319,9 @@ int l_ViewsForTests(lua_State* L) {
   int n = 0;
   for (const WorldViewSpec& s : g_viewsGiven) {
     lua_newtable(L);
+    lua_pushstring(L, "given");  // ([head2] handed to the picture's source: false for a second head's view without its window)
+    lua_pushboolean(L, static_cast<size_t>(n) < g_viewsToSource);
+    lua_rawset(L, -3);
     const std::pair<const char*, float> numbers[4] = {{"x", static_cast<float>(s.x)}, {"y", static_cast<float>(s.y)},
                                                       {"width", static_cast<float>(s.width)}, {"height", static_cast<float>(s.height)}};
     for (const auto& [key, value] : numbers) {
@@ -4158,6 +4331,9 @@ int l_ViewsForTests(lua_State* L) {
     }
     lua_pushstring(L, "kind");
     lua_pushstring(L, s.kind == WorldViewSpec::Kind::Main ? "main" : s.kind == WorldViewSpec::Kind::Split ? "split" : "inset");
+    lua_rawset(L, -3);
+    lua_pushstring(L, "window");  // ([head2] 0 the main window; 1 the second head's)
+    lua_pushnumber(L, s.window);
     lua_rawset(L, -3);
     lua_pushstring(L, "camera");
     lua_newtable(L);
@@ -4179,6 +4355,17 @@ int l_ViewAtForTests(lua_State* L) {
   WorldSource* source = UserState::From(L)->config().world;
   lua_pushnumber(L, source ? source->ViewAt(static_cast<float>(lua_tonumber(L, 1)), static_cast<float>(lua_tonumber(L, 2))) : -1);
   return 1;
+}
+// [head2] moho64ui_ViewNumber(view) -> the world view's number among the picture's views (0: the main one, or the
+// picture has one view), -1 when it has no picture (a second head's view without the renderer's second window); and
+// whether the picture's second window is on (WorldSource::SecondWindowOn). (For the tests.)
+int l_ViewNumberForTests(lua_State* L) {
+  WorldView* v = View(L);
+  const bool picture = v->EnsurePicture(L);
+  lua_pushnumber(L, picture ? v->ViewNumber() : -1);
+  WorldSource* source = UserState::From(L)->config().world;
+  lua_pushboolean(L, source && source->SecondWindowOn());
+  return 2;
 }
 }  // namespace
 
@@ -4209,7 +4396,7 @@ void AdvanceCameras(lua_State* L, float seconds) {
   // mouse over no world view, none (0x86f5e3: the session's cursor info reset).
   if (user->gameInterface) {
     UiManager& ui = user->ui();
-    WorldView* v = MouseInView(ui.GetFrame(0));
+    WorldView* v = MouseInView(ui);
     if (v && !v->dead() && !v->miniMap) v->UpdateWaypointHover(L, ui.mouseX, ui.mouseY);
     else if (user->HasSim()) UpdateHoveredWaypoint(L, false, ui.mouseX, ui.mouseY, nullptr);
     if (v && !v->dead()) v->RunScript(L, "OnUpdateCursor");
@@ -4277,6 +4464,7 @@ void RegisterWorldViewBindings(lua_State* L) {
   lua_register(L, "moho64ui_HandedGhosts", l_HandedGhostsForTests);
   lua_register(L, "moho64ui_OrderEtas", l_OrderEtasForTests);
   lua_register(L, "moho64ui_CameraShake", l_CameraShakeForTests);
+  lua_register(L, "moho64ui_CameraStep", l_CameraStepForTests);
   lua_register(L, "moho64ui_CameraLodScale", l_CameraLodScaleForTests);
   lua_register(L, "moho64ui_CineCamera", l_CineCameraForTests);
   lua_register(L, "moho64ui_PhotoMode", l_PhotoModeState);
@@ -4289,6 +4477,7 @@ void RegisterWorldViewBindings(lua_State* L) {
   lua_register(L, "moho64ui_FollowCamJump", l_FollowCamJump);
   lua_register(L, "moho64ui_Views", l_ViewsForTests);
   lua_register(L, "moho64ui_ViewAt", l_ViewAtForTests);
+  lua_register(L, "moho64ui_ViewNumber", l_ViewNumberForTests);
   SetGlobal(L, "SetInvertMidMouseButton", l_SetInvertMidMouseButton);
   SetGlobal(L, "GetMouseScreenPos", l_GetMouseScreenPos);
   SetGlobal(L, "CreatePrefetchSet", l_CreatePrefetchSet);

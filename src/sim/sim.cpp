@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <typeinfo>
 
 #include "core/keyed_rng.h"
 #include "sim/write_trap.h"
@@ -106,37 +107,72 @@ bool PhaseOnPool(const char* name) {
   return !v || strstr(v, name) != nullptr;
 }
 
+// (2026-11-13: the per-unit part on the worker pool. A turn of it reads its own unit and writes its own unit only: the
+// snapshot's fields and the held shape's own copy (Sim::HoldShape's first half). What is shared stays on the sim's
+// thread, in the pass's order, from flags the turns leave: a blueprint's footprint grids still to make (a shared lazy
+// cache, made by the first unit of the order that needs it, as before), the held shapes' list, and the guard
+// formations (their formation code reads Lua). The game is the same as the one serial loop's: no turn reads what
+// another writes; the grids and the list are made by the same units in the same order; the guard formations go as
+// the loop went, and from the first call on (its Lua could in principle change another unit's guards) the rest of the
+// order is tested as it stands, as the loop did.)
 void BeatStartSnapshot(Sim& sim, const std::vector<Unit*>& order) {
   AirTiersReady(sim);  // (shared caches a turn would make at its first read: made here, step 4.6)
-  for (Unit* u : order) {
-    if (u->motion.bp) {
-      FootprintGrid(sim, *u->motion.bp);
-      if (!u->motion.bp->altFootprint.name.empty()) AltFootprintGrid(sim, *u->motion.bp);
+  enum : uint8_t { kNeedGrid = 1, kHeld = 2, kGuard = 4 };
+  const size_t n = order.size();
+  std::vector<uint8_t> flags(n, 0);
+  const void* nav = &sim.navigation();
+  sim.workers().ParallelFor("beat-start snapshot", n, 256, [&](size_t b, size_t e, int) {
+    for (size_t i = b; i < e; ++i) {
+      Unit* u = order[i];
+      uint8_t f = 0;
+      if (const MotionBlueprint* bp = u->motion.bp)
+        if (bp->gridOwner != nav || (!bp->altFootprint.name.empty() && bp->altGridOwner != nav)) f |= kNeedGrid;
+      if (!u->shapeHeld) {  // (Sim::HoldShape, but the list: below)
+        u->shapeHeld = true;
+        u->shapePos = u->position;
+        u->shapeOri = u->orientation;
+        f |= kHeld;
+      }
+      u->snapLayer = u->layer;
+      u->snapStates = u->unitStates.Bits();
+      u->snapVelocity = UnitVelocity(u);
+      u->snapMotionVel = u->motion.vel;
+      u->snapForm = u->form;
+      if (u->motion.air) {
+        const QuatW& q = u->motion.air->body.q;
+        u->snapBodyQ[0] = q.w;
+        u->snapBodyQ[1] = q.x;
+        u->snapBodyQ[2] = q.y;
+        u->snapBodyQ[3] = q.z;
+        u->snapBodyL = u->motion.air->body.L;
+      }
+      if (!u->parentId && !u->guarders.empty() && !u->guardForm) f |= kGuard;
+      flags[i] = f;
     }
-    sim.HoldShape(u);
-    u->snapLayer = u->layer;
-    u->snapStates = u->unitStates.Bits();
-    u->snapVelocity = UnitVelocity(u);
-    u->snapMotionVel = u->motion.vel;
-    u->snapForm = u->form;
-    if (u->motion.air) {
-      const QuatW& q = u->motion.air->body.q;
-      u->snapBodyQ[0] = q.w;
-      u->snapBodyQ[1] = q.x;
-      u->snapBodyQ[2] = q.y;
-      u->snapBodyQ[3] = q.z;
-      u->snapBodyL = u->motion.air->body.L;
+  });
+  for (size_t i = 0; i < n; ++i) {
+    if (flags[i] & kNeedGrid) {
+      const MotionBlueprint& bp = *order[i]->motion.bp;
+      FootprintGrid(sim, bp);
+      if (!bp.altFootprint.name.empty()) AltFootprintGrid(sim, bp);
+    }
+    if (flags[i] & kHeld) sim.heldShapes_.push_back(order[i]);
+  }
+  bool called = false;  // (a guard formation's code has run: from here on every unit is tested as it stands)
+  for (size_t i = 0; i < n; ++i) {
+    Unit* u = order[i];
+    if (!called && !(flags[i] & kGuard)) continue;
+    if (!u->parentId && !u->guarders.empty() && !u->guardForm) {
+      UpdateGuardFormation(sim, u);
+      called = true;
     }
   }
-  for (Unit* u : order)
-    if (!u->parentId && !u->guarders.empty() && !u->guardForm) UpdateGuardFormation(sim, u);
   sim.EnsureUnitGrid();
 }
 }  // namespace
 
 namespace {
 
-const char kSimKey = 0;
 
 Sim* S(lua_State* L) { return Sim::From(L); }
 
@@ -305,7 +341,7 @@ int l_SetArmyColorIndex(lua_State* L) {
   bool isString = false;
   if (sim.PushImport(L, "/lua/gameColors.lua")) {
     lua_pushstring(L, "GameColors");
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     if (lua_istable(L, -1)) {
       lua_pushstring(L, "PlayerColors");
       lua_gettable(L, -2);
@@ -924,8 +960,8 @@ namespace {
 // each start and given to the sim state alone (ScriptState::SetExtraHooks): one more hook folder after the init
 // file's (FAF's /schook) and before the mods' hooks, as the game takes a hook folder. Nothing is mounted: the
 // game's file system stays as the host made it (the interface host's is shared with its other threads).
-std::map<std::string, ScriptState::ExtraHook> FixesHooks() {
-  std::map<std::string, ScriptState::ExtraHook> hooks;
+// The fixes' hook folder, or empty when there is none.
+std::string FixesHookFolder() {
   std::string folder;
   if (const char* d = getenv("MOHO64_FIXES_DIR"); d && *d) {
     folder = d;
@@ -934,11 +970,13 @@ std::map<std::string, ScriptState::ExtraHook> FixesHooks() {
       if (folder.empty() && hostfs::IsDirectory(c + "/hook")) folder = c;
   }
   const std::string root = folder.empty() ? std::string() : hostfs::Resolve(folder + "/hook");
-  if (root.empty() || !hostfs::IsDirectory(root)) {
-    Logf(LogLevel::Warning, "moho64: the engine's script fixes are on, but their folder (data/fixes/hook) is not beside the "
-                            "program or one folder up (MOHO64_FIXES_DIR names it): the game's scripts run unfixed");
-    return hooks;
-  }
+  return !root.empty() && hostfs::IsDirectory(root) ? root : std::string();
+}
+
+std::map<std::string, ScriptState::ExtraHook> FixesHooks() {
+  std::map<std::string, ScriptState::ExtraHook> hooks;
+  const std::string root = FixesHookFolder();
+  if (root.empty()) return hooks;  // (Sim::Start refuses a game with the fixes on and no folder)
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path base = fs::u8path(root);
@@ -1038,6 +1076,7 @@ Sim::Sim(Vfs* vfs, std::vector<std::string> hookDirs, std::vector<std::string> m
 
 std::unique_ptr<ScriptState> Sim::TakeRules() { return std::move(rules_); }
 
+static bool CmdOrderCheck();  // (MOHO64_CMDORDER_CHECK: Sim::CommandOrder)
 Sim::~Sim() {
   if (surfaceSpec_ && surfaceSpec_->active()) {
     const std::string line = surfaceSpec_->counts().Line("MOTION (surface contacts)");
@@ -1055,16 +1094,46 @@ Sim::~Sim() {
     Logf(LogLevel::Info, "%s", line.c_str());
   }
   wtrap::Report();  // (MOHO64_PAR_WRITETRAP's lines)
+  if (getenv("MOHO64_SWEEP_CHECK") && strcmp(getenv("MOHO64_SWEEP_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_SWEEP_CHECK: %llu sweeps freed all %llu tasks the skipped drains had found freeable; at most %zu waited unswept\n",
+            static_cast<unsigned long long>(sweepChecks), static_cast<unsigned long long>(sweepCheckedTasks), sweepWaitingPeak);
+  if (CmdOrderCheck())
+    fprintf(stderr, "moho64 MOHO64_CMDORDER_CHECK: %llu command orders and re-link lists compared with the sort / scan: all equal\n",
+            static_cast<unsigned long long>(cmdOrderChecks));
+  if (getenv("MOHO64_CATCACHE_CHECK") && strcmp(getenv("MOHO64_CATCACHE_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_CATCACHE_CHECK: %llu kept category answers compared with BpInCategory: all equal\n",
+            static_cast<unsigned long long>(catCacheChecks));
+  if (getenv("MOHO64_UNITGRID_CHECK") && strcmp(getenv("MOHO64_UNITGRID_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_UNITGRID_CHECK: %llu unit grids compared with the one loop's: all equal\n",
+            static_cast<unsigned long long>(unitGridChecks));
+  if (getenv("MOHO64_ECONSUM_CHECK") && strcmp(getenv("MOHO64_ECONSUM_CHECK"), "0"))
+    fprintf(stderr,
+            "moho64 MOHO64_ECONSUM_CHECK: %llu joins of phase D's adders compared with the worker lists': all equal; "
+            "%llu sums sorted\n",
+            static_cast<unsigned long long>(econSumChecks), static_cast<unsigned long long>(econSumSorts));
+  if (getenv("MOHO64_CBWALK_CHECK") && strcmp(getenv("MOHO64_CBWALK_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_CBWALK_CHECK: %llu walks compared with the walk of every unit: all equal\n",
+            static_cast<unsigned long long>(cbWalkChecks));
+  if (getenv("MOHO64_ORDERKEEP_CHECK") && strcmp(getenv("MOHO64_ORDERKEEP_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_ORDERKEEP_CHECK: %llu kept motion / army / dirty orders compared with the sort: all "
+            "equal; %llu made by a full sort\n",
+            static_cast<unsigned long long>(orderKeepChecks), static_cast<unsigned long long>(orderKeepSorts));
+  if (getenv("MOHO64_CARGO_CHECK") && strcmp(getenv("MOHO64_CARGO_CHECK"), "0"))
+    fprintf(stderr, "moho64 MOHO64_CARGO_CHECK: %llu loaded-unit lists compared with the walk of every unit: all equal\n",
+            static_cast<unsigned long long>(cargoChecks));
   for (const auto& [m, n] : immediateInPhase_)
     Logf(LogLevel::Info, "moho64: parallel order: %s called at once inside the entity pass's phases x%llu (not deferred)",
          m.c_str(), static_cast<unsigned long long>(n));
+  if (getenv("MOHO64_DEBUG_OWNED")) ReportOwned("at the end");
   if (rec_) fclose(rec_);
   owned_.clear();  // unbind every engine object while the Lua state still exists
+  deadtrap::Report();
   ReleaseEffectObjects(*this);
   ReleaseAnimators(*this);
   armies_.clear();
   threads_.reset();
   if (state_) prof::ForgetLuaState(state_->L());  // (MOHO64_PROFILE: the sim's state goes, the timer forgets it first)
+  if (state_ && g_crashPlace.luaMain == state_->L()) g_crashPlace.luaMain = nullptr;  // (core/crash.h)
   state_.reset();
   // per-sim tables kept by address: last, as the teardown above may still use them
   LandNavForget(*this);
@@ -1114,6 +1183,27 @@ float Sim::BpUniform(float base, float range) {
 }
 namespace {
 thread_local Sim::DeferSink* tl_deferSink = nullptr;  // (the worker's own list while a phase's turn runs on the pool)
+thread_local std::vector<std::pair<uint64_t, Unit*>>* tl_econAdders = nullptr;  // (phase D on the pool: the worker's own adders)
+thread_local std::pair<uint64_t, Unit*>* tl_econSlot = nullptr;  // (phase D on the pool: the turn's own place)
+thread_local std::vector<std::pair<uint64_t, Unit*>>* tl_econCheck = nullptr;  // (MOHO64_ECONSUM_CHECK)
+bool EconSumCheck() {
+  static const bool on = getenv("MOHO64_ECONSUM_CHECK") && strcmp(getenv("MOHO64_ECONSUM_CHECK"), "0");
+  return on;
+}
+}
+
+void Sim::NoteEconAdder(Unit* u) {
+  if (std::vector<std::pair<uint64_t, Unit*>>* v = tl_econAdders) {
+    // (2026-11-20, phase D on the pool: the turn's first note into its place, so that the join is in the turns' order,
+    // which is the order of creation but for the units sent to the pass's end; a further note in the same turn into
+    // the worker's list, joined after them. The sum sorts by creation serial when the list is not in order, as before:
+    // the keys are unique, so its order is the one order of the keys whatever order the join gives.)
+    if (std::pair<uint64_t, Unit*>* s = tl_econSlot; s && !s->second) *s = {u->entSeq, u};
+    else v->emplace_back(u->entSeq, u);
+    if (tl_econCheck) tl_econCheck->emplace_back(u->entSeq, u);
+    return;
+  }
+  econAdders_.emplace_back(u->entSeq, u);
 }
 
 void Sim::RunTurns(const char* stage, size_t n, const std::function<void(size_t)>& turn) {
@@ -1183,8 +1273,16 @@ void Sim::DeferAction(std::function<void()> action) {
 
 void Sim::SumUnitEconomy() {
   if (econAdders_.empty()) return;
-  std::sort(econAdders_.begin(), econAdders_.end(), [](const Unit* a, const Unit* b) { return a->entSeq < b->entSeq; });
-  for (Unit* u : econAdders_) {
+  // (By the creation serials kept beside the units: phase D's turns come in the pass's order, which is creation order
+  // but for the units sent to the pass's end and the ones made in it, so the list is mostly sorted already and is
+  // sorted only when it is not. A unit is noted once a beat, so the keys are unique: the order is that of the earlier
+  // sort of every unit by entSeq, exactly; the sort no longer reads the units, 2026-11-13.)
+  auto byKey = [](const std::pair<uint64_t, Unit*>& a, const std::pair<uint64_t, Unit*>& b) { return a.first < b.first; };
+  if (!std::is_sorted(econAdders_.begin(), econAdders_.end(), byKey)) {
+    std::sort(econAdders_.begin(), econAdders_.end(), byKey);
+    ++econSumSorts;
+  }
+  for (const auto& [seq, u] : econAdders_) {
     if (!u->army || u->econAddTick != tick_) continue;
     ArmyEconomy& e = u->army->econ;
     for (int i = 0; i < 2; ++i) {
@@ -1200,9 +1298,15 @@ void Sim::RunDeferredScriptCalls() {
   if (deferred_.empty()) return;
   std::vector<DeferredCall> calls;
   calls.swap(deferred_);
-  std::stable_sort(calls.begin(), calls.end(), [](const DeferredCall& a, const DeferredCall& b) { return a.key < b.key; });
+  // (2026-11-13: the order is had from (key, place) pairs, not by moving the calls themselves, and only when the
+  // list is not in order already: the workers' lists, each in its turns' order, mostly join in order. The place
+  // breaks ties as the stable sort did, so the order is that sort's, exactly.)
+  std::vector<std::pair<uint64_t, uint32_t>> order(calls.size());
+  for (size_t i = 0; i < calls.size(); ++i) order[i] = {calls[i].key, static_cast<uint32_t>(i)};
+  if (!std::is_sorted(order.begin(), order.end())) std::sort(order.begin(), order.end());
   lua_State* L = this->L();
-  for (DeferredCall& c : calls) {
+  for (const auto& [key, at] : order) {
+    DeferredCall& c = calls[at];
     if (c.action) {
       c.action();
       continue;
@@ -1419,6 +1523,7 @@ bool Sim::Start(const ReplayHeader& replay) {
   state_->gameVersion = gameVersion;  // (GetVersion: the session's, Start(SessionDescription))
   lua_State* L = state_->L();
   prof::InstallLuaTimer(L, timedLua);  // MOHO64_PROFILE only (core/profile.h): the Lua timer, this state as the sim's
+  g_crashPlace.luaMain = L;  // a crash on this thread lists this state's Lua frames (core/crash.h); also each beat's
   // The collector (third_party/lua/lgcinc.c, gc_design.md). With the fixes the incremental one: stepped only at the
   // beat's end, by object counts, so its moments are the same on every machine and a collection never stops a beat
   // for long. Without them Lua 5.0's classic one, exactly the collector the original's replays were compared with.
@@ -1452,7 +1557,7 @@ bool Sim::Start(const ReplayHeader& replay) {
   state_->SetHookDirs(hookDirs_);
   if (fixes) state_->SetExtraHooks(FixesHooks());
   prof::InstallLuaHooks(L);  // (MOHO64_PROFILE_HITCH only: the collector's timer, and the debug hooks if asked)
-  lua_pushlightuserdata(L, const_cast<char*>(&kSimKey));
+  lua_pushstring(L, "moho64.sim");  // (a fixed string, not &kSimKey: an address key hashes differently each run)
   lua_pushlightuserdata(L, this);
   lua_rawset(L, LUA_REGISTRYINDEX);
   lua_setextra(L, 1, this);
@@ -1596,6 +1701,14 @@ bool Sim::Start(const SessionDescription& session) {
   focusArmy = session.focusArmy;
   isReplay = session.replay;
   fixes = FixesFor(session);
+  // A game with the fixes on and no fix files is a broken install, not a game to play unfixed (Chris, 2026-11-09):
+  // it does not start, and says why. MOHO64_FIXES=0 plays without them on purpose.
+  if (fixes && FixesHookFolder().empty()) {
+    Logf(LogLevel::Error, "moho64: the engine's script fixes are on, but their folder (data/fixes/hook) is not beside the "
+                          "program or one folder up (MOHO64_FIXES_DIR names it). The install is incomplete: the game "
+                          "does not start. (MOHO64_FIXES=0 plays without the fixes.)");
+    return false;
+  }
   // The beat's order (docs/parallel-mode.md 5)
   {
     int version = 0;
@@ -1621,8 +1734,21 @@ bool Sim::Start(const SessionDescription& session) {
     order = want ? SimOrder::kParallel : SimOrder::kOriginal;
     if (egrid_) egrid_->SetCanonical(order == SimOrder::kParallel);  // (before any entity is placed: Start(header))
     orderVersion = want ? kSimOrderVersion : 0;
+    ordersAfterDefeat = ScenarioOrdersAfterDefeat(session.header.scenario);
+    if (const char* o = getenv("MOHO64_ORDERS_AFTER_DEFEAT"); o && *o) ordersAfterDefeat = *o != '0';
+    if (ordersAfterDefeat) Logf(LogLevel::Info, "moho64: a defeated army's units take orders while cheats are on (the game option)");
     Logf(LogLevel::Info, "moho64: the beat's order: %s", want ? "parallel (docs/parallel-mode.md)" : "the original's");
   }
+  // (what is deleted during the game: Sim::FreeDeadLevel)
+  if (FreeDeadLevel() == 0)
+    Logf(LogLevel::Info, "moho64: MOHO64_KEEP_DEAD: no dead object is deleted before the game ends");
+  else
+    Logf(LogLevel::Info, "moho64: dead shells and ended tasks%s are deleted during the game (level %d; MOHO64_KEEP_DEAD=1 "
+                         "keeps every object to the game's end)%s",
+         FreeDeadLevel() >= 3 ? ", props, motors and every other entity that is no unit"
+                              : FreeDeadLevel() >= 2 ? ", props and their motors" : "",
+         FreeDeadLevel(),
+         deadtrap::On() ? "; MOHO64_DEAD_TRAP: a deleted object's pages are taken away" : "");
   // The game version's rules (replay.h; engine-ref/specs/faf3840.md): the header's, as the original's replay player
   // accepts only its own (VCR_SetupReplaySession 0x876665 compares the file's version with the exe's)
   {
@@ -1771,7 +1897,7 @@ bool Sim::CreateArmies(const ReplayHeader& replay) {
       return false;
     }
     lua_pushstring(L, "AIBrain");
-    lua_gettable(L, -2);
+    GetTableProtected(L, -2);
     int cls = lua_gettop(L);
     GenerateArmyStart(a.get());  // the army ctor's two draws (0x6fe842), before its OnCreateArmyBrain
     auto* brain = new AiBrain;
@@ -1906,6 +2032,10 @@ void Sim::CollectorStep() {
     if (ms > lim[i]) ++g.over[i];
 }
 
+void Sim::KillEventWaiters(const ScriptObject* o) {
+  if (threads_) threads_->KillWaitersOn(o);
+}
+
 void Sim::SignalEvent(const ScriptObject* o) {
   // (parallel order's phases: the threads that wait on it are woken in the phase's commit, in key order; the run
   // list they go to is the Lua threads' own, docs/parallel-mode.md 3.6)
@@ -1954,11 +2084,13 @@ void Sim::ProcessDestroyQueue() {
         AdjacencyLost(*this, L, u);
         CallMethod(L, u, "SetDead", 0);
         u->dead = true;
+        TransportOnDestroyCarried(*this, u);  // 0x6a8a2b..0x6a8a76: its carrier lets it go (OnTransportDetach)
       }
     }
     CallMethod(L, e, "OnDestroy", 0);
     others_.erase(e->handle);
     if (e->handle < byHandle_.size()) byHandle_[e->handle] = nullptr;
+    purgedHandles_.push_back(e->handle);  // (TakePurgedHandles: EffectsEndOfBeat)
     byId_.erase(e->id);
     if (e->kind != Entity::Kind::Projectile) goneIds_[e->handle] = e->id;
     ReleaseEntityIntel(*this, e);
@@ -1974,6 +2106,7 @@ void Sim::ProcessDestroyQueue() {
       if (static_cast<Prop*>(e)->occupies) PropOccupancy(*this, static_cast<Prop*>(e), e->position, false);  // ~Prop 0x6fa05a
       if (collectProps) propsGone.emplace_back(e->id, static_cast<Prop*>(e)->mapIndex);
       if (static_cast<Prop*>(e)->snapIn) snapPropsGone.emplace_back(e->id, static_cast<Prop*>(e)->snapCell);
+      if (collectPropsSeen) propsSeen.armies.erase(e->id);  // (view-side: a wreck's seen set goes with it)
       props.erase(std::remove(props.begin(), props.end(), static_cast<Prop*>(e)), props.end());
       propGridDirty_ = true;
     }
@@ -1982,7 +2115,7 @@ void Sim::ProcessDestroyQueue() {
     if (e->kind == Entity::Kind::Unit) {
       Unit* u = static_cast<Unit*>(e);
       ReleaseUnitCombat(*this, u);
-      UnitEconomyRelease(u);
+      UnitEconomyRelease(*this, u);
       RemoveUnitFromLists(u);
     }
     if (e->kind == Entity::Kind::Unit && e->army) e->army->unitCost -= static_cast<Unit*>(e)->capCost;
@@ -2006,6 +2139,8 @@ void Sim::ProcessDestroyQueue() {
     if (e->kind == Entity::Kind::Unit) {
       Unit* u = static_cast<Unit*>(e);
       ForgetUnitCommands(u);
+      // ... then the attacker and its weapons (0x6a6c6b), kept for the queue's tasks (their Stop, combat.cpp EndAttack)
+      ReleaseUnitWeapons(*this, u);
       // ~Unit deletes the builder (0x6a6d29..0x6a6d3f, unit+0x554) when no kill did (Unit::KillCleanup 0x6a8834): its
       // dtor 0x59f9c0 clears the rally queue (BuilderClearFactoryCommandQueue 0x59f5a0: RemoveUnit 0x6e8c20 from the
       // back), so the factory lets go of its rally orders, and one no unit holds is deleted at this Sync
@@ -2062,6 +2197,218 @@ void Sim::ProcessDestroyQueue() {
     }
     e->UnbindLua();
   }
+  // The purged shells are deleted here, as EntityDb::Purge 0x684560 deletes every purged entity at this point.
+  // MOHO64_KEEP_DEAD=1 keeps every engine object allocated to the Sim's end, as it was until 2026-11-11 (the
+  // owner list was only ever added to), so a long game's memory grew with every shell fired (MOHO64_DEBUG_OWNED
+  // measures it). Shells are the first class: the most numerous of the dead objects in a battle, and by reading
+  // nothing of the engine keeps a pointer to a purged one (it has left the shell list, the handle and id tables,
+  // the grid and the intel; its Lua table has lost its object; a shell a shell threw keeps the first one's
+  // launcher, not the shell). The proof is the trap, MOHO64_DEAD_TRAP=1 (sim/write_trap.h): with it a deleted
+  // shell's pages are gone, and any later read is an access violation. THE DEFAULT since 2026-11-11, on these
+  // proofs: the 16 replays of the gate at one thread and at 16, with the trap and without, equal to the game with
+  // nothing deleted in every beat; a 60-minute AI game (four M28 on Seton's, parallel order, 16 threads) the same,
+  // with the trap; the full gate with the deleting on; the renderer's and the interface's own suites with the trap.
+  // The owner list keeps the empty place (8 bytes), so its order and every other object's place stay as they were.
+  // ... and, at level 2 (class 3, 2026-11-11), the purged props: a purged prop has left sim.props, the handle and id
+  // tables, the entity grid and the occupancy grid; the prop grid is rebuilt before its next use (propGridDirty_);
+  // the fingerprint's list goes by handles; its motor's slot went in MotorsEntityPurged, with its place in the
+  // motors' moved list. Its motor object is deleted by MotorsSweep.
+  // ... and, at level 3 (class 4, 2026-11-11), every other purged entity that is no unit: script entities, shields,
+  // collision beams, recon blips. Each has left its list above (scriptEntities, shields, beams, others_), the
+  // handle and id tables, the grid and the intel sources; what attaches to an entity or targets one holds its
+  // handle. A blip leaves the recon lists first (IntelBlipFreed). Units stay: shells, blips and manipulators point
+  // at them.
+  const bool freeProps = FreeDeadLevel() >= 2, freeOthers = FreeDeadLevel() >= 3;
+  if (FreeDead() && !done.empty()) AnimatorsDropPurged(*this);  // (an animator on a purged entity lets go)
+  if (FreeDead())
+    for (Entity* e : done) {
+      const Entity::Kind kind = e->kind;
+      if (kind == Entity::Kind::Unit) continue;
+      if (kind == Entity::Kind::Prop ? !freeProps : kind != Entity::Kind::Projectile && !freeOthers) continue;
+      const uint32_t slot = e->ownedSlot;
+      if (slot < owned_.size() && owned_[slot].get() == e) {
+        IntelBlipFreed(*this, e);
+        owned_[slot].reset();
+        ++(kind == Entity::Kind::Projectile ? shellsFreed : kind == Entity::Kind::Prop ? propsFreed : entitiesFreed);
+      }
+    }
+  if (FreeDead()) {
+    // The task sweep every N drains (MOHO64_SWEEP_EVERY=N, default 10; 1: every beat, as before 2026-11-18). Its frees
+    // have no effect on the game: a swept task is reached by no holder and has no Lua object, and deleting it calls
+    // no script, gives back no id, changes no run list and draws nothing (~BuildTask: UnbindLua with nothing bound,
+    // its shared data structs, plain data). A task once unreached stays unreached (nothing reads a freed task: the
+    // dead trap's proofs), so the sweep N beats later frees the same tasks, later. In 50k the every-beat sweep was
+    // 66% of the destroy + sync stage (3.3 ms a beat: the walk of every unit's task tree and every task).
+    // MOHO64_SWEEP_CHECK=1: on each skipped drain the mark alone is made and the tasks a sweep would free are kept;
+    // the next sweep must free every one of them (else it stops, naming the task, its type and who reaches it).
+    static const uint32_t every = [] {
+      const char* v = getenv("MOHO64_SWEEP_EVERY");
+      const int n = v ? atoi(v) : 10;
+      return static_cast<uint32_t>(n >= 1 ? n : 1);
+    }();
+    static const bool check = getenv("MOHO64_SWEEP_CHECK") && strcmp(getenv("MOHO64_SWEEP_CHECK"), "0");
+    if (++sweepSkips_ >= every) {
+      sweepSkips_ = 0;
+      SweepTasks();
+    } else if (check && !tasks_.empty()) {
+      const uint32_t sweep = MarkReachedTasks();
+      for (BuildTask* t : tasks_)
+        if (Freeable(t, sweep)) sweepWaiting_.push_back(t);
+      std::sort(sweepWaiting_.begin(), sweepWaiting_.end());
+      sweepWaiting_.erase(std::unique(sweepWaiting_.begin(), sweepWaiting_.end()), sweepWaiting_.end());
+      sweepWaitingPeak = std::max(sweepWaitingPeak, sweepWaiting_.size());
+    }
+  }
+  if (freeProps) MotorsSweep(*this);
+}
+
+int Sim::FreeDeadLevel() {
+  static const int level = [] {
+    const char* keep = getenv("MOHO64_KEEP_DEAD");
+    if (keep && *keep && strcmp(keep, "0")) return 0;
+    // (level 3 is the default since 2026-11-11, batch 152; MOHO64_FREE_DEAD=1 or 2 asks for a lower level)
+    const char* more = getenv("MOHO64_FREE_DEAD");
+    const int n = more ? atoi(more) : 0;
+    return n >= 1 ? n : 3;
+  }();
+  return level;
+}
+
+void Sim::NoteOwned(ScriptObject* o) {
+  if (BuildTask* t = dynamic_cast<BuildTask*>(o)) {
+    t->ownedSlot = static_cast<uint32_t>(owned_.size() - 1);
+    tasks_.push_back(t);
+  }
+}
+
+// The second class of dead objects that is deleted during the game (FreeDead(); shells are the first,
+// above): tasks. The original deletes a task when it is popped off its unit's command thread; ours let go of it
+// in many places (the dispatcher, a guard's, a patrol's, a transport task's child, a build's reclaim) and kept the
+// object to the Sim's end: 214,331 dead tasks after an hour of a four-AI game (2026-11-10). Instead of a call at
+// every such place there is this one point, at the end of the beat's destroy drain, when no task code runs: a
+// task is alive while a holder reaches it. The holders are a registered unit's Unit::task and, from a task, what
+// TaskChildren gives (sub, the guard's child, the patrol's child, the transport task's child and work): every
+// member of the engine that holds a task. A task that went through Own, is reached by none and has no Lua object
+// (a script task's is unbound when it ends; one that still has it is left alone, so the Lua side never changes)
+// is deleted. The proof is the trap, MOHO64_DEAD_TRAP=1: a deleted task's pages are gone.
+uint32_t Sim::MarkReachedTasks() {
+  const uint32_t sweep = ++taskSweep_;
+  static thread_local std::vector<BuildTask*> stack;
+  stack.clear();
+  auto reach = [&](BuildTask* t) {
+    if (t && t->reachedSweep != sweep) {
+      t->reachedSweep = sweep;
+      stack.push_back(t);
+    }
+  };
+  for (Unit* u : units_) reach(u->task);
+  while (!stack.empty()) {
+    BuildTask* t = stack.back();
+    stack.pop_back();
+    BuildTask* kids[8];
+    const int n = TaskChildren(*t, kids);
+    for (int i = 0; i < n; ++i) reach(kids[i]);
+  }
+  return sweep;
+}
+bool Sim::Freeable(const BuildTask* t, uint32_t sweep) const {
+  return !(t->reachedSweep == sweep || t->HasLuaObject() || t->ownedSlot >= owned_.size() || owned_[t->ownedSlot].get() != t);
+}
+void Sim::SweepTasks() {
+  if (tasks_.empty()) {
+    sweepWaiting_.clear();
+    return;
+  }
+  const uint32_t sweep = MarkReachedTasks();
+  if (!sweepWaiting_.empty()) {  // (MOHO64_SWEEP_CHECK: every task a skipped drain's mark found freeable is freed now)
+    for (BuildTask* t : sweepWaiting_) {
+      if (Freeable(t, sweep)) continue;
+      const char* why = t->reachedSweep == sweep ? "reached again" : t->HasLuaObject() ? "has a Lua object again" : "lost its slot";
+      uint32_t holder = 0;
+      if (t->reachedSweep == sweep)
+        for (Unit* u : units_) {  // (who reaches it: the unit whose task tree holds it)
+          std::vector<BuildTask*> st;
+          if (u->task) st.push_back(u->task);
+          while (!st.empty() && !holder) {
+            BuildTask* x = st.back();
+            st.pop_back();
+            if (x == t) holder = u->id;
+            BuildTask* kids[8];
+            const int n = TaskChildren(*x, kids);
+            for (int i = 0; i < n; ++i) st.push_back(kids[i]);
+          }
+          if (holder) break;
+        }
+      Logf(LogLevel::Error, "moho64 MOHO64_SWEEP_CHECK: a task unreached at an earlier drain is not freeable at beat %u: %s (type %d, order %s, unit %u; reached from unit 0x%x)",
+           tick_, why, static_cast<int>(t->type), t->order.c_str(), t->unitId, holder);
+      fprintf(stderr, "moho64 MOHO64_SWEEP_CHECK: a task unreached at an earlier drain is not freeable at beat %u: %s (type %d, order %s; reached from unit 0x%x)\n",
+              tick_, why, static_cast<int>(t->type), t->order.c_str(), holder);
+      abort();
+    }
+    ++sweepChecks;
+    sweepCheckedTasks += sweepWaiting_.size();
+    sweepWaiting_.clear();
+  }
+  size_t keep = 0;
+  for (BuildTask* t : tasks_) {
+    if (!Freeable(t, sweep)) {
+      tasks_[keep++] = t;
+      continue;
+    }
+    owned_[t->ownedSlot].reset();
+    ++tasksFreed;
+  }
+  tasks_.resize(keep);
+}
+
+// MOHO64_DEBUG_OWNED=<n> (measuring only; audit of 2026-11-09, B6): every n beats and at the Sim's end, what the
+// owner list holds, by class: the objects, how many of them are dead (an entity no longer registered; any other
+// object: one that has lost its Lua object or never had one), and the bytes of the objects themselves where the
+// class's size is known here (0 otherwise; what an object holds on the heap is never counted). A line for each
+// class with a dead object or 500 objects, then the totals with the process's private memory and the Lua heap.
+void Sim::ReportOwned(const char* when) const {
+  struct Row {
+    size_t owned = 0, dead = 0, size = 0;
+  };
+  std::map<std::string, Row> rows;
+  size_t owned = 0, dead = 0, empty = 0, bytes = 0, deadBytes = 0;
+  for (const auto& o : owned_) {
+    const ScriptObject* p = o.get();
+    if (!p) {
+      ++empty;
+      continue;
+    }
+    const std::type_info& ti = typeid(*p);
+    Row& r = rows[ti.name()];
+    if (!r.owned)
+      r.size = ti == typeid(Unit) ? sizeof(Unit) : ti == typeid(Projectile) ? sizeof(Projectile) : ti == typeid(Prop) ? sizeof(Prop)
+             : ti == typeid(Entity) ? sizeof(Entity) : ti == typeid(UnitWeapon) ? sizeof(UnitWeapon)
+             : ti == typeid(BuildTask) ? sizeof(BuildTask) : ti == typeid(ShieldEntity) ? sizeof(ShieldEntity)
+             : ti == typeid(CollisionBeam) ? sizeof(CollisionBeam) : 0;
+    const Entity* e = dynamic_cast<const Entity*>(p);
+    const bool isDead = e ? FindEntity(e->handle) != e : !p->HasLuaObject();
+    ++r.owned;
+    ++owned;
+    bytes += r.size;
+    if (isDead) {
+      ++r.dead;
+      ++dead;
+      deadBytes += r.size;
+    }
+  }
+  for (const auto& [name, r] : rows)
+    if (r.dead || r.owned >= 500)
+      Logf(LogLevel::Info, "moho64 owned %s, beat %u: class %s: %zu owned, %zu dead, %zu bytes each (%zu KB, dead %zu KB)",
+           when, tick_, name.c_str(), r.owned, r.dead, r.size, r.owned * r.size >> 10, r.dead * r.size >> 10);
+  size_t heap = 0, threshold = 0;
+  lua_gpg_gcbytes(state_->L(), &heap, &threshold);
+  Logf(LogLevel::Info, "moho64 owned %s, beat %u: total %zu owned, %zu dead, %zu places emptied (%llu shells freed); known "
+       "object bytes %zu KB, of dead objects %zu KB; process private memory %.0f MB, lua heap %zu KB; units %zu, shells %zu, props %zu; "
+       "tasks freed %llu, props freed %llu, motors freed %llu, other entities freed %llu",
+       when, tick_, owned, dead, empty, static_cast<unsigned long long>(shellsFreed), bytes >> 10, deadBytes >> 10,
+       prof::CommittedMB(), heap >> 10, units_.size(), projectiles.size(), props.size(),
+       static_cast<unsigned long long>(tasksFreed), static_cast<unsigned long long>(propsFreed),
+       static_cast<unsigned long long>(motorsFreed), static_cast<unsigned long long>(entitiesFreed));
 }
 
 // One beat: the tick counter advances, then the script threads due at that tick run.
@@ -2104,44 +2451,248 @@ void Sim::RebuildUnitGrid() {
   } else {
     for (auto& c : grid_) c.clear();
   }
-  for (Unit* u : units_) {
-    if (u->destroyQueued) continue;
+  auto cellOf = [this](const Unit* u) {
     int cx = std::clamp(static_cast<int>(u->position.x) >> 4, 0, gridW_ - 1);
     int cz = std::clamp(static_cast<int>(u->position.z) >> 4, 0, gridH_ - 1);
-    grid_[static_cast<size_t>(cz) * gridW_ + cx].push_back(UnitGridEntry{u, u->army, 0});
+    return static_cast<uint32_t>(cz) * static_cast<uint32_t>(gridW_) + static_cast<uint32_t>(cx);
+  };
+  // (2026-11-20: with the worker pool, each unit's cell and army are read on the pool into gridCellOf_ / gridArmyOf_
+  // by its place in units_, and the lists are filled from them on this thread in units_ order: the same entries in the
+  // same order as the one loop's, which read every unit here (50k: 1.5 ms a beat, the navigators' first EnsureUnitGrid
+  // every beat). A turn reads its own unit only and writes its own two slots. Not from inside a pool task (a lazy
+  // rebuild there) and not for a few units: the one loop. MOHO64_UNITGRID_CHECK=1 makes the one loop's grid beside
+  // and compares every cell.)
+  static const bool parGrid = !(getenv("MOHO64_PAR_UNITGRID") && !strcmp(getenv("MOHO64_PAR_UNITGRID"), "0"));
+  const size_t n = units_.size();
+  if (parGrid && n >= 4096 && (workers_->Threads() > 1 || workers_->Check().mode != ParCheck::kOff) &&
+      !InParallelTask()) {
+    gridCellOf_.resize(n);
+    gridArmyOf_.resize(n);
+    workers_->ParallelFor("unit grid", n, 1024, [&](size_t b, size_t e, int) {
+      for (size_t i = b; i < e; ++i) {
+        const Unit* u = units_[i];
+        gridCellOf_[i] = u->destroyQueued ? ~0u : cellOf(u);
+        gridArmyOf_[i] = u->army;
+      }
+    });
+    for (size_t i = 0; i < n; ++i)
+      if (gridCellOf_[i] != ~0u) grid_[gridCellOf_[i]].push_back(UnitGridEntry{units_[i], gridArmyOf_[i], 0});
+  } else {
+    for (Unit* u : units_) {
+      if (u->destroyQueued) continue;
+      grid_[cellOf(u)].push_back(UnitGridEntry{u, u->army, 0});
+    }
   }
   for (auto& c : grid_)  // each entry's run of one army (UnitGridEntry::runEnd)
     for (size_t i = c.size(); i-- > 0;)
       c[i].runEnd = i + 1 < c.size() && c[i + 1].army == c[i].army ? c[i + 1].runEnd : static_cast<uint32_t>(i + 1);
   gridDirty_ = false;
+  static const bool check = getenv("MOHO64_UNITGRID_CHECK") && strcmp(getenv("MOHO64_UNITGRID_CHECK"), "0");
+  if (check) {  // (the one loop's grid, made beside, cell by cell, entry by entry)
+    std::vector<std::vector<UnitGridEntry>> ref(grid_.size());
+    for (Unit* u : units_) {
+      if (u->destroyQueued) continue;
+      int cx = std::clamp(static_cast<int>(u->position.x) >> 4, 0, gridW_ - 1);
+      int cz = std::clamp(static_cast<int>(u->position.z) >> 4, 0, gridH_ - 1);
+      ref[static_cast<size_t>(cz) * gridW_ + cx].push_back(UnitGridEntry{u, u->army, 0});
+    }
+    for (auto& c : ref)
+      for (size_t i = c.size(); i-- > 0;)
+        c[i].runEnd = i + 1 < c.size() && c[i + 1].army == c[i].army ? c[i + 1].runEnd : static_cast<uint32_t>(i + 1);
+    for (size_t k = 0; k < grid_.size(); ++k) {
+      bool same = ref[k].size() == grid_[k].size();
+      for (size_t i = 0; same && i < ref[k].size(); ++i)
+        same = ref[k][i].u == grid_[k][i].u && ref[k][i].army == grid_[k][i].army &&
+               ref[k][i].runEnd == grid_[k][i].runEnd;
+      if (!same) {
+        Logf(LogLevel::Error, "moho64 MOHO64_UNITGRID_CHECK: cell %zu differs from the one loop's at beat %u "
+             "(%zu / %zu)",
+             k, tick_, grid_[k].size(), ref[k].size());
+        fprintf(stderr, "moho64 MOHO64_UNITGRID_CHECK: cell %zu differs from the one loop's at beat %u\n", k, tick_);
+        abort();
+      }
+    }
+    ++unitGridChecks;
+  }
 }
 namespace combat {
 int Relation(const Army* a, const Army* b);  // (combat.cpp)
 }
 int Sim::ArmyRelation(const Army* a, const Army* b) { return combat::Relation(a, b); }
 
+// MOHO64_CMDORDER_CHECK=1 (a test switch; reads only): every order CommandOrder keeps and every list
+// CommandLinkedSince gives is compared with the full sort / the scan of every unit they replace; a difference stops
+// the program with the beat and the place.
+static bool CmdOrderCheck() {
+  static const bool on = getenv("MOHO64_CMDORDER_CHECK") && strcmp(getenv("MOHO64_CMDORDER_CHECK"), "0");
+  return on;
+}
+bool Sim::UnitListed(const Unit* u) const {
+  auto it = std::lower_bound(units_.begin(), units_.end(), u, [](const Unit* a, const Unit* b) { return a->id < b->id; });
+  return it != units_.end() && *it == u;
+}
+// The units ordered by cmdSeq (ascending; each cmdSeq is given once, so the order is the one order of the keys). It
+// is no longer sorted afresh whenever a unit was re-linked (in 50k, 0.6 of the beats, ~2.8 ms a sort of 50,000
+// units by a key read from each unit): every cmdSeq given since the order was made is above every cmdSeq it holds
+// (cmdSeqNext_ only grows), so the new order is the old one without the units that changed (re-linked: the place of
+// their old cmdSeq, found by binary search in cmdOrderSeq_; taken off the lists), followed by the units given a new
+// cmdSeq that are still in units_, in cmdSeq order. The same vector as the sort's, bit for bit
+// (MOHO64_CMDORDER_CHECK compares them).
 const std::vector<Unit*>& Sim::CommandOrder() {
   if (cmdOrderDirty_) {
-    cmdOrder_ = units_;
-    std::sort(cmdOrder_.begin(), cmdOrder_.end(), [](const Unit* a, const Unit* b) { return a->cmdSeq < b->cmdSeq; });
+    const size_t n = cmdOrder_.size();
+    if (!cmdOrderKept_ || cmdChanges_.size() > n / 2) {
+      cmdOrder_ = units_;
+      std::sort(cmdOrder_.begin(), cmdOrder_.end(), [](const Unit* a, const Unit* b) { return a->cmdSeq < b->cmdSeq; });
+      cmdOrderSeq_.resize(cmdOrder_.size());
+      for (size_t i = 0; i < cmdOrder_.size(); ++i) cmdOrderSeq_[i] = cmdOrder_[i]->cmdSeq;
+    } else {
+      for (const CmdChange& c : cmdChanges_) {
+        if (!c.oldSeq) continue;
+        auto it = std::lower_bound(cmdOrderSeq_.begin(), cmdOrderSeq_.end(), c.oldSeq);
+        if (it != cmdOrderSeq_.end() && *it == c.oldSeq) {
+          const size_t i = static_cast<size_t>(it - cmdOrderSeq_.begin());
+          if (cmdOrder_[i] == c.u) cmdOrder_[i] = nullptr;
+        }
+      }
+      size_t k = 0;
+      for (size_t i = 0; i < n; ++i)
+        if (cmdOrder_[i]) {
+          cmdOrder_[k] = cmdOrder_[i];
+          cmdOrderSeq_[k] = cmdOrderSeq_[i];
+          ++k;
+        }
+      cmdOrder_.resize(k);
+      cmdOrderSeq_.resize(k);
+      std::vector<Unit*> add;
+      add.reserve(cmdChanges_.size());
+      for (const CmdChange& c : cmdChanges_)
+        if (!c.removed) add.push_back(c.u);
+      std::sort(add.begin(), add.end(), [](const Unit* a, const Unit* b) { return a->cmdSeq < b->cmdSeq; });
+      add.erase(std::unique(add.begin(), add.end()), add.end());
+      for (Unit* u : add)
+        if (UnitListed(u)) {
+          cmdOrder_.push_back(u);
+          cmdOrderSeq_.push_back(u->cmdSeq);
+        }
+    }
+    cmdChanges_.clear();
+    cmdOrderKept_ = true;
     cmdOrderDirty_ = false;
+    if (CmdOrderCheck()) {
+      std::vector<Unit*> ref = units_;
+      std::sort(ref.begin(), ref.end(), [](const Unit* a, const Unit* b) { return a->cmdSeq < b->cmdSeq; });
+      if (ref != cmdOrder_) {
+        size_t i = 0;
+        while (i < ref.size() && i < cmdOrder_.size() && ref[i] == cmdOrder_[i]) ++i;
+        Logf(LogLevel::Error, "moho64 MOHO64_CMDORDER_CHECK: the kept command order differs from the sort at beat %u, place %zu (%zu / %zu units)",
+             tick_, i, cmdOrder_.size(), ref.size());
+        fprintf(stderr, "moho64 MOHO64_CMDORDER_CHECK: the kept command order differs from the sort at beat %u, place %zu\n", tick_, i);
+        abort();
+      }
+      ++cmdOrderChecks;
+    }
   }
   return cmdOrder_;
 }
+void Sim::CommandLinkedSince(size_t mark, uint64_t hi, std::vector<Unit*>* out) {
+  out->clear();
+  for (size_t i = mark; i < cmdLinked_.size(); ++i) out->push_back(cmdLinked_[i]);
+  std::sort(out->begin(), out->end(), [](const Unit* a, const Unit* b) { return a->cmdSeq < b->cmdSeq; });
+  out->erase(std::unique(out->begin(), out->end()), out->end());
+  out->erase(std::remove_if(out->begin(), out->end(), [this](const Unit* u) { return !UnitListed(u); }), out->end());
+  if (CmdOrderCheck()) {
+    std::vector<Unit*> ref;
+    for (Unit* u : units_)
+      if (u->cmdSeq > hi) ref.push_back(u);
+    std::sort(ref.begin(), ref.end(), [](const Unit* x, const Unit* y) { return x->cmdSeq < y->cmdSeq; });
+    if (ref != *out) {
+      Logf(LogLevel::Error, "moho64 MOHO64_CMDORDER_CHECK: the re-linked threads differ from the scan at beat %u (%zu / %zu)",
+           tick_, out->size(), ref.size());
+      fprintf(stderr, "moho64 MOHO64_CMDORDER_CHECK: the re-linked threads differ from the scan at beat %u\n", tick_);
+      abort();
+    }
+    ++cmdOrderChecks;
+  }
+}
+namespace {
+bool OrderKeepCheck() {
+  static const bool on = getenv("MOHO64_ORDERKEEP_CHECK") && strcmp(getenv("MOHO64_ORDERKEEP_CHECK"), "0");
+  return on;
+}
+// The motion, army-stage and dirty orders (2026-11-21). Each was made by copying units_ and sorting it whenever a unit
+// was made, taken off the lists or given a new key (in a real game nearly every beat: in the four-AI game B1 late,
+// the motion and army sorts were 0.4 % of a 16-thread beat's samples; the dirty order's, which the original's order
+// sorts after any health change, 1.4 % of a pro 6v6's beat in that order). Each key is unique and drawn from one
+// counter that only grows (motSeq and entSeq from entSeqNext_, dirtySeq from dirtySeqNext_: AddUnitToLists, the pass's
+// end's re-key, MarkDirty), and the army order's other part (the army in the id's top bits) is set once, at the
+// unit's making. So every key given since the order was last made is above every key it holds (`high`, the counter
+// then), and the sorted order is the old one without the units taken off the lists or given a new key, merged with
+// the units of units_ whose key is above `high`, sorted: keys unique, one sorted order of them, the same vector as the
+// sort's (MOHO64_ORDERKEEP_CHECK compares them). A unit taken off the lists is not read (it may be freed by then): it
+// is found in the list of those taken off since (RemoveUnitFromLists), by its pointer, before its key is read.
+template <class Key, class Less>
+void KeepOrder(std::vector<Unit*>& order, Sim::KeptOrder& k, const std::vector<Unit*>& units, uint64_t counter,
+               Key key, Less less, uint64_t* sorts) {
+  if (!k.kept || k.removed.size() > order.size() / 2) {
+    order = units;
+    std::sort(order.begin(), order.end(), less);
+    ++*sorts;
+  } else {
+    std::sort(k.removed.begin(), k.removed.end());
+    size_t n = 0;
+    for (size_t i = 0; i < order.size(); ++i) {
+      Unit* u = order[i];
+      if (std::binary_search(k.removed.begin(), k.removed.end(), u)) continue;  // (off the lists: not read)
+      if (key(u) != k.keys[i]) continue;  // (a new key since: it comes back with the units above `high`)
+      order[n++] = u;
+    }
+    order.resize(n);
+    static thread_local std::vector<Unit*> fresh, merged;
+    fresh.clear();
+    for (Unit* u : units)
+      if (key(u) > k.high) fresh.push_back(u);
+    std::sort(fresh.begin(), fresh.end(), less);
+    merged.resize(order.size() + fresh.size());
+    std::merge(order.begin(), order.end(), fresh.begin(), fresh.end(), merged.begin(), less);
+    order.swap(merged);
+  }
+  k.keys.resize(order.size());
+  for (size_t i = 0; i < order.size(); ++i) k.keys[i] = key(order[i]);
+  k.removed.clear();
+  k.high = counter;
+  k.kept = true;
+}
+}  // namespace
+void Sim::CheckKeptOrder(const char* what, const std::vector<Unit*>& order, bool (*less)(const Unit*, const Unit*)) {
+  std::vector<Unit*> ref = units_;
+  std::sort(ref.begin(), ref.end(), less);
+  if (ref != order) {
+    size_t i = 0;
+    while (i < ref.size() && i < order.size() && ref[i] == order[i]) ++i;
+    Logf(LogLevel::Error, "moho64 MOHO64_ORDERKEEP_CHECK: the kept %s order differs from the sort at beat %u, place %zu (%zu / %zu units)",
+         what, tick_, i, order.size(), ref.size());
+    fprintf(stderr, "moho64 MOHO64_ORDERKEEP_CHECK: the kept %s order differs from the sort at beat %u, place %zu\n", what, tick_, i);
+    abort();
+  }
+  ++orderKeepChecks;
+}
 const std::vector<Unit*>& Sim::MotionOrder() {
   if (motionOrderDirty_) {
-    motionOrder_ = units_;
-    std::sort(motionOrder_.begin(), motionOrder_.end(), [](const Unit* a, const Unit* b) { return a->motSeq < b->motSeq; });
+    auto less = [](const Unit* a, const Unit* b) { return a->motSeq < b->motSeq; };
+    KeepOrder(motionOrder_, motionKept_, units_, entSeqNext_, [](const Unit* u) { return u->motSeq; }, less, &orderKeepSorts);
     motionOrderDirty_ = false;
+    if (OrderKeepCheck()) CheckKeptOrder("motion", motionOrder_, less);
   }
   return motionOrder_;
 }
 const std::vector<Unit*>& Sim::DirtyOrder() {
   if (dirtyOrderDirty_) {
     MOHO_ZONE("advancecoords: dirty order sort");
-    dirtyOrder_ = units_;
-    std::sort(dirtyOrder_.begin(), dirtyOrder_.end(), [](const Unit* a, const Unit* b) { return a->dirtySeq < b->dirtySeq; });
+    auto less = [](const Unit* a, const Unit* b) { return a->dirtySeq < b->dirtySeq; };
+    KeepOrder(dirtyOrder_, dirtyKept_, units_, dirtySeqNext_, [](const Unit* u) { return u->dirtySeq; }, less, &orderKeepSorts);
     dirtyOrderDirty_ = false;
+    if (OrderKeepCheck()) CheckKeptOrder("dirty", dirtyOrder_, less);
   }
   return dirtyOrder_;
 }
@@ -2149,21 +2700,33 @@ void Sim::MarkDirty(Unit* u) {
   u->dirtySeq = ++dirtySeqNext_;
   dirtyOrderDirty_ = true;
 }
+void Sim::LinkThird(Entity* e, bool always) {
+  if (order == SimOrder::kParallel || !e || e->kind == Entity::Kind::Unit) return;
+  // (a shell, +0x1b8 set by Projectile::Projectile 0x69b50e, stays linked from its making on)
+  if (!always && e->thirdLinkSeq && (e->kind == Entity::Kind::Projectile || e->thirdLinkTick == tick_)) return;
+  e->thirdLinkSeq = ++thirdSeqNext_;
+  e->thirdLinkTick = tick_;
+}
 const std::vector<Unit*>& Sim::ArmyStageOrder() {
   if (armyOrderDirty_) {
-    armyOrder_ = units_;
-    // (an entity id holds its army above bit 20, so id order already goes army by army)
-    std::sort(armyOrder_.begin(), armyOrder_.end(), [](const Unit* a, const Unit* b) {
+    // (an entity id holds its army above bit 20, so id order already goes army by army; kept as MotionOrder is: the
+    // key that changes is entSeq, given once; a unit's id is set at its making)
+    auto less = [](const Unit* a, const Unit* b) {
       const uint32_t aa = a->id >> 20, ab = b->id >> 20;
       return aa != ab ? aa < ab : a->entSeq < b->entSeq;
-    });
+    };
+    KeepOrder(armyOrder_, armyKept_, units_, entSeqNext_, [](const Unit* u) { return u->entSeq; }, less, &orderKeepSorts);
     armyOrderDirty_ = false;
+    if (OrderKeepCheck()) CheckKeptOrder("army", armyOrder_, less);
   }
   return armyOrder_;
 }
 void Sim::ResumeCommandThread(Unit* u) {
+  u->formMoveAsleep = false;  // (a resumed thread is no longer suspended in a form-and-move task)
   if (u == resumeHeld) return;  // (re-linked already by its queue's clear event: see resumeHeld)
+  cmdChanges_.push_back({u->cmdSeq, u, false});
   u->cmdSeq = ++cmdSeqNext_;
+  cmdLinked_.push_back(u);
   cmdOrderDirty_ = true;
   // MOHO64_DEBUG_RESUME=<unit id> (or -2: every unit): a command thread re-linked at the end, and who did it
   static const long dbg = getenv("MOHO64_DEBUG_RESUME") ? atol(getenv("MOHO64_DEBUG_RESUME")) : -1;
@@ -2185,6 +2748,8 @@ void Sim::AddUnitToLists(Unit* u) {
   if (keepSnapshots) snapUnitsMade.push_back(u->handle);  // (the sync point's placement copy, sim/sim_snapshot.h)
   gridDirty_ = true;
   u->cmdSeq = ++cmdSeqNext_;
+  cmdChanges_.push_back({0, u, false});
+  cmdLinked_.push_back(u);
   cmdOrderDirty_ = true;
   u->entSeq = ++entSeqNext_;
   u->motSeq = u->entSeq;
@@ -2193,15 +2758,62 @@ void Sim::AddUnitToLists(Unit* u) {
   u->dirtySeq = ++dirtySeqNext_;
   dirtyOrderDirty_ = true;
   InsertById(units_, u);
+  u->inUnitLists = true;
+  if (u->parentId && !u->inAttached) AttachedAdd(u);
   if (u->army) InsertById(u->army->units, u);
+  if (entityPassOpen_) madeInEntityPass_.push_back(u);
+  if (order == SimOrder::kParallel) combatPending_.push_back(u);  // (the next combat data prefill)
+  combatPendingW_.push_back(u);  // (the next weapons stage's walk: combat.cpp WeaponsTickParallel)
+}
+// The listed units that hang on something (AttachedUnits, 2026-11-21): a unit is in attached_ exactly while it is
+// in units_ and its parentId is not 0. The three places that change either (AddUnitToLists, RemoveUnitFromLists,
+// SetParentId) keep it so; the order inside is not used (LoadedUnits sorts what it takes by id, units_'s order). A
+// removal finds the unit in the list (a few hundred at most) and writes no other unit: SetParentId runs in the entity
+// pass's A2 (AttachParentGone), under the write trap.
+void Sim::AttachedAdd(Unit* u) {
+  u->inAttached = true;
+  attached_.push_back(u);
+}
+void Sim::AttachedErase(Unit* u) {
+  attached_.erase(std::find(attached_.begin(), attached_.end(), u));
+  u->inAttached = false;
+}
+void Sim::SetParentId(Unit* u, uint32_t ref) {
+  const uint32_t old = u->parentId.v_;
+  u->parentId.v_ = ref;
+  if (!u->inUnitLists || !old == !ref) return;
+  if (ref) AttachedAdd(u);
+  else AttachedErase(u);
 }
 void Sim::RemoveUnitFromLists(Unit* u) {
+  if (order == SimOrder::kParallel && !combatPending_.empty()) {
+    auto it = std::find(combatPending_.begin(), combatPending_.end(), u);
+    if (it != combatPending_.end()) combatPending_.erase(it);
+  }
+  if (!combatPendingW_.empty()) {
+    auto it = std::find(combatPendingW_.begin(), combatPendingW_.end(), u);
+    if (it != combatPendingW_.end()) combatPendingW_.erase(it);
+  }
   gridDirty_ = true;
   dirtyOrderDirty_ = true;
+  cmdChanges_.push_back({u->cmdSeq, u, true});
   cmdOrderDirty_ = true;
   motionOrderDirty_ = true;
   armyOrderDirty_ = true;
+  // (the kept orders drop it at their next making without reading it; a list longer than the units makes the next one
+  // sort afresh instead, so that an order rarely asked for holds no long list)
+  for (KeptOrder* k : {&motionKept_, &armyKept_, &dirtyKept_}) {
+    if (!k->kept) continue;
+    if (k->removed.size() > units_.size()) {
+      k->kept = false;
+      k->removed.clear();
+    } else {
+      k->removed.push_back(u);
+    }
+  }
   EraseById(units_, u);
+  u->inUnitLists = false;
+  if (u->inAttached) AttachedErase(u);
   if (u->army) EraseById(u->army->units, u);
 }
 
@@ -2435,7 +3047,8 @@ void EvaluateStatTriggers(Sim& sim, Army& a) {
 
 bool Sim::OkayToMessWith(const Army* a) const {
   if (!a) return cheats;
-  if (a->outOfGame) return false;  // army+0x1c0, even with cheats
+  // army+0x1c0, even with cheats (ours with the game option: a cheat, as an army the source does not command)
+  if (a->outOfGame) return DefeatedArmyTakesOrders() && CheatsEnabled();
   if (commandSource != 0xff && std::find(a->sources.begin(), a->sources.end(), commandSource) != a->sources.end())
     return true;
   return CheatsEnabled();  // 0x747355 (also feeds the beat checksum in the original)
@@ -2762,7 +3375,18 @@ void Sim::PausedBeat() {
   UpdateIdPools();
   SyncStep(collectSync);
   frozen = endGame;  // Sync copies sim+0x8dc to sim+0x8dd
+  if (collectPropsSeen) PropsSeenBeat();  // (view-side, reads only: the wrecks' seen sets, sim/sim_view.h PropsSeen)
   if (keepSnapshots) snapshots_->Update(*this);  // (sim/sim_snapshot.h: the sync point's copies, reads only)
+}
+
+// MOHO64_CRASH_TEST_AT=<beat>: the crash report's own test (core/crash.h): from that beat the first Lua function
+// the sim's state calls with at least two Lua frames under it faults on purpose (a call hook), so the report shows a
+// stage, an entity, its callback and Lua frames with their lines. Nothing else reads it.
+static void CrashTestHook(lua_State* L, lua_Debug*) {
+  lua_Debug below;
+  if (!lua_getstack(L, 2, &below)) return;
+  volatile uintptr_t nowhere = 16;
+  *reinterpret_cast<volatile int*>(nowhere) = 1;
 }
 
 void Sim::Tick() {
@@ -2805,6 +3429,14 @@ void Sim::Tick() {
   beatStarted_ = true;
   ++tick_;
   g_crashTick = tick_;  // (named by a crash's log line, core/crash.h)
+  g_crashPlace.luaMain = L();  // (and its Lua frames: the thread that runs the beats, core/crash.h)
+  {
+    static const long crashAt = getenv("MOHO64_CRASH_TEST_AT") ? std::atol(getenv("MOHO64_CRASH_TEST_AT")) : -1;
+    if (crashAt >= 0 && tick_ == static_cast<uint32_t>(crashAt)) {
+      Logf(LogLevel::Info, "moho64: MOHO64_CRASH_TEST_AT: faulting on purpose in the first Lua call of beat %u", tick_);
+      lua_sethook(L(), CrashTestHook, LUA_MASKCALL, 0);
+    }
+  }
   if (!phaseTimer) {
     phaseTimer = std::make_shared<PhaseTimer>();
     phaseTimer->parallel = workers_->Stats();  // (shared: the timer reports when it goes, after the pool)
@@ -2897,6 +3529,7 @@ void Sim::Tick() {
   }
   MOHO_LAP(lap, "navigators+paths");
   LandNavStageEnd(*this);  // the path queues' work and what it delivered
+  AirFormationFollowDeferred(*this);  // (the air followers of leaders whose army's path queue ran before theirs)
   phases.Lap(PhaseTimer::kNavigators);
   MOHO_LAP(lap, "weapons");
   threads_->WakeSignalled();
@@ -2912,6 +3545,9 @@ void Sim::Tick() {
   phases.Lap(PhaseTimer::kThreads);
   MOHO_LAP(lap, "entitypass");
   std::vector<Unit*> motionOrder = MotionOrder();  // (a copy: a unit sent to the pass's end is appended to it)
+  combatCutoff_ = entSeqNext_;  // (every unit of that order has entSeq <= this; one made from here on is not in it)
+  entityPassOpen_ = true;  // (the units made from here on take their first turn at the pass's end: see the shells)
+  madeInEntityPass_.clear();
   coordsPending = true;
   // MOHO64_PAR_MOTION: the units' contact searches of this pass made ahead on the worker pool, each taken at its
   // unit's turn only if nothing it read has changed by then (core/speculate.h)
@@ -2947,10 +3583,36 @@ void Sim::Tick() {
   // after it): its OnImpact's four Random draws come between the drones' circling draws in the original; ours drew
   // them after both drones, and the second drone circled the other way.
   size_t entityProjAt = 0;
-  auto projectilesBefore = [&](uint32_t handle) {
-    while (entityProjAt < projectiles.size() && projectiles[entityProjAt]->handle < handle)
-      ProjectileStep(*this, projectiles[entityProjAt++]);
+  size_t plainTurnAt = 0;
+  std::vector<Entity*>& plainTurns = plainTurnScratch_;
+  auto plainBefore = [&](uint32_t handle) {  // (the plain entities' turns: below)
+    while (plainTurnAt < plainTurns.size() && plainTurns[plainTurnAt]->handle < handle)
+      LinkThird(plainTurns[plainTurnAt++], false);
   };
+  auto projectilesBefore = [&](uint32_t handle) {
+    while (entityProjAt < projectiles.size() && projectiles[entityProjAt]->handle < handle) {
+      plainBefore(projectiles[entityProjAt]->handle);
+      ProjectileStep(*this, projectiles[entityProjAt++]);
+    }
+    plainBefore(handle);
+  };
+  // A plain entity attached to something (a shield, FAF's torpedo-decoy sphere) has its turn in the same pass, by
+  // creation handle: Entity::TaskTick 0x679c40 (task +0x34, stage sim+0x930, linked by Entity::StandardInit
+  // 0x678466..0x678477) takes its attached transform (CalculateAttachedTransform 0x67a020) into SetPendingTransform
+  // 0x678e90 (0x679ca7), which links it on the dirty-entity list sim+0xa5c if it is not (0x678ed9). It is not: the
+  // last sync took it off (Entity::Sync 0x67a104..0x67a12a unlinks an entity whose +0x1b8 is 0; only a shell's and a
+  // blip's are 1). So its AdvanceCoords comes after everything linked earlier in the beat, a sphere made this beat
+  // included (GridAdvanceCoords). Ours moves these entities after the pass (below); only their link takes its place
+  // here. Seen (oracle watch PE5, FAF 3840 pro replay 4v4_5 eonnacia): at 9986 the decoy shell 268435514 is launched
+  // and its DepthCharge sphere made (linked) before the turn of the older decoy 268435468's sphere (handle 41364), so
+  // 468's sphere, moved into new cells that beat, is re-registered after 514's and heads the cells they share; the
+  // torpedo 273678588 asks 468's sphere first at 9996, 514's last, keeps 514 as its target and strikes it at 10003
+  // (its impact's Lua Random). Ours re-registered by handle (514's last, in front), the torpedo was turned to 468.
+  plainTurns.clear();
+  if (order != SimOrder::kParallel)
+    for (uint32_t r : attachedEntities)
+      if (Entity* e = FindEntity(r); e && !e->destroyQueued && e->attachParent) plainTurns.push_back(e);
+  std::sort(plainTurns.begin(), plainTurns.end(), [](const Entity* a, const Entity* b) { return a->handle < b->handle; });
   static const size_t prefetchAhead = getenv("MOHO64_PREFETCH") ? static_cast<size_t>(std::max(0, atoi(getenv("MOHO64_PREFETCH")))) : 2;
   // A unit's turn (Unit::MotionTick 0x6a9010) in three parts, one code path for both orders: its motion
   // (turnMotion: the scroller, the attach, the held shape, fuel, the info cache, the motion itself), its pose and aim
@@ -3062,7 +3724,7 @@ void Sim::Tick() {
       if (dbgAtt >= 0 && static_cast<long>(u->id) == dbgAtt)
         Logf(LogLevel::Info, "attached %u unit %u (made %llu%s) parent ref %u: %s%s, full %d, layer %s, dead %d, pos %.9g %.9g %.9g",
              tick_, u->id, static_cast<unsigned long long>(u->entSeq), u->destroyQueued ? ", destroy queued" : "",
-             u->parentId, !u->parentId ? "none" : attachParent ? "there" : "gone",
+             static_cast<uint32_t>(u->parentId), !u->parentId ? "none" : attachParent ? "there" : "gone",
              attachParent && attachParent->destroyQueued ? " (destroy queued)" : "", u->attachFull ? 1 : 0,
              u->layer.c_str(), u->dead ? 1 : 0, u->position.x, u->position.y, u->position.z);
     }
@@ -3071,9 +3733,14 @@ void Sim::Tick() {
       // (a parent shell whose own step of this pass queued its Destroy still holds the child in this beat: the
       // shells step between the units now, and a sinking wreck took the shell's last place when every shell
       // stepped after every unit, as the gate's sinking wrecks show)
-      const bool queuedInStep = p && p->kind == Entity::Kind::Projectile &&
-                                static_cast<const Projectile*>(p)->queuedInStepTick == tick_;
-      if (p && (!p->destroyQueued || queuedInStep)) {  // the child takes the bone's transform (Entity attach)
+      // ... and so does a shell that a SCRIPT destroyed earlier in the beat: Entity::TaskTick 0x679c40 places a child
+      // by its parent while the weak pointer entity+0x18c holds an object that has had its turn (0x679c56..0x679ca7,
+      // CalculateAttachedTransform 0x67a020), with no test of the parent's Destroy() flag (+0x1b9), and the shell
+      // still takes its step in that beat (ProjectilesTick). Seen (weapons range, scene cybnav, cell 4, 186): the
+      // HARMS xrb2309 rides its sinker shell down; its script destroys the shell after 35 beats and the original's
+      // unit sinks one beat more (y 12.9062481 at 187), ours stopped at 13.1649981.
+      const bool shell = p && p->kind == Entity::Kind::Projectile;
+      if (p && (!p->destroyQueued || shell)) {  // the child takes the bone's transform (Entity attach)
         Vec3 bp;
         Quat bq;
         BoneWorld(p, u->parentBone, &bp, &bq);
@@ -3222,7 +3889,14 @@ void Sim::Tick() {
     for (size_t i = 0; i < motionOrder.size(); ++i) {
       Unit* u = motionOrder[i];
       prefetchFor(i);
-      beamsBefore(u->handle);
+      // (the run list's place: a unit sent to the list's end (orderHandle, see turnMotion) comes after every beam made
+      // before that, as it does after the shells. Ours compared the beams with the unit's creation handle. Seen
+      // (oracle probe P21, FAF 3840 pro replay setons_1): the HiroCannon beams of army 4's 0x40014f (handles 67296..)
+      // are older than the place the hovers 0x600045, 0x6000b9 (orderHandle 67347) and 0x6000bf (67402) were sent to,
+      // and younger than 0x3000f5 (67248); at 13555 a beam hits army 3's 0x3000af, whose OnHealthChanged draws two Lua
+      // Randoms between 0x3000f5's and 0x600045's wobble pairs in the original; ours ran the beams after 0x6000bf, and
+      // the three hovers' wobble took the next pairs.)
+      beamsBefore(u->orderHandle ? u->orderHandle : u->handle);
       projectilesBefore(u->orderHandle ? u->orderHandle : u->handle);
       wtrap::Turn trapTurn(u);  // (MOHO64_PAR_WRITETRAP: the unit's own pages writable for its turn)
       Quat prevOri;
@@ -3246,9 +3920,23 @@ void Sim::Tick() {
     beamsBefore(0xffffffffu);
     projectilesBefore(0xffffffffu);
     BeatStartSnapshot(*this, motionOrder);
-    // (a weapon slaved to the hull reads its unit's combat data in phase A, on a worker: a unit whose script gave it a target
-    // before its first weapons stage, the Energy Being on its first beat, would be the first to read it, from Lua)
-    PrefetchCombatData(motionOrder);
+    // (what the turns read of a unit's blueprint through Lua, made here, at every thread count alike: a unit made since
+    // the weapons stage has had no first read yet, and a turn on the pool may not make it). Only the units made since the
+    // last prefill can lack it (combatPending_), and of them the ones in this pass's order, read in that order (by
+    // motSeq, the order's key, unchanged since it was taken): the same first reads, in the same order, as a walk of
+    // every unit of the pass (2026-11-13). Units removed from the lists left the pending list with them; nothing
+    // leaves the lists between the order's copy and here (ProcessDestroyQueue runs at the beat's end).
+    {
+      std::vector<Unit*> fill;
+      size_t keep = 0;
+      for (Unit* u : combatPending_) {
+        if (u->entSeq <= combatCutoff_) fill.push_back(u);
+        else combatPending_[keep++] = u;  // (made after the order was taken: the next pass's)
+      }
+      combatPending_.resize(keep);
+      std::sort(fill.begin(), fill.end(), [](const Unit* a, const Unit* b) { return a->motSeq < b->motSeq; });
+      MakeCombatData(fill);
+    }
     std::vector<Quat> prevOris(motionOrder.size());
     std::vector<uint8_t> hows(motionOrder.size(), static_cast<uint8_t>(kTurnReordered));
     std::vector<uint32_t> a1, a2;  // (indices into motionOrder)
@@ -3334,9 +4022,97 @@ void Sim::Tick() {
     runPhase("entity pass C", all, PhaseOnPool("C2"), [&](size_t i) {
       if (hows[i] == kTurnMoved) turnPose(motionOrder[i], prevOris[i]);
     });
-    runPhase("entity pass D", all, false, [&](size_t i) {
-      if (hows[i] != kTurnReordered) turnEconomy(motionOrder[i], hows[i]);
-    });
+    // D (2026-11-13: on the worker pool). A turn of D is turnEconomy's own part, the unit's economy step
+    // (UnitEconomyTick): it writes its own unit, its requests and economy events (the write trap), its script calls
+    // and silo step are deferred (phase B), its addition to the army is kept on the unit and its note goes to the
+    // worker's own list (NoteEconAdder). turnEconomy's two shared writes come after every turn, on the sim's thread, in
+    // the turns' order, before the commit, as each turn made them at its end before: a pod's assist order (an engine
+    // command id) and a factory's queue check (its initial rally: a command id). No economy step reads what they write
+    // (a unit's commands, the command ids) nor they what a later unit's economy step writes (that unit), so the result
+    // is the one of the turns one after another; their deferred calls take the turn's key after its own (seq 2^31 on).
+    {
+      const bool dPool = onPool && PhaseOnPool("D");
+      if (wtrap::On()) trapPhase.emplace(tick_, "entity pass D");
+      deferring_ = true;
+      auto econTurn = [&](uint32_t i) {
+        if (hows[i] != kTurnReordered) UnitEconomyTick(*this, motionOrder[i]);
+      };
+      if (dPool) {
+        const size_t nw = static_cast<size_t>(workers().Threads());
+        if (econAddersW_.size() < nw) econAddersW_.resize(nw);
+        const bool econCheck = EconSumCheck();
+        if (econCheck && econAddersCheckW_.size() < nw) econAddersCheckW_.resize(nw);
+        econAddSlot_.assign(all.size(), std::pair<uint64_t, Unit*>{0, nullptr});
+        workers().ParallelFor("entity pass D", all.size(), checked ? 1 : 16, [&](size_t b, size_t e, int w) {
+          DeferSink& sink = deferSinks_[static_cast<size_t>(w)];
+          tl_deferSink = &sink;
+          tl_econAdders = &econAddersW_[static_cast<size_t>(w)];
+          tl_econCheck = econCheck ? &econAddersCheckW_[static_cast<size_t>(w)] : nullptr;
+          for (size_t k = b; k < e; ++k) {
+            const uint32_t i = all[k];
+            wtrap::Turn trapTurn(motionOrder[i]);
+            sink.key = i;
+            sink.seq = 0;
+            tl_econSlot = &econAddSlot_[k];
+            econTurn(i);
+          }
+          tl_deferSink = nullptr;
+          tl_econAdders = nullptr;
+          tl_econSlot = nullptr;
+          tl_econCheck = nullptr;
+        });
+        MergeDeferSinks();
+        // (2026-11-20: the turns' notes in the turns' order, then what a turn noted beyond its first. Before, the
+        // worker lists one after another: out of order at more than one thread, so the sum sorted ~50,000 pairs every
+        // beat in 50k, 0.7 ms)
+        const size_t from = econAdders_.size();
+        for (const std::pair<uint64_t, Unit*>& s : econAddSlot_)
+          if (s.second) econAdders_.push_back(s);
+        for (std::vector<std::pair<uint64_t, Unit*>>& v : econAddersW_) {
+          econAdders_.insert(econAdders_.end(), v.begin(), v.end());
+          v.clear();
+        }
+        if (econCheck) {  // (the same notes as the worker lists of every note, the old way's join)
+          std::vector<std::pair<uint64_t, Unit*>> got(econAdders_.begin() + static_cast<std::ptrdiff_t>(from),
+                                                      econAdders_.end());
+          std::vector<std::pair<uint64_t, Unit*>> ref;
+          for (std::vector<std::pair<uint64_t, Unit*>>& v : econAddersCheckW_) {
+            ref.insert(ref.end(), v.begin(), v.end());
+            v.clear();
+          }
+          std::sort(got.begin(), got.end());
+          std::sort(ref.begin(), ref.end());
+          if (got != ref) {
+            Logf(LogLevel::Error, "moho64 MOHO64_ECONSUM_CHECK: phase D's adders differ from the worker lists' "
+                 "at beat %u "
+                 "(%zu / %zu)", tick_, got.size(), ref.size());
+            fprintf(stderr, "moho64 MOHO64_ECONSUM_CHECK: phase D's adders differ at beat %u\n", tick_);
+            abort();
+          }
+          ++econSumChecks;
+        }
+      } else {
+        for (size_t k = 0; k < all.size(); ++k) {
+          const uint32_t i = all[k];
+          wtrap::Turn trapTurn(motionOrder[i]);
+          DeferTurn(i);
+          econTurn(i);
+        }
+      }
+      trapPhase.reset();
+      for (size_t k = 0; k < all.size(); ++k) {  // (turnEconomy's end: the shared writes, in the turns' order)
+        const uint32_t i = all[k];
+        if (hows[i] == kTurnReordered || hows[i] == kTurnCargo) continue;
+        deferKey_ = i;
+        deferSeq_ = 0x80000000u;
+        Unit* u = motionOrder[i];
+        if (u->isPod && u->commands.empty() && !u->dead) IssuePodAssist(*this, u);
+        if (u->destroyQueued) continue;
+        if (u->isFactoryBuilder) ValidateFactoryCommandQueue(*this, u);
+      }
+      deferring_ = false;
+      RunDeferredScriptCalls();
+    }
     // (the units' additions to their armies, unit by unit in creation order, after the phase's commit: step 4.5)
     SumUnitEconomy();
   }
@@ -3410,7 +4186,45 @@ void Sim::Tick() {
   {
     std::optional<wtrap::Phase> trapShells;  // (MOHO64_PAR_WRITETRAP: the shells' steps after the pass)
     if (wtrap::On()) trapShells.emplace(tick_, "shells");
-    ProjectilesTick(*this);
+    // A unit made while the entity stage runs (a shell's OnImpact, CreateUnitHPR from a death) gets its entity task
+    // thread in stage sim+0x930 (Entity::StandardInit 0x678466..0x678477), linked at the run list's end, and the stage
+    // runs its run list until it is empty (CTaskStage 0x409ac0: 0x409af8 takes the head, 0x409b2b runs it, 0x409b78
+    // ends only on an empty list): the unit takes its first turn in that same pass, after everything made before it,
+    // shells included. Ours took it a beat later. Seen: m_sernav1 (weapons range) 1445, a BlackOps SeraDreadCannon01
+    // shell's OnImpact makes the energy being BSL0404 (SeraDreadCannon01_script.lua 33); the original's recording has
+    // it hovering in that beat (ms 0.1, y 18, moved 0.009) with its two wobble draws (CalcMoveHover 0x6c2d07 /
+    // 0x6c2d5c) right after the shell's Lua Random; ours stood it still until 1446 and the streams parted there.
+    size_t madeAt = 0;
+    auto unitsMadeBefore = [&](uint32_t handle) {
+      while (madeAt < madeInEntityPass_.size() && madeInEntityPass_[madeAt]->handle < handle) {
+        Unit* u = madeInEntityPass_[madeAt++];
+        if (u->lastPosTick == tick_) continue;  // (had its turn: a unit of the pass sent to its end)
+        motionOrder.push_back(u);
+        Quat prevOri;
+        int how = turnMotion(motionOrder.size() - 1, &prevOri);
+        if (how == kTurnReordered) how = turnMotion(motionOrder.size() - 1, &prevOri);  // (its turn at the new end)
+        if (how == kTurnReordered) continue;
+        if (how == kTurnMoved) {
+          if (order == SimOrder::kParallel && !u->aimControllers.empty()) AimTargetsAhead(*this, u);
+          turnPose(u, prevOri);
+        }
+        turnEconomy(u, how);
+      }
+    };
+    // (ProjectilesTick, with the units made in the pass; a shell such a unit makes in its turn steps after it)
+    for (size_t i = 0;;) {
+      if (i < projectiles.size()) {
+        unitsMadeBefore(projectiles[i]->handle);
+        plainBefore(projectiles[i]->handle);
+        ProjectileStep(*this, projectiles[i++]);
+        continue;
+      }
+      plainBefore(0xffffffffu);
+      unitsMadeBefore(0xffffffffu);
+      if (i == projectiles.size()) break;
+    }
+    entityPassOpen_ = false;
+    if (order == SimOrder::kParallel) SumUnitEconomy();  // (their additions, as after phase D)
   }
   // A unit that hangs on a shell (a wreck on FAF's sinker) takes the shell's layer (0x6ba1ad), and it does so
   // after the shell's step of this beat: a unit attached to a parent that has not had its turn takes its own turn
@@ -3428,6 +4242,12 @@ void Sim::Tick() {
       // in its naval factory at 12614, is taken by FAF's sinker (made 0.07 above the water, so in Air) and stays in
       // Water in the original; ours put it in Air until the sinker went under at 12632.
       if (u->destroyQueued || !u->parentId || u->beingBuilt) continue;
+      // ... and a unit of MotionType None has no motion at all: Unit::Unit makes a CUnitMotion only for bp+0x290 in
+      // 1..8 (0x6a5d9f..0x6a5dab), so nothing copies the shell's layer to it. Seen (weapons range, scene cybnav, cell
+      // 4): the HARMS xrb2309 (a structure, BuildOnLayerCaps Sub only) hangs itself on a sinker shell made at the
+      // water's surface and rides it down; the original's stays in Sub from its creation on, ours went to Water in
+      // its first beat, and its one weapon (FireTargetLayerCapsTable: the row Sub only) never fired.
+      if (!u->motion.bp || !u->motion.bp->mobile()) continue;
       const Entity* p = FindEntity(u->parentId);
       if (!p || p->destroyQueued || p->kind != Entity::Kind::Projectile) continue;
       const char* pl = p->position.y > map_->waterElevation ? "Air" : "Water";
@@ -3439,7 +4259,9 @@ void Sim::Tick() {
   phases.Lap(PhaseTimer::kRecon);
   MOHO_LAP(lap, "formations");  // (the effects, then the formation DB: PhaseTimer's "formations")
   EffectsTick(*this);  // step 11: the effect manager (sim+0x8c0 vt+0x34, 0x74a1ab), before the formation DB
-  {
+  if (order == SimOrder::kParallel) {
+    FormationsTickParallel(*this);  // (the block below with the formations' updates on the pool: formation.cpp)
+  } else {
     // Step 11 (the formation DB) runs before step 13 (Entity::AdvanceCoords): motion only wrote each entity's
     // PENDING transform, so the formation update still sees every unit where it stood before this beat's
     // motion (the oracle recorder: the original's slot point at tick t = ours at t-1 with post-motion positions).
@@ -3521,6 +4343,10 @@ void Sim::Tick() {
   SyncStep(collectSync);
   singleStep = false;  // step 14 (sim+0x8e4 = 0)
   frozen = endGame;    // Sync copies sim+0x8dc to sim+0x8dd
+  if (collectPropsSeen) {  // (view-side, reads only: the wrecks' seen sets, sim/sim_view.h PropsSeen)
+    MOHO_ZONE("props seen");
+    PropsSeenBeat();
+  }
   if (keepSnapshots) {  // (sim/sim_snapshot.h: the sync point's copies, reads only)
     MOHO_ZONE("sync snapshots");
     snapshots_->Update(*this);
@@ -3567,6 +4393,8 @@ void Sim::Tick() {
   phases.EndTick(tick_);
   if (orderLatency) orderLatency->Beat(*this);  // (MOHO64_PROFILE only: made by ProfileTrackOrder)
   phases.Report(tick_);
+  static const int ownedEvery = getenv("MOHO64_DEBUG_OWNED") ? std::max(1, atoi(getenv("MOHO64_DEBUG_OWNED"))) : 0;
+  if (ownedEvery && tick_ % static_cast<uint32_t>(ownedEvery) == 0) ReportOwned("now");  // (measuring only)
   static const bool stats = getenv("MOHO64_STATS") != nullptr;
   if (stats && tick_ % 600 == 0) {  // a quick health line per game minute
     int n = 0, air = 0, flying = 0, dead = 0;

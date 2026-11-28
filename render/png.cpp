@@ -1,7 +1,11 @@
 #include "png.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
+
+#include <zlib.h>
 
 namespace render {
 namespace {
@@ -86,6 +90,124 @@ bool WritePng(const std::string& path, const uint8_t* rgba, int width, int heigh
   if (!f) return false;
   bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
   return fclose(f) == 0 && ok;
+}
+
+namespace {
+
+// A PNG's picture as its rows' own bytes (not interlaced; `depth` bits a value, colour type `kind`, `bytes` a pixel):
+// `raw` width * height * bytes, the top row first. False and why for anything else.
+bool ReadPngRows(const std::string& file, int depth, int kind, size_t bytes, const char* what, int* width, int* height, std::vector<uint8_t>* raw,
+                 std::string* why) {
+  static const uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(file.data());
+  const size_t size = file.size();
+  auto word = [&](size_t at) { return static_cast<uint32_t>(p[at]) << 24 | static_cast<uint32_t>(p[at + 1]) << 16 | static_cast<uint32_t>(p[at + 2]) << 8 | p[at + 3]; };
+  if (size < 8 + 25 || std::memcmp(p, kSignature, 8) != 0) {
+    *why = "not a PNG";
+    return false;
+  }
+  uint32_t w = 0, h = 0;
+  std::vector<uint8_t> packed;
+  bool head = false, end = false;
+  for (size_t at = 8; at + 12 <= size && !end;) {
+    const uint32_t length = word(at);
+    if (length > size - at - 12) {
+      *why = "a PNG chunk longer than the file";
+      return false;
+    }
+    const uint8_t* name = p + at + 4;
+    const uint8_t* body = p + at + 8;
+    if (!std::memcmp(name, "IHDR", 4)) {
+      if (length != 13) {
+        *why = "a PNG header of the wrong length";
+        return false;
+      }
+      w = word(at + 8);
+      h = word(at + 12);
+      // the bit depth and colour type asked for, compression 0, filter 0, not interlaced
+      if (body[8] != depth || body[9] != kind || body[10] != 0 || body[11] != 0 || body[12] != 0) {
+        *why = std::string("not ") + what + " PNG without interlace";
+        return false;
+      }
+      if (!w || !h || w > 16384 || h > 16384) {
+        *why = "a PNG of no size, or more than 16384 across or down";
+        return false;
+      }
+      head = true;
+    } else if (!std::memcmp(name, "IDAT", 4)) {
+      packed.insert(packed.end(), body, body + length);
+    } else if (!std::memcmp(name, "IEND", 4)) {
+      end = true;
+    }
+    at += 12 + static_cast<size_t>(length);
+  }
+  if (!head || packed.empty()) {
+    *why = "a PNG without a header or without a picture";
+    return false;
+  }
+  const size_t row = static_cast<size_t>(w) * bytes, all = (row + 1) * h;
+  std::vector<uint8_t> filtered(all);
+  z_stream z = {};  // (inflate itself: the tree's zlib is without its one-call helper)
+  z.next_in = packed.data();
+  z.avail_in = static_cast<uInt>(packed.size());
+  z.next_out = filtered.data();
+  z.avail_out = static_cast<uInt>(all);
+  bool unpacked = inflateInit(&z) == Z_OK;
+  if (unpacked) {
+    unpacked = inflate(&z, Z_FINISH) == Z_STREAM_END && z.total_out == all;
+    inflateEnd(&z);
+  }
+  if (!unpacked) {
+    *why = "a PNG whose picture cannot be unpacked";
+    return false;
+  }
+  // each row: its filter, then its bytes as differences from the value to the left (a pixel back), the row above, or both
+  std::vector<uint8_t> above(row, 0);
+  raw->resize(row * h);
+  for (uint32_t y = 0; y < h; ++y) {
+    uint8_t* line = filtered.data() + (row + 1) * y;
+    const uint8_t filter = line[0];
+    uint8_t* d = line + 1;
+    if (filter > 4) {
+      *why = "a PNG row with an unknown filter";
+      return false;
+    }
+    for (size_t i = 0; i < row; ++i) {
+      const int a = i >= bytes ? d[i - bytes] : 0, b = above[i], c = i >= bytes ? above[i - bytes] : 0;
+      int add = 0;
+      if (filter == 1) add = a;
+      else if (filter == 2) add = b;
+      else if (filter == 3) add = (a + b) / 2;
+      else if (filter == 4) {
+        const int e = a + b - c, ea = std::abs(e - a), eb = std::abs(e - b), ec = std::abs(e - c);
+        add = ea <= eb && ea <= ec ? a : eb <= ec ? b : c;
+      }
+      d[i] = static_cast<uint8_t>(d[i] + add);
+    }
+    std::memcpy(above.data(), d, row);
+    std::memcpy(raw->data() + row * y, d, row);
+  }
+  *width = static_cast<int>(w);
+  *height = static_cast<int>(h);
+  return true;
+}
+
+}  // namespace
+
+bool ReadPngGrey16(const std::string& file, int* width, int* height, std::vector<uint16_t>* out, std::string* why) {
+  std::vector<uint8_t> raw;
+  if (!ReadPngRows(file, 16, 0, 2, "a 16-bit grey", width, height, &raw, why)) return false;
+  out->resize(raw.size() / 2);
+  for (size_t i = 0; i < out->size(); ++i) (*out)[i] = static_cast<uint16_t>(raw[2 * i] << 8 | raw[2 * i + 1]);
+  return true;
+}
+
+bool ReadPng8(const std::string& file, int channels, int* width, int* height, std::vector<uint8_t>* out, std::string* why) {
+  if (channels == 4) return ReadPngRows(file, 8, 6, 4, "an 8-bit RGBA", width, height, out, why);
+  if (channels == 3) return ReadPngRows(file, 8, 2, 3, "an 8-bit RGB", width, height, out, why);
+  if (channels == 1) return ReadPngRows(file, 8, 0, 1, "an 8-bit grey", width, height, out, why);
+  *why = "a PNG of 1, 3 or 4 channels is read";
+  return false;
 }
 
 }  // namespace render

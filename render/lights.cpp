@@ -1,14 +1,19 @@
 #include "lights.h"
+#include "marks.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>  // [lightshade]
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "core/vfs.h"
 #include "dds.h"
+#include "scmap.h"  // [lightshade] (the map's heights)
 #include "volfx_log.h"  // (MOHO64_DEBUG_VOLFX)
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -21,6 +26,17 @@ namespace {
 constexpr int kMaxCellsAcross = 256;  // the grid is at most this many squares each way
 constexpr float kSmallestCell = 3;    // world units (about a unit's lamp's reach)
 constexpr int kMostInSquare = 48;     // the lights a pixel looks at, at most (lighting.h, and the shaders reading the grid)
+// [lightshade] A ground table's squares each way by its light's reach (a square kShadeCell world units wide or less
+// while 128 are enough) and its rows in the buffer (a row that says where it lies, then two heights a square, four
+// numbers a row); how far its light may move, in squares, before it is made anew; how far over its place a light is
+// taken to stand at least (lighting.h's kRayGroundRise: the rays raise their ways as much); and how far apart, at
+// most, the ground is read along the way from a square to the next (world units; four readings at most).
+constexpr float kShadeCell = 4;
+constexpr int ShadeCells(float radius) { return 2 * radius <= 32 * kShadeCell ? 32 : 2 * radius <= 64 * kShadeCell ? 64 : 128; }
+constexpr size_t ShadeRows(int cells) { return 1 + static_cast<size_t>(cells) * static_cast<size_t>(cells) / 2; }
+constexpr float kShadeKept = 0.125f;
+constexpr float kShadeRise = 0.35f;
+constexpr float kShadeStep = 1.5f;
 
 }  // namespace
 
@@ -108,6 +124,23 @@ int Lights::PlaceShadows(const Camera& camera, const View& view) {
 void Lights::Begin(double now) {
   now_ = now;
   lights_.clear();
+  hulls_.clear();  // [hullshade]
+}
+
+bool Lights::LargeReach(float* x0, float* z0, float* x1, float* z1) const {  // [hullshade]
+  *x0 = *z0 = 1e30f;
+  *x1 = *z1 = -1e30f;
+  auto take = [&](Vec3 at, float radius) {
+    *x0 = std::min(*x0, at.x - radius);
+    *z0 = std::min(*z0, at.z - radius);
+    *x1 = std::max(*x1, at.x + radius);
+    *z1 = std::max(*z1, at.z + radius);
+  };
+  for (const Light& l : lights_)
+    if (l.cosEdge < -1.5f && l.radius >= shadeFrom) take(l.position, l.radius);
+  for (const FlashLight& f : flashes_)
+    if (f.size * reach >= shadeFrom && now_ >= f.born && now_ - f.born < static_cast<double>(f.seconds)) take(f.position, f.size * reach);
+  return *x1 >= *x0;
 }
 
 // (a light with a place, reach or colour that is not a number is none: one such light, kept by the bounce light's and
@@ -175,11 +208,100 @@ const std::vector<Vec3>* Lights::Ramp(const std::string& path) {
   return &ramp;
 }
 
+bool Lights::HasRamp(const std::string& ramp) const { return vfs_->Exists(ramp); }  // [warpin]
+
 void Lights::Flash(const std::string& ramp, Vec3 position, float size, double born, float seconds, const FlashFrom& from) {
-  if (size <= 0 || seconds <= 0) return;
+  // (the same test as Add's: a place or size that is not a number reaches the grid's bounds and the lights' buffer)
+  if (!(size > 0) || !(seconds > 0) || !std::isfinite(size) || !std::isfinite(seconds) || !Finite(position)) return;
   if (onFlash && from.explosion) onFlash(ramp, position, size, born, seconds, from);  // (volume explosions)
   else if (VolfxLog* log = VolfxLog::Get(); log && onFlash) log->Declined(true, size, "no explosion");  // (MOHO64_DEBUG_VOLFX)
-  flashes_.push_back({Ramp(ramp), position, size, born, seconds});
+  flashes_.push_back({Ramp(ramp), position, size, born, seconds, from.explosion});
+}
+
+void Lights::GroundChanged(float x0, float z0, float x1, float z1) {  // [lightshade]
+  shades_.erase(std::remove_if(shades_.begin(), shades_.end(),
+                               [&](const Shade& s) {
+                                 return s.position.x + s.radius >= x0 && s.position.x - s.radius <= x1 && s.position.z + s.radius >= z0 &&
+                                        s.position.z - s.radius <= z1;
+                               }),
+                shades_.end());
+}
+
+// [lightshade] A light's ground table (lights.h): for each square of n x n laid over the ground the light reaches, the
+// height below which nothing of the light is seen from there (`lines`' first number of the square) and the height
+// above which all of it is (the second). The light is taken as a line standing from `low` (its place, or the ground
+// there, and kShadeRise) to `high` (shadeSize of its reach more, shadeTall at most): from a square, the steepest slope
+// of the ground on the way to the light's foot is what hides its foot, the steepest to its head what hides all of it.
+// The squares are worked out in rings outward from the light: a square takes the two slopes of the place on the ring
+// before that lies on its way to the light (between that ring's squares), which give its two heights, and then adds
+// the ground from there to its own middle for the squares behind it. So the ground under a square does not count for
+// that square (a slope the light falls on never shadows itself, however coarse the squares), each square costs a few
+// readings of the map whatever the reach, and a narrow shadow widens and softens a little with every ring, as a
+// shadow far behind what casts it does. The ground within shadeBall of the reach round the light (shadeBallMost at
+// most) is not read. (The ground at its nearest point, not between four: the readings lie a point or more apart anyway.)
+void Lights::ShadeTable(Vec3 at, float radius, int n, float* lines, const float* raised) {
+  const int half = n / 2;
+  constexpr float kNone = -1e4f;  // (no ground in the way: a slope, and a height, no place lies under)
+  const MapData& map = *ground;
+  const float cell = 2 * radius / static_cast<float>(n), ball = std::min(radius * shadeBall, shadeBallMost);
+  const float low = std::max(at.y, map.Height(at.x, at.z)) + kShadeRise, high = low + std::min(radius * shadeSize, shadeTall);
+  shadeSlopes_.resize(static_cast<size_t>(n) * static_cast<size_t>(n) * 2);
+  float* slopes = shadeSlopes_.data();  // each square's two slopes, its own ground in: to the light's foot, to its head
+  // (the map's point nearest a place, past its edges the edge's: MapData::HeightAt, read here in place - a table of 128
+  // squares each way reads the map some 60,000 times)
+  const uint16_t* heights = map.heights.data();
+  const int across = map.width + 1, wide = map.width, deep = map.height;
+  const float unit = map.heightScale;
+  auto groundAt = [&](float x, float z) {
+    const int ix = std::clamp(static_cast<int>(x + 0.5f), 0, wide), iz = std::clamp(static_cast<int>(z + 0.5f), 0, deep);
+    float h = static_cast<float>(heights[static_cast<size_t>(iz) * static_cast<size_t>(across) + static_cast<size_t>(ix)]) * unit;
+    if (raised) {  // [hullshade] (what stands in the table's square the place lies in)
+      const int gi = static_cast<int>(std::floor((x - at.x) / cell)) + half, gj = static_cast<int>(std::floor((z - at.z) / cell)) + half;
+      if (gi >= 0 && gi < n && gj >= 0 && gj < n) h = std::max(h, raised[gj * n + gi]);
+    }
+    return h;
+  };
+  for (int ring = 0; ring < half; ++ring) {
+    const int a = half - 1 - ring, b = half + ring;  // (the ring's squares: those on the border of a..b each way)
+    for (int j = a; j <= b; ++j) {
+      const bool whole = j == a || j == b;
+      for (int i = a; i <= b; i += whole ? 1 : b - a) {
+        const float ci = static_cast<float>(i) + 0.5f - static_cast<float>(half), cj = static_cast<float>(j) + 0.5f - static_cast<float>(half);
+        const float u = ci * cell, v = cj * cell;  // (the square's middle from the light, world units)
+        float in[2] = {kNone, kNone};
+        float keep = 0;  // (the share of the way from the light at which the ring before is crossed)
+        if (ring > 0) {
+          keep = (static_cast<float>(ring) - 0.5f) / (static_cast<float>(ring) + 0.5f);
+          const float fi = ci * keep + static_cast<float>(half) - 0.5f, fj = cj * keep + static_cast<float>(half) - 0.5f;
+          const int i0 = std::clamp(static_cast<int>(std::floor(fi)), a + 1, b - 1), i1 = std::min(i0 + 1, b - 1);
+          const int j0 = std::clamp(static_cast<int>(std::floor(fj)), a + 1, b - 1), j1 = std::min(j0 + 1, b - 1);
+          const float ti = std::clamp(fi - static_cast<float>(i0), 0.0f, 1.0f), tj = std::clamp(fj - static_cast<float>(j0), 0.0f, 1.0f);
+          for (int k = 0; k < 2; ++k) {
+            const float s00 = slopes[(j0 * n + i0) * 2 + k], s10 = slopes[(j0 * n + i1) * 2 + k];
+            const float s01 = slopes[(j1 * n + i0) * 2 + k], s11 = slopes[(j1 * n + i1) * 2 + k];
+            const float near = s00 + (s10 - s00) * ti, far = s01 + (s11 - s01) * ti;
+            in[k] = near + (far - near) * tj;
+          }
+        }
+        const float away = std::sqrt(u * u + v * v);
+        float* out = &lines[(j * n + i) * 2];
+        out[0] = std::max(high + away * in[1], kNone);
+        out[1] = std::max(low + away * in[0], kNone);
+        // the ground from the ring before to this square's middle, for the squares behind it
+        const int steps = std::clamp(static_cast<int>(std::ceil(away * (1 - keep) / kShadeStep)), 1, 4);
+        for (int k = 1; k <= steps; ++k) {
+          const float t = keep + (1 - keep) * static_cast<float>(k) / static_cast<float>(steps);
+          const float d = away * t;
+          if (d < ball || d < 1e-3f) continue;
+          const float h = groundAt(at.x + u * t, at.z + v * t), per = 1 / d;
+          in[0] = std::max(in[0], (h - low) * per);
+          in[1] = std::max(in[1], (h - high) * per);
+        }
+        slopes[(j * n + i) * 2] = in[0];
+        slopes[(j * n + i) * 2 + 1] = in[1];
+      }
+    }
+  }
 }
 
 void Lights::Build(View* view) {
@@ -192,9 +314,11 @@ void Lights::Build(View* view) {
     const float t = static_cast<float>((now_ - f.born) / static_cast<double>(f.seconds)) * static_cast<float>(ramp.size() - 1);
     const size_t i = std::min(static_cast<size_t>(t), ramp.size() - 1), j = std::min(i + 1, ramp.size() - 1);
     const Vec3 color = Lerp(ramp[i], ramp[j], t - static_cast<float>(i)) * (strength * night);
-    if (color.x + color.y + color.z > 0.003f) lights_.push_back(Light{f.position, f.size * reach, color, 1, {}, -2, {}});
+    const float radius = f.explosion ? f.size * reach : std::min(f.size * reach, calmFlashReach);  // [calmflash]
+    if (color.x + color.y + color.z > 0.003f) lights_.push_back(Light{f.position, radius, color, 1, {}, -2, {}});
   }
   count = static_cast<int>(lights_.size());
+  shaded = shadeMade = shadeLeftOut = 0;  // [lightshade]
   ViewConstants& c = view->constants;
   for (float& v : c.lightGrid) v = 0;
   for (float& v : c.lightGridSize) v = 0;
@@ -248,12 +372,14 @@ void Lights::Build(View* view) {
         for (int x = a; x <= b; ++x) ++cellCount_[static_cast<size_t>(z) * static_cast<size_t>(cols) + static_cast<size_t>(x)];
     }
     bool over = false;
-    for (uint32_t n : cellCount_) over = over || n > static_cast<uint32_t>(kMostInSquare);
+    uint32_t fullest = 0;
+    for (uint32_t n : cellCount_) over = over || n > static_cast<uint32_t>(kMostInSquare), fullest = std::max(fullest, n);
+    Mark("small lights in one square of the grid", fullest, kMostInSquare);
     return over;
   };
   merged = 0;
   if (lay()) {
-    // [unitfx] Crowded squares (Chris, 2026-10-21: "shadow squares" when the Izanagi fires its missiles and guns: a hundred
+    // [unitfx] Crowded squares (Chris, 2026-10-21: "shadow squares" when a private mod's flagship fires its missiles and guns: a hundred
     // and more shots' glows and hits' flashes where its salvos land, up to 192 lights reaching one square). A square keeps
     // only the kMostInSquare lights that light it most, so where its neighbour keeps a light it does not, the pool of light
     // steps at the square's edge. Where squares are that crowded, the lights that crowd them are first merged: lights to
@@ -388,12 +514,247 @@ void Lights::Build(View* view) {
       uint32_t* list = indices_.data() + cellFirst_[at];
       std::nth_element(list, list + kMostInSquare, list + cellCount_[at], [&](uint32_t a, uint32_t b) { return reaches(a) > reaches(b); });
     }
+  // [lightshade] the larger lights' ground tables (lights.h): which lights get one, each its own from a frame before
+  // (a light that stands where it stood) or made now
+  struct Shaded {
+    uint32_t light;
+    float strength;
+    float throws;
+    int cells;
+    size_t table;  // (in shades_)
+    bool hull = false;  // [hullshade] (its second table goes into the buffer too)
+  };
+  std::vector<Shaded> shadedNow;
+  if (shade && ground && !ground->heights.empty()) {
+    ++shadeBuild_;
+    if (shadeHeights_ != ground->heights.data()) {  // (another map opened)
+      shades_.clear();
+      shadeHeights_ = ground->heights.data();
+    }
+    // (what a light throws in all: its colour's brightness times its reach squared)
+    auto throws = [&](uint32_t n) {
+      const Light& l = lights_[n];
+      return (0.3f * l.color.x + 0.6f * l.color.y + 0.1f * l.color.z) * l.radius * l.radius;
+    };
+    std::vector<uint32_t> big;
+    for (uint32_t n = 0; n < lights_.size(); ++n)
+      if (lights_[n].cosEdge < -1.5f && lights_[n].radius >= shadeFrom) big.push_back(n);
+    float cut = 0;  // (more than kShadeMost: what the first one left out throws)
+    if (big.size() > static_cast<size_t>(kShadeMost)) {
+      std::nth_element(big.begin(), big.begin() + kShadeMost, big.end(), [&](uint32_t a, uint32_t b) {
+        const float ta = throws(a), tb = throws(b);
+        return ta != tb ? ta > tb : a < b;
+      });
+      cut = throws(big[kShadeMost]);
+      shadeLeftOut = static_cast<int>(big.size()) - kShadeMost;
+      big.resize(kShadeMost);
+      std::sort(big.begin(), big.end());
+    }
+    for (uint32_t n : big) {
+      const Light& l = lights_[n];
+      float strength = std::clamp((l.radius - shadeFrom) / std::max(shadeFull - shadeFrom, 1e-3f), 0.0f, 1.0f);
+      strength = strength * strength * (3 - 2 * strength);
+      // (more than kShadeMost: a light that throws little more than the first one left out is shadowed by as little, so
+      // that none pops between shadowed and not as the lights' colours change their order from frame to frame)
+      if (cut > 0) strength *= std::clamp(throws(n) / cut - 1, 0.0f, 1.0f);
+      if (!(strength > 0)) continue;
+      shadedNow.push_back({n, strength, throws(n), ShadeCells(l.radius), 0, false});
+    }
+    // (more rows than kShadeRowsMost: the lights that throw least take coarser tables, until they fit)
+    size_t need = 0;
+    for (const Shaded& s : shadedNow) need += ShadeRows(s.cells);
+    while (need > static_cast<size_t>(kShadeRowsMost)) {
+      Shaded* least = nullptr;
+      for (Shaded& s : shadedNow)
+        if (s.cells > 32 && (!least || s.throws < least->throws)) least = &s;
+      if (!least) break;
+      need -= ShadeRows(least->cells) - ShadeRows(least->cells / 2);
+      least->cells /= 2;
+    }
+    static const bool debug = std::getenv("MOHO64_DEBUG_LIGHTSHADE") != nullptr;
+    for (Shaded& now : shadedNow) {
+      const Light& l = lights_[now.light];
+      // its table of a frame before: the one made nearest to where it stands now, within kShadeKept of a square (and of
+      // the same reach, within a fiftieth)
+      const float cell = 2 * l.radius / static_cast<float>(now.cells);
+      size_t table = shades_.size();
+      float nearest = kShadeKept * cell;
+      for (size_t k = 0; k < shades_.size(); ++k) {
+        const Shade& s = shades_[k];
+        if (s.cells != now.cells || std::fabs(s.radius - l.radius) > 0.02f * l.radius) continue;
+        const float moved = Length(s.position - l.position);
+        if (moved <= nearest) {
+          nearest = moved;
+          table = k;
+        }
+      }
+      if (table == shades_.size()) {
+        // (kept: twice kShadeMost; then the one not read for the longest makes room, never one of this Build)
+        if (shades_.size() < static_cast<size_t>(2 * kShadeMost)) {
+          shades_.emplace_back();
+        } else {
+          table = 0;
+          for (size_t k = 1; k < shades_.size(); ++k)
+            if (shades_[k].used < shades_[table].used) table = k;
+        }
+        Shade& s = shades_[table];
+        s.position = l.position;
+        s.radius = l.radius;
+        s.cells = now.cells;
+        s.hullKey = 0;  // [hullshade] (its second table was another light's)
+        s.lines.resize(ShadeRows(now.cells) * 4);
+        // (its first row: where its middle lies, its squares' width and their number each way; light_shade.h reads by it)
+        s.lines[0] = l.position.x;
+        s.lines[1] = l.position.z;
+        s.lines[2] = cell;
+        s.lines[3] = static_cast<float>(now.cells);
+        const auto began = std::chrono::steady_clock::now();
+        ShadeTable(l.position, l.radius, now.cells, s.lines.data() + 4);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        shadeMs += ms;
+        ++shadeMade;
+        ++shadeMadeAll;
+        if (debug)
+          fprintf(stderr, "render: [lightshade] build %llu: a table of %d squares each way for the light at %.1f, %.1f, %.1f (the ground there %.1f), reach %.1f, colour %.2f %.2f %.2f, in %.3f ms\n",
+                  static_cast<unsigned long long>(shadeBuild_), now.cells, l.position.x, l.position.y, l.position.z, ground->Height(l.position.x, l.position.z),
+                  l.radius, l.color.x, l.color.y, l.color.z, ms);
+      }
+      shades_[table].used = shadeBuild_;
+      now.table = table;
+    }
+    shaded = static_cast<int>(shadedNow.size());
+    shadedMost = std::max(shadedMost, shaded);
+    shadeLeftOutMost = std::max(shadeLeftOutMost, shadeLeftOut);
+    // [hullshade] the second tables (lights.h): for each light with a table, the boxes that count for it (in its reach,
+    // wide enough for its squares, the light not in them nor riding on them), laid over the table's squares; made anew
+    // only when the boxes are others than the kept table's (their places to an eighth of a square)
+    hullTables = 0;
+    if (hulls && !hulls_.empty() && !shadedNow.empty()) {
+      size_t rows = 0;
+      for (const Shaded& s : shadedNow) rows += ShadeRows(s.cells);
+      // (the boxes by squares of kHullCell world units over the ground they stand on; a light then goes through the
+      // squares its reach and the largest box's half touch)
+      constexpr float kHullCell = 16;
+      float gx0 = 1e30f, gz0 = 1e30f, gx1 = -1e30f, gz1 = -1e30f, widest = 0;
+      for (const Hull& b : hulls_) {
+        gx0 = std::min(gx0, b.x), gz0 = std::min(gz0, b.z), gx1 = std::max(gx1, b.x), gz1 = std::max(gz1, b.z);
+        widest = std::max(widest, b.halfLength + b.halfWidth);
+      }
+      const int gcols = std::clamp(static_cast<int>((gx1 - gx0) / kHullCell) + 1, 1, 512), grows = std::clamp(static_cast<int>((gz1 - gz0) / kHullCell) + 1, 1, 512);
+      auto squareOf = [&](const Hull& b) {
+        const int cx = std::clamp(static_cast<int>((b.x - gx0) / kHullCell), 0, gcols - 1), cz = std::clamp(static_cast<int>((b.z - gz0) / kHullCell), 0, grows - 1);
+        return static_cast<size_t>(cz) * static_cast<size_t>(gcols) + static_cast<size_t>(cx);
+      };
+      hullFirst_.assign(static_cast<size_t>(gcols) * static_cast<size_t>(grows) + 1, 0);
+      for (const Hull& b : hulls_) ++hullFirst_[squareOf(b) + 1];
+      for (size_t k = 1; k < hullFirst_.size(); ++k) hullFirst_[k] += hullFirst_[k - 1];
+      hullItems_.resize(hulls_.size());
+      {
+        std::vector<uint32_t> at(hullFirst_.begin(), hullFirst_.end() - 1);
+        for (uint32_t k = 0; k < hulls_.size(); ++k) hullItems_[at[squareOf(hulls_[k])]++] = k;
+      }
+      auto near = [&](Vec3 at, float radius, const std::function<void(const Hull&)>& f) {
+        const float r = radius + widest;
+        const int cx0 = std::clamp(static_cast<int>(std::floor((at.x - r - gx0) / kHullCell)), 0, gcols - 1);
+        const int cx1 = std::clamp(static_cast<int>(std::floor((at.x + r - gx0) / kHullCell)), 0, gcols - 1);
+        const int cz0 = std::clamp(static_cast<int>(std::floor((at.z - r - gz0) / kHullCell)), 0, grows - 1);
+        const int cz1 = std::clamp(static_cast<int>(std::floor((at.z + r - gz0) / kHullCell)), 0, grows - 1);
+        if (at.x + r < gx0 || at.z + r < gz0 || at.x - r > gx1 + kHullCell || at.z - r > gz1 + kHullCell) return;
+        for (int cz = cz0; cz <= cz1; ++cz)
+          for (int cx = cx0; cx <= cx1; ++cx) {
+            const size_t sq = static_cast<size_t>(cz) * static_cast<size_t>(gcols) + static_cast<size_t>(cx);
+            for (uint32_t k = hullFirst_[sq]; k < hullFirst_[sq + 1]; ++k) f(hulls_[hullItems_[k]]);
+          }
+      };
+      for (Shaded& now : shadedNow) {
+        Shade& s = shades_[now.table];
+        const Light& l = lights_[now.light];
+        const int n = now.cells, half = n / 2;
+        const float cell = 2 * s.radius / static_cast<float>(n);
+        const float low = std::max(s.position.y, ground->Height(s.position.x, s.position.z));
+        uint64_t key = 0;
+        bool any = false;
+        auto counts = [&](const Hull& b) {
+          if (std::min(b.halfLength, b.halfWidth) < hullLeast * cell) return false;
+          const float dx = b.x - s.position.x, dz = b.z - s.position.z, r = b.halfLength + b.halfWidth;
+          if (std::fabs(dx) - r > s.radius || std::fabs(dz) - r > s.radius) return false;
+          // (the light, or the model it rides on, in the box: a fire on a building, a unit's own glow)
+          auto inside = [&](float px, float pz) {
+            const float ex = px - b.x, ez = pz - b.z;
+            return std::fabs(ex * b.forwardX + ez * b.forwardZ) < b.halfLength + 0.5f && std::fabs(ez * b.forwardX - ex * b.forwardZ) < b.halfWidth + 0.5f;
+          };
+          if (inside(s.position.x, s.position.z) && b.top > low - 1) return false;
+          if (l.hasOrigin && inside(l.origin.x, l.origin.z)) return false;
+          return true;
+        };
+        near(s.position, s.radius, [&](const Hull& b) {
+          if (!counts(b)) return;
+          any = true;
+          // (the boxes' sum, each by its place to an eighth of a square, its turn, size and top: whatever their order)
+          const float q = 8 / cell;
+          const int64_t v[7] = {std::llround(b.x * q), std::llround(b.z * q), std::llround(b.forwardX * 64), std::llround(b.forwardZ * 64),
+                                std::llround(b.halfLength * q), std::llround(b.halfWidth * q), std::llround(b.top * 8)};
+          uint64_t h = 1469598103934665603ull;
+          for (int64_t part : v) h = (h ^ static_cast<uint64_t>(part)) * 1099511628211ull;
+          key += h | 1;
+        });
+        if (!any) {
+          s.hullKey = 0;
+          continue;
+        }
+        if (rows + ShadeRows(n) > static_cast<size_t>(kShadeRowsMost)) continue;  // (no room in the buffer: the first table alone)
+        if (key == 0) key = 1;
+        if (s.hullKey != key || s.hullLines.size() != ShadeRows(n) * 4) {
+          shadeRaised_.assign(static_cast<size_t>(n) * static_cast<size_t>(n), -1e30f);
+          near(s.position, s.radius, [&](const Hull& b) {
+            if (!counts(b)) return;
+            const float r = b.halfLength + b.halfWidth;
+            const int i0 = std::clamp(static_cast<int>(std::floor((b.x - r - s.position.x) / cell)) + half, 0, n - 1);
+            const int i1 = std::clamp(static_cast<int>(std::floor((b.x + r - s.position.x) / cell)) + half, 0, n - 1);
+            const int j0 = std::clamp(static_cast<int>(std::floor((b.z - r - s.position.z) / cell)) + half, 0, n - 1);
+            const int j1 = std::clamp(static_cast<int>(std::floor((b.z + r - s.position.z) / cell)) + half, 0, n - 1);
+            for (int j = j0; j <= j1; ++j)
+              for (int i = i0; i <= i1; ++i) {
+                // (the square's middle in the box's own ways; how much of the square the box covers, each way)
+                const float px = s.position.x + (static_cast<float>(i - half) + 0.5f) * cell, pz = s.position.z + (static_cast<float>(j - half) + 0.5f) * cell;
+                const float ex = px - b.x, ez = pz - b.z;
+                const float along = std::fabs(ex * b.forwardX + ez * b.forwardZ), sideways = std::fabs(ez * b.forwardX - ex * b.forwardZ);
+                const float covered = std::clamp((b.halfLength + 0.5f * cell - along) / cell, 0.0f, 1.0f) *
+                                      std::clamp((b.halfWidth + 0.5f * cell - sideways) / cell, 0.0f, 1.0f);
+                if (covered <= 0) continue;
+                const float under = ground->Height(px, pz);
+                if (b.top <= under) continue;
+                float& to = shadeRaised_[static_cast<size_t>(j) * static_cast<size_t>(n) + static_cast<size_t>(i)];
+                to = std::max(to, under + (b.top - under) * covered);
+              }
+          });
+          s.hullLines.resize(ShadeRows(n) * 4);
+          std::memcpy(s.hullLines.data(), s.lines.data(), 4 * sizeof(float));  // (its first row: as the first table's)
+          const auto began = std::chrono::steady_clock::now();
+          ShadeTable(s.position, s.radius, n, s.hullLines.data() + 4, shadeRaised_.data());
+          shadeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+          s.hullKey = key;
+          ++hullMadeAll;
+          if (debug)
+            fprintf(stderr, "render: [hullshade] build %llu: a second table of %d squares each way for the light at %.1f, %.1f, %.1f, reach %.1f\n",
+                    static_cast<unsigned long long>(shadeBuild_), n, s.position.x, s.position.y, s.position.z, s.radius);
+        }
+        now.hull = true;
+        rows += ShadeRows(n);
+        ++hullTables;
+      }
+      hullTablesMost = std::max(hullTablesMost, hullTables);
+    }
+  }
   // the buffer, in rows of four numbers: one row per square (where its list begins, how long it
   // is), then the lists (four light numbers a row), then four rows per light, then four rows per
-  // lamp's shadow map (its matrix)
+  // lamp's shadow map (its matrix), then each ground table's rows ([lightshade])
   const size_t listRows = (total + 3) / 4;
   const size_t firstList = cells, firstLight = cells + listRows, firstMatrix = firstLight + lights_.size() * 4;
-  rows_.assign((firstMatrix + static_cast<size_t>(shadowCount_) * 4) * 4, 0.0f);
+  const size_t firstTable = firstMatrix + static_cast<size_t>(shadowCount_) * 4;
+  size_t tableRows = 0;
+  for (const Shaded& s : shadedNow) tableRows += ShadeRows(s.cells) * (s.hull ? 2 : 1);  // ([hullshade] and the second tables)
+  rows_.assign((firstTable + tableRows) * 4, 0.0f);
   for (size_t i = 0; i < cells; ++i) {
     rows_[i * 4] = static_cast<float>(firstList * 4 + cellFirst_[i]);  // counted in numbers, not rows
     rows_[i * 4 + 1] = static_cast<float>(cellCount_[i]);
@@ -412,7 +773,8 @@ void Lights::Build(View* view) {
     p[8] = lights_[n].direction.x;
     p[9] = lights_[n].direction.y;
     p[10] = lights_[n].direction.z;
-    p[11] = lights_[n].cosEdge;
+    // ([hullshade] a light to all sides: -2 less the most its own ball is for the rays; -2 itself: no most, as before)
+    p[11] = lights_[n].cosEdge < -1.5f && hulls && shade ? -2 - std::max(rayBallMost, 0.0f) : lights_[n].cosEdge;
     p[12] = static_cast<float>(lights_[n].shadow);
     // (without a shadow map: -2 and where the model it rides on stands, for the rays, lighting.h's RayLightSeen)
     if (lights_[n].shadow < 0 && lights_[n].hasOrigin) {
@@ -424,6 +786,21 @@ void Lights::Build(View* view) {
   }
   for (int k = 0; k < shadowCount_; ++k)
     std::memcpy(&rows_[(firstMatrix + static_cast<size_t>(k) * 4) * 4], shadowMatrix_[k].m, 16 * sizeof(float));
+  // [lightshade] the ground tables, and in each one's light's third row (a light to all sides: unused till now) the row
+  // it begins at and how strongly it counts
+  size_t tableAt = firstTable;
+  for (const Shaded& s : shadedNow) {
+    std::memcpy(&rows_[tableAt * 4], shades_[s.table].lines.data(), ShadeRows(s.cells) * 4 * sizeof(float));
+    float* p = &rows_[(firstLight + static_cast<size_t>(s.light) * 4) * 4];
+    p[8] = static_cast<float>(tableAt);
+    p[9] = s.strength;
+    tableAt += ShadeRows(s.cells);
+    if (s.hull) {  // [hullshade] (its second table: the ground with what stands on it)
+      std::memcpy(&rows_[tableAt * 4], shades_[s.table].hullLines.data(), ShadeRows(s.cells) * 4 * sizeof(float));
+      p[10] = static_cast<float>(tableAt);
+      tableAt += ShadeRows(s.cells);
+    }
+  }
   shadowCount_ = 0;  // (placed anew every frame, or not at all)
   device_->UpdateBuffer(buffer_, rows_.data(), static_cast<uint32_t>(rows_.size() * sizeof(float)));
   c.lightGrid[0] = x0;

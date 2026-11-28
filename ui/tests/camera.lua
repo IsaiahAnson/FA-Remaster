@@ -13,6 +13,29 @@ local function check(what, got, want)
     end
 end
 local function near(a, b, d) return math.abs(a - b) <= d end
+-- A move given as a player gives it: the unit selected, a right click at the place. (IssueUnitCommand's third
+-- argument is the command's Lua table, not a place: a "Move" given by it goes nowhere, and until 2026-11-09 this
+-- test gave its move so and the unit stood.) Answers whether the unit then has an order queued.
+local function walkTo(unit, place)
+    local before = GetSelectedUnits()
+    local at = import("/lua/ui/game/worldview.lua").viewLeft:Project(place)
+    SelectUnits({unit})
+    local waited = 0  -- (a commander still arriving cannot be selected yet)
+    while table.getn(GetSelectedUnits() or {}) == 0 and waited < 10 do
+        WaitSeconds(0.5)
+        waited = waited + 0.5
+        SelectUnits({unit})
+    end
+    moho64ui_MouseMove(at.x, at.y)
+    WaitSeconds(0.2)
+    moho64ui_MouseButton("Right", true, at.x, at.y)
+    moho64ui_MouseButton("Right", false, at.x, at.y)
+    WaitSeconds(0.4)
+    local queued = (unit:GetCommandQueue() or {})[1] ~= nil
+    if not queued then LOG(string.format("TEST note: walkTo: no order after the click at %.0f, %.0f with %d selected", at.x, at.y, table.getn(GetSelectedUnits() or {}))) end
+    SelectUnits(before)
+    return queued
+end
 ForkThread(function()
     WaitSeconds(4)
     local cam = GetCamera('WorldCamera')
@@ -90,9 +113,11 @@ ForkThread(function()
     local cp = cdr:GetPosition()
     local f = cam:GetFocusPosition()
     check("TrackEntities: the focus on the unit", near(f[1], cp[1], 1.5) and near(f[3], cp[3], 1.5), true)
-    IssueUnitCommand({cdr}, "Move", {cp[1] + 30, cp[2], cp[3]})
+    local stood = {cp[1], cp[2], cp[3]}
+    walkTo(cdr, {cp[1] + 8, cp[2], cp[3]})
     WaitSeconds(2.5)
     cp = cdr:GetPosition()
+    check("the unit walks", math.abs(cp[1] - stood[1]) + math.abs(cp[3] - stood[3]) > 1, true)
     f = cam:GetFocusPosition()
     LOG("TEST note: following, the unit at " .. string.format("%.1f, %.1f", cp[1], cp[3]) .. ", the focus at " .. string.format("%.1f, %.1f", f[1], f[3]))
     check("and follows it as it walks", near(f[1], cp[1], 3) and near(f[3], cp[3], 3), true)
@@ -106,5 +131,39 @@ ForkThread(function()
     cam:RevertRotation()
     WaitSeconds(1)
     check("RevertRotation ends the nose camera", near(cam:SaveSettings().Pitch, 0.3, 0.05), false)
+    -- [review N, 2026-11-10] A spin that zooms in for longer than there is zoom (a cinematic's Spin(rate, zoomRate)
+    -- left running): the zoom stays a number and stops at the nearest zoom. (Before: its target went below 0, its
+    -- logarithm was not a number, and neither was the zoom until the turn ended.)
+    WaitSeconds(1.5)
+    cam:Spin(0, -1000)
+    WaitSeconds(0.5)
+    local z = cam:SaveSettings().Zoom
+    LOG("TEST note: the zoom after Spin(0, -1000) for half a second: " .. tostring(z))
+    check("Spin(0, -1000): the zoom is still a number", z == z and z > 0, true)
+    check("and no nearer than the nearest zoom", z == z and z >= cam:GetMinZoom() - 0.001, true)
+    -- The swing back in frames of a 240th of a second (moho64ui_CameraStep: the camera's own frame, beside the run's
+    -- frames of a 60th): no frame turns the heading or the lean by more than the step of its time, the last one
+    -- included. (Before: it ended with a jump once both were within a tenth of a radian, four steps of a 240th.)
+    cam:Spin(0.2, 0)
+    WaitSeconds(1)
+    cam:Spin(0, 0)
+    cam:RevertRotation()
+    local step = 0.1 * 60 / 240
+    local worst, worstAt = 0, 0
+    local s0 = cam:SaveSettings()
+    local h, p = s0.Heading, s0.Pitch
+    LOG(string.format("TEST note: the swing back begins at heading %.3f, pitch %.3f", h, p))
+    for frame = 1, 400 do
+        moho64ui_CameraStep('WorldCamera', 1 / 240)
+        local s = cam:SaveSettings()
+        local dh = math.abs(s.Heading - h)
+        if dh > 3.14159 then dh = math.abs(dh - 2 * 3.14159265) end  -- (north is pi and -pi alike)
+        local d = math.max(dh, math.abs(s.Pitch - p))
+        if d > worst then worst, worstAt = d, frame end
+        h, p = s.Heading, s.Pitch
+    end
+    LOG(string.format("TEST note: the biggest turn of one frame %.4f (frame %d), the step of a 240th %.4f; ends at heading %.4f, pitch %.4f", worst, worstAt, step, h, p))
+    check("the swing back at 240 frames a second: no frame turns by more than its step", worst <= step + 0.0005, true)
+    check("and it ends north up", near(math.abs(h), 3.14159, 0.001), true)
     LOG("TEST done: " .. failed .. " failed")
 end)

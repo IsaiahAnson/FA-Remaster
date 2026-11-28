@@ -22,13 +22,23 @@ Backdrop::Backdrop(const Vfs* vfs, std::string map) : vfs_(vfs), map_(std::move(
   hold_ = std::getenv("MOHO64UI_BACKDROP_HOLD") != nullptr;
 }
 
+Backdrop::Backdrop(const Vfs* vfs, Mode mode) : Backdrop(vfs, std::string(kDuskMap)) { SetMode(mode); }
+
+void Backdrop::SetMode(Mode mode) {
+  mode_ = mode;
+  map_ = mode == Mode::Flight ? "/maps/SETONS_R/SETONS_R.scmap" : kDuskMap;  // (MenuFlight::kMap)
+}
+
 void Backdrop::Begin(bool vulkan, int textureDetail, bool direct) {
   if (begun_ || !running_) return;
   vulkan_ = vulkan;
   textureDetail_ = textureDetail;
   direct_ = direct;
   begun_ = true;
-  if (!direct) thread_ = std::thread([this] { Run(); });
+  if (!direct) {
+    SetPictureState(PictureState::Opening);  // (before the thread is there: an ask of its device waits for the picture)
+    thread_ = std::thread([this] { Run(); });
+  }
 }
 
 Backdrop::~Backdrop() { Stop(); }
@@ -122,14 +132,10 @@ bool Backdrop::TakeView(const render::WorldPicture& picture, int width, int heig
   (void)width;
   if (!shownThisFrame_) return false;
   shownThisFrame_ = false;
-  const double t = (hold_ ? 0.0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - firstShown_).count()) + along_;
+  const bool hold = hold_ || mode_ == Mode::Still;
+  const double t = (hold ? 0.0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - firstShown_).count()) + along_;
   *camera = WayAt(picture, t);
-  // (The read-back way's picture was the movie's size, its field of view over the movie's height:
-  // the window's picture spans as much over the movie's rows. The movie fills the window's height,
-  // centred (main.lua's CreateBackMovie), so the two are the same picture; one not centred would
-  // show its part of the world off by as much.)
-  if (movieHeight_ >= 1 && std::fabs(movieHeight_ - static_cast<float>(height)) >= 1)
-    camera->fovY = 2.0f * std::atan(std::tan(camera->fovY * 0.5f) * static_cast<float>(height) / movieHeight_);
+  FitToMovie(camera, height);
   *tick = (t - along_) * 10.0;  // (the world's moment by the time shown, as Run's)
   return true;
 #else
@@ -138,11 +144,23 @@ bool Backdrop::TakeView(const render::WorldPicture& picture, int width, int heig
 #endif
 }
 
+// (The read-back way's picture was the movie's size, its field of view over the movie's height: the window's picture
+// spans as much over the movie's rows. The movie fills the window's height, centred (main.lua's CreateBackMovie), so
+// the two are the same picture; one not centred would show its part of the world off by as much.)
+void Backdrop::FitToMovie(render::Camera* camera, int height) const {
+#ifdef MOHO64UI_WORLD_PICTURE
+  if (movieHeight_ >= 1 && std::fabs(movieHeight_ - static_cast<float>(height)) >= 1)
+    camera->fovY = 2.0f * std::atan(std::tan(camera->fovY * 0.5f) * static_cast<float>(height) / movieHeight_);
+#else
+  (void)camera, (void)height;
+#endif
+}
+
 void Backdrop::Dress(render::WorldPicture& picture) {
 #ifdef MOHO64UI_WORLD_PICTURE
   // The evening: a low sun, some clouds.
   if (render::World* world = picture.world()) {
-    world->timeOfDay = 17.4f;
+    world->timeOfDay = kDuskHour;
     world->cloudCover = 0.45f;
   }
 #else
@@ -203,7 +221,114 @@ bool Backdrop::WaitUntilReady(double seconds) {
   return false;
 }
 
+// --- the graphics device lost, and made again (backdrop.h) ---
+
+void Backdrop::SetPictureState(PictureState state) {
+  {
+    std::lock_guard<std::mutex> lock(deviceMutex_);
+    pictureState_ = state;
+  }
+  deviceCv_.notify_all();
+}
+
+std::string Backdrop::DeviceLostReason() {
+  std::lock_guard<std::mutex> lock(deviceMutex_);
+  return deviceReason_;
+}
+
+uint64_t Backdrop::Pictures() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return readyCount_;
+}
+
+bool Backdrop::OwnPicture() {
+  std::lock_guard<std::mutex> lock(deviceMutex_);
+  return pictureState_ == PictureState::Opening || pictureState_ == PictureState::Up;
+}
+
+// The interface's thread: an ask handed to the picture's thread and waited for. A picture still being opened is waited
+// for first (its Open ends by itself); false when there is no picture of its own, or its thread ended meanwhile.
+bool Backdrop::AskDevice(DeviceAsk ask, Recovered* result) {
+  std::unique_lock<std::mutex> lock(deviceMutex_);
+  deviceCv_.wait(lock, [this] { return pictureState_ != PictureState::Opening; });
+  if (pictureState_ != PictureState::Up) return false;
+  deviceAsk_ = ask, deviceAnswered_ = false;
+  deviceCv_.wait(lock, [this] { return deviceAnswered_ || pictureState_ != PictureState::Up; });
+  if (!deviceAnswered_) {  // (the thread ended with the ask unserved)
+    deviceAsk_ = DeviceAsk::None;
+    return false;
+  }
+  if (result) *result = deviceResult_;
+  return deviceAnswer_;
+}
+
+bool Backdrop::LetGoOfLostDevice() { return AskDevice(DeviceAsk::LetGo, nullptr); }
+bool Backdrop::LoseDeviceForTest() { return AskDevice(DeviceAsk::Lose, nullptr); }
+Backdrop::Recovered Backdrop::RecoverDevice(bool takeMapAsGone) {
+  Recovered r;
+  AskDevice(takeMapAsGone ? DeviceAsk::RecoverNoMap : DeviceAsk::Recover, &r);
+  return r;
+}
+
+#ifdef MOHO64UI_WORLD_PICTURE
+// The picture's thread, between two frames: an ask of the interface's thread done and answered. True while the
+// picture has no device to draw with (lost, or let go of and not made again yet): the thread then draws nothing.
+bool Backdrop::ServeDevice(render::WorldPicture& picture) {
+  DeviceAsk ask;
+  {
+    std::lock_guard<std::mutex> lock(deviceMutex_);
+    ask = deviceAsk_;
+  }
+  if (ask == DeviceAsk::None) return deviceLetGo_ || deviceLost_;
+  bool answer = true;
+  Recovered r;
+  if (ask == DeviceAsk::LetGo) {
+    answer = picture.LetGoOfLostDevice();
+    deviceLetGo_ = answer;
+  } else if (ask == DeviceAsk::Lose) {
+    answer = picture.LoseDeviceForTest();  // (its next frame notices)
+  } else {
+    r.own = true;
+    r.ok = picture.RecoverDevice(&r.error);
+    if (r.ok && ask == DeviceAsk::RecoverNoMap) r.ok = false, r.error = "a check: its map is taken to be gone";
+    r.lost = !r.ok && picture.DeviceLost();
+    const render::WorldPicture::RecoverNumbers n = picture.LastRecoverNumbers();
+    r.seconds = n.seconds, r.deviceSeconds = n.deviceSeconds, r.mapSeconds = n.mapSeconds, r.deviceTries = n.deviceTries;
+    answer = r.ok;
+    if (r.ok) {
+      // (the host's part, as after the map was first opened: the evening is this program's switch on the world, and
+      // the world is another object now; nothing else of this picture is set on its world)
+      Dress(picture);
+      if (const render::World* world = picture.world()) r.timeOfDay = world->timeOfDay, r.cloudCover = world->cloudCover;
+      deviceLetGo_ = false;
+      deviceLost_ = false;
+      std::lock_guard<std::mutex> lock(deviceMutex_);
+      deviceReason_.clear();
+    } else if (!r.lost) {
+      // (a device, but the map could not be opened again: this picture shows nothing more and its thread ends; the
+      // menu goes on without its background and says so, GameSession::RecoverPictures)
+      running_ = false;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(deviceMutex_);
+    deviceAsk_ = DeviceAsk::None;
+    deviceAnswer_ = answer, deviceResult_ = r, deviceAnswered_ = true;
+    // (its map gone: this picture is no longer one of the program's from now, not only once the thread has taken it
+    // down, which lasts seconds: the next ask must not wait for it)
+    if (!running_) pictureState_ = PictureState::Ended;
+  }
+  deviceCv_.notify_all();
+  return deviceLetGo_ || deviceLost_;
+}
+#endif
+
 void Backdrop::Run() {
+  // (however this thread ends, an ask of its picture's device no longer waits for it)
+  struct Ended {
+    Backdrop* self;
+    ~Ended() { self->SetPictureState(PictureState::Ended); }
+  } ended{this};
 #ifdef MOHO64UI_WORLD_PICTURE
   using Clock = std::chrono::steady_clock;
   while (running_ && !begun_) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -211,6 +336,7 @@ void Backdrop::Run() {
   render::WorldPicture picture;
   picture.SetVulkan(vulkan_);
   picture.SetTextureDetail(textureDetail_);
+  if (!shaderCache_.empty()) picture.SetShaderCache(shaderCache_);  // (checks: --shader-cache)
   std::string error;
   auto t0 = Clock::now();
   if (!picture.Open(vfs_, map_, &error)) {
@@ -219,6 +345,7 @@ void Backdrop::Run() {
     return;
   }
   Dress(picture);
+  SetPictureState(PictureState::Up);
   Logf(LogLevel::Info, "moho64ui: the menu's background: %s, ready after %.1f s", map_.c_str(),
        std::chrono::duration<double>(Clock::now() - t0).count());
   // (For pictures of it: MOHO64UI_BACKDROP_AT=<seconds> starts that far along the camera's way.)
@@ -228,6 +355,12 @@ void Backdrop::Run() {
   auto shownSince = start; // when the pictures began (again): they come in from black
   std::vector<uint32_t> work;  // the next picture, made outside the lock, then swapped with ready_
   while (running_) {
+    // (the graphics device lost: what the interface's thread asks of this picture, done here between two frames; no
+    // frame is drawn while the picture has no device. The renderer's request 71 B.)
+    if (ServeDevice(picture)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
     auto frameStart = Clock::now();
     int w = 0, h = 0;
     {
@@ -258,6 +391,16 @@ void Backdrop::Run() {
     double t = hold_ ? 0.0 : std::chrono::duration<double>(frameStart - start).count();
     const render::Camera camera = WayAt(picture, t + along);
     const std::vector<uint32_t>& pixels = picture.Draw(camera, w, h, t * 10.0);
+    // (one call a frame: the frame just drawn found the graphics device gone. What Draw gave is its last picture
+    // again, not a new one; the interface's thread sees DeviceLost and has every picture of the program made anew.)
+    if (picture.DeviceLost()) {
+      {
+        std::lock_guard<std::mutex> lock(deviceMutex_);
+        deviceReason_ = picture.DeviceLostReason();
+      }
+      deviceLost_ = true;
+      continue;
+    }
     if (pixels.size() == static_cast<size_t>(w) * static_cast<size_t>(h)) {
       // Darker than the world is, so the menu's own signs stand out; the picture comes in over
       // its first second and a half.

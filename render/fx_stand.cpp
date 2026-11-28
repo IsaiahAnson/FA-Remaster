@@ -12,6 +12,7 @@
 #include "effect_files.h"
 #include "script/script_state.h"
 #include "world.h"
+#include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
 namespace {
@@ -51,10 +52,10 @@ __fxVectorMeta.__index = function(v, k)
   if k == 'x' then return rawget(v, 1) elseif k == 'y' then return rawget(v, 2) elseif k == 'z' then return rawget(v, 3)
   elseif k == 'w' then return rawget(v, 4) end
 end
-__fxVectorMeta.__newindex = function(v, k, x)
-  if k == 'x' then rawset(v, 1, x) elseif k == 'y' then rawset(v, 2, x) elseif k == 'z' then rawset(v, 3, x)
-  elseif k == 'w' then rawset(v, 4, x) else rawset(v, k, x) end
-end
+-- [vecfield] a write to a field a vector does not hold raw (v.x = n, v.foo = n, a Vector's v[4] = n) does nothing, as
+-- in the game: there the vector's __newindex is a C function, and the game's patched table write calls a __newindex
+-- only when it is a Lua function. v[1] = n writes, and v.x reads.
+__fxVectorMeta.__newindex = function(v, k, x) end
 function Vector(x, y, z) return setmetatable({x or 0, y or 0, z or 0}, __fxVectorMeta) end
 function Vector2(x, y) return setmetatable({x or 0, y or 0}, __fxVectorMeta) end
 pcall(doscript, '/lua/system/utils.lua')  -- (first: class.lua takes table.empty from it as it loads)
@@ -532,6 +533,7 @@ void FxStand::Update(World& world, double now, Vec3 right, const std::function<f
       const Vec3 along{-right.z, 0, right.x};
       const float step = setup_.decalSize * 1.25f, first = -0.5f * step * static_cast<float>(setup_.decals.size() - 1);
       world.decals.remastered = sides_.size() == 2 ? side.remastered : lookRemastered;
+      world.decals.addingGames = true;  // ([steep] as the game's own, not the map's)
       for (size_t i = 0; i < setup_.decals.size(); ++i) {
         const Vec3 at = place(setup_.at + along * (first + step * static_cast<float>(i)), side);
         const std::string& name = setup_.decals[i];
@@ -540,6 +542,7 @@ void FxStand::Update(World& world, double now, Vec3 right, const std::function<f
                       : world.decals.Add(name, at, setup_.decalSize, setup_.decalSize, 0, 0, now, 0)))
           fprintf(stderr, "render: --fx-decal: no decal %s\n", setup_.decals[i].c_str());
       }
+      world.decals.addingGames = false;
       world.decals.remastered = lookRemastered;
     }
     if (again) {
@@ -680,10 +683,12 @@ void FxStand::Update(World& world, double now, Vec3 right, const std::function<f
         if (personalShield_) {
           const double age = now - side.lastHit;
           const bool hit = age >= 0 && age < 1;
-          if (!own.any || (own.hitOnly && !own.capsule && hit)) built = 3;
+          // ([shieldhit] World::personalShieldsAtRest off, the modern look: only while hit, fading with the hit)
+          const bool onlyHits = world.ShieldOnlyHits(shieldUnit_);
+          if ((!own.any && (!onlyHits || hit)) || (own.hitOnly && !own.capsule && hit)) built = 3;
           if (own.any && own.capsule) built = 1;
           if (built > 2 && hit) {
-            built = 3.001f + 0.9f * static_cast<float>(age);
+            built = (onlyHits ? 5.001f : 3.001f) + 0.9f * static_cast<float>(age);
             hitAt = &side.hitPoint;
           }
         }

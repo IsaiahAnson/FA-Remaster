@@ -192,7 +192,7 @@ std::vector<Unit*> CommandableUnits(Sim& sim, const std::vector<uint32_t>& ids, 
     if (!e) continue;
     bool okay = true;
     if (Army* a = e->army) {
-      if (a->outOfGame) okay = false;
+      if (a->outOfGame) okay = sim.DefeatedArmyTakesOrders() && sim.CheatsEnabled();  // (ours: the game option)
       else if (!(sim.commandSource != 0xff && HasSource(a, sim.commandSource))) okay = sim.CheatsEnabled();
     } else {
       okay = sim.CheatsEnabled();  // 0x7493c2
@@ -267,7 +267,8 @@ void CommandStream::CountIds(const Sim& sim, const std::vector<uint32_t>& ids) {
     ++n.asked;
     const Entity* e = sim.FindEntityById(id);
     if (!e) ++n.missing;
-    else if (const Army* a = e->army; a && (a->outOfGame || !(sim.commandSource != 0xff && HasSource(a, sim.commandSource))))
+    else if (const Army* a = e->army; a && ((a->outOfGame && !sim.DefeatedArmyTakesOrders()) ||
+                                            !(sim.commandSource != 0xff && HasSource(a, sim.commandSource))))
       ++n.refused;
   }
 }
@@ -562,6 +563,7 @@ void CommandStream::Apply(Sim& sim, int type, const std::string& payload) {
       RetargetAttackTasks(sim, *c);
       RetargetPatrolTasks(sim, *c);
       RetargetMobileBuildTasks(sim, *c);
+      RetargetCaptureTasks(sim, *c);
       RefreshGuardTasks(sim, *c);
       GuardRepairChildrenCommandEvent(sim, *c, nullptr);
       GuardWalksCommandEvent(sim, *c);
@@ -594,7 +596,12 @@ void CommandStream::Apply(Sim& sim, int type, const std::string& payload) {
       if (!e || !sim.OkayToMessWith(e->army)) break;
       auto c = StreamCommand(sim, id);
       if (!c || !OkayCommand(sim, *c) || e->kind != Entity::Kind::Unit || e->dead) break;
-      if (!RemoveCommandFromUnit(sim, static_cast<Unit*>(e), *c)) unhandled("RemoveCommandFromQueue (factory queue)");
+      // (0x749970: in the unit's own queue -> removed there; else, when its builder's rally queue holds it
+      // (vt+0x2c), removed there (vt+0x34); else nothing)
+      Unit* u = static_cast<Unit*>(e);
+      // (a command neither queue holds: nothing, as the original. Seen: MP1's 17, orders already done when the
+      // player's removal arrives; ours counted them as a gap until batch 134)
+      if (!RemoveCommandFromUnit(sim, u, *c)) RemoveFactoryCommand(u, *c);
       break;
     }
     case 20: {  // DebugCommand 0x6e4d80 -> Sim::ExecuteDebugCommand 0x749da0
@@ -618,7 +625,8 @@ void CommandStream::Apply(Sim& sim, int type, const std::string& payload) {
       if (!sim.CheatsEnabled()) break;  // 0x749a93
       int top = lua_gettop(L);
       lua_pushcfunction(L, ScriptTraceback);
-      lua_getglobal(L, fn.c_str());
+      lua_pushstring(L, fn.c_str());  // (raw: an unknown name must not raise outside the pcall below)
+      lua_rawget(L, LUA_GLOBALSINDEX);
       if (!PushSerializedLua(L, arg)) lua_pushnil(L);
       prof::NextSource(L, prof::kSimCallback);  // (MOHO64_PROFILE only)
       if (lua_pcall(L, 1, 0, top + 1) != 0)
@@ -639,7 +647,7 @@ void CommandStream::Apply(Sim& sim, int type, const std::string& payload) {
         break;
       }
       lua_pushstring(L, "DoCallback");
-      lua_gettable(L, -2);
+      GetTableProtected(L, -2);
       lua_remove(L, -2);
       lua_pushstring(L, name.c_str());
       if (!PushSerializedLua(L, data)) lua_pushnil(L);

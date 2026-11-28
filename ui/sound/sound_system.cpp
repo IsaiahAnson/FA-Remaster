@@ -9,6 +9,7 @@
 #include <cstring>
 #include <thread>
 
+#include "core/hostfs.h"
 #include "core/log.h"
 #include "core/vfs.h"
 
@@ -23,9 +24,19 @@ float Linear(float decibels) { return decibels <= -95.0f ? 0.0f : std::pow(10.0f
 
 // Where a file of the game's file system is on disk (the file system names it for scripts'
 // error messages: "@" and the path).
+// Off Windows that name is the engine's display form (backslashes, small letters), which no file function of the
+// system finds: the file as the system has it, found without regard to letter case as every other read of the
+// game's files is (hostfs::Resolve). Until 2026-11-14 the name went to mmap and fopen as it was: on Linux every wave
+// bank was read whole into the program's own memory (400 MB of them) and the streamed music had no wave ("the cue's
+// wave is not there"). Found by the first runs in WSL (ui/tests/sound_banks.lua; docs/ui-platforms.md).
 std::string HostPath(const Vfs* vfs, const std::string& vpath) {
   std::string chunk = vfs->ChunkName(vpath);
-  return chunk.empty() ? chunk : chunk.substr(1);
+  if (chunk.empty()) return chunk;
+#if defined(_WIN32)
+  return chunk.substr(1);
+#else
+  return hostfs::Resolve(chunk.substr(1));
+#endif
 }
 
 }  // namespace
@@ -205,9 +216,14 @@ SoundSystem::WaveBank* SoundSystem::LoadWaveBank(const std::string& key, const s
 std::shared_ptr<WaveData> SoundSystem::GetWave(WaveBank* bank, int index) {
   if (index < 0 || index >= static_cast<int>(bank->info.entries.size())) return nullptr;
   const WaveEntry& e = bank->info.entries[static_cast<size_t>(index)];
-  if (e.tag != 0 || e.bits != 16 || e.channels < 1 || e.channels > 2) {
+  // (a rate under 1000 or no samples at all, the review of 2026-11-09, toolkit M6: a damaged or odd bank of a mod. The
+  // mixer steps through a wave by its rate; with a rate of 0 or 1 its loop never ended, under the mixer's lock: the
+  // game stood still. Such a wave is refused here, said once, and the sound stays silent.)
+  if (e.tag != 0 || e.bits != 16 || e.channels < 1 || e.channels > 2 || e.rate < 1000 || e.length < 2u * static_cast<uint32_t>(e.channels)) {
     std::string key = bank->info.name + "#" + std::to_string(index);
-    if (!complained_[key]) Logf(LogLevel::Warning, "moho64ui: sound: wave %s has a format that is not built (tag %d, %d bits)", key.c_str(), e.tag, e.bits);
+    if (!complained_[key])
+      Logf(LogLevel::Warning, "moho64ui: sound: wave %s has a format that is not built or is damaged (tag %d, %d bits, %d channels, %d samples a second, %u bytes)",
+           key.c_str(), e.tag, e.bits, e.channels, e.rate, e.length);
     complained_[key] = true;
     return nullptr;
   }
@@ -430,12 +446,16 @@ int SoundSystem::PlayCue(const std::string& bankName, const std::string& cueName
   // A category that is full: the new sound takes the oldest one's place, or is not played. The
   // old one goes over the category's fade out (the music's 200 ms; none: at once). (The new one's
   // fade in is not built: only the Ambient category has one, and it has no limit.)
+  // The limit is on the category's SOUNDS, and the oldest sound goes with all of its tracks (until 2026-11-12 the
+  // voices were counted, so a category of sounds with two tracks was full at half its limit, and only one voice of
+  // the oldest sound went). A category's own sounds only: the sounds of the categories inside it are not counted
+  // toward it (whether the sound library counts them there was not read).
   if (category >= 0) {
     const Category& cat = categories_[static_cast<size_t>(category)];
     int oldest = 0;
     if (cat.maxInstances < 255 && mixer_.CountOf(category, &oldest) >= cat.maxInstances) {
       if (!cat.replaceOldest) return 0;
-      mixer_.FadeOut(oldest, static_cast<float>(cat.fadeOutMs));
+      mixer_.FadeOutSound(oldest, static_cast<float>(cat.fadeOutMs));
     }
   }
 
@@ -481,7 +501,8 @@ int SoundSystem::PlayCue(const std::string& bankName, const std::string& cueName
     float decibels = sound.volume + between(e.volumeMin, e.volumeMax);
     if (position && IsHumCategory(category)) decibels += kHumTrim;  // (set by ear: see kHumTrim)
     float cents = static_cast<float>(sound.pitch) + between(static_cast<float>(e.pitchMin), static_cast<float>(e.pitchMax));
-    int voice = mixer_.Add(wave, Linear(decibels), std::pow(2.0f, cents / 1200.0f), e.loops == 255 ? -1 : e.loops, category, e.timeMs);
+    int voice = mixer_.Add(wave, Linear(decibels), std::pow(2.0f, cents / 1200.0f), e.loops == 255 ? -1 : e.loops, category, e.timeMs,
+                           voices.empty() ? 0 : voices.front());
     if (!voice) continue;
     if (auto t = timeCurves(e)) mixer_.SetTimeCurves(voice, std::move(t));
     if (position) mixer_.Place(voice, left, right);
@@ -564,7 +585,17 @@ void SoundSystem::SetListener(const float eye[3], const float focus[3], const fl
 }
 
 int SoundSystem::PlayAt(const std::string& bank, const std::string& cue, const float position[3]) {
+  if (!worldOn_) return 0;  // (the world's sounds are switched off: SetWorldEnabled)
   return PlayCue(bank, cue, false, position);
+}
+
+void SoundSystem::SetWorldEnabled(bool on) {
+  if (on == worldOn_) return;
+  worldOn_ = on;
+  if (on) return;  // (the running sounds start again from UpdateWorld, where they can be heard)
+  for (auto& entry : placed_) Stop(entry.first, true);
+  placed_.clear();
+  for (auto& entry : loops_) entry.second.handle = 0;
 }
 
 void SoundSystem::SetLoop(uint32_t entity, const std::string& bank, const std::string& cue, const float position[3]) {
@@ -592,7 +623,9 @@ void SoundSystem::StopWorld() {
   for (auto& entry : placed_) Stop(entry.first, true);
   placed_.clear();
   loops_.clear();
+  goneLoops_ = 0;  // (no running sound is left: the most ever counted stays, for the tests)
   listening_ = false;
+  worldOn_ = true;  // (a world ended: the next one's sounds are on, whatever a score screen switched off)
 }
 
 // What the game's curves by "CameraDistance" and "Duck" give now (decibels). The camera's
@@ -646,6 +679,7 @@ void SoundSystem::ApplyGains() {
 // hearing starts, one that has gone out of it ends.
 void SoundSystem::UpdateWorld() {
   ApplyGains();
+  if (!worldOn_) return;  // (switched off: no running sound starts)
   for (auto& entry : loops_) {
     Loop& loop = entry.second;
     auto placed = placed_.find(loop.handle);
@@ -832,9 +866,25 @@ bool SoundSystem::Pause(const std::string& category, bool pause) {
   return true;
 }
 
+int SoundSystem::ResumeAll() {
+  int n = 0;
+  for (size_t i = 0; i < paused_.size(); ++i)
+    if (paused_[i]) paused_[i] = false, ++n;
+  if (n) UpdateCategories();
+  return n;
+}
+
 bool SoundSystem::OpenDevice() {
   if (!device_) device_ = OpenOutputDevice(&mixer_);
   return device_ != nullptr;
 }
+
+void SoundSystem::RunWithoutDevice() {
+  if (!device_) device_ = OpenSilentDevice(&mixer_);
+}
+
+std::string SoundSystem::DeviceState() const { return device_ ? device_->State() : std::string(); }
+
+void SoundSystem::CloseDevice() { device_.reset(); }
 
 }  // namespace moho::ui::sound
