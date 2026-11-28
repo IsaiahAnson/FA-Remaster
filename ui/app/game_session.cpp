@@ -2092,7 +2092,8 @@ bool GameSession::SaveGame(lua_State* L, const std::string& file, int extra, std
   u32(static_cast<uint32_t>(details.size()));
   out += details;
   out += saveRecord_;
-  // (written beside it first, then put in its place: a save that fails half-way leaves the one before)
+  // (written beside it first, then put in its place: a save that fails half-way leaves the one before. `file` is in
+  // the saved games' folder with a save's extension: moho64ui_SaveGame checks it, SaveFileAllowed)
   std::error_code ec;
   const std::filesystem::path path = PathOf(file);
   if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
@@ -2111,7 +2112,8 @@ bool GameSession::SaveGame(lua_State* L, const std::string& file, int extra, std
     return false;
   }
   std::filesystem::rename(tmp, path, ec);
-  if (ec) {  // (a file in the way that rename would not replace)
+  std::error_code kind;
+  if (ec && std::filesystem::is_regular_file(path, kind)) {  // (a save in the way that rename would not replace)
     std::filesystem::remove(path, ec);
     std::filesystem::rename(tmp, path, ec);
   }

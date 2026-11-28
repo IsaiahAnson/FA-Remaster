@@ -10,9 +10,11 @@
 -- runner checks those two lines are there and that "its state differs" is not.
 --   moho64ui --init <init.lua> --prefs <a copy> --import-prefs none --stage frontend --lua ui/tests/savegame.lua
 --            --lua-again --game-lua ui/tests/savegame.lua --frames 30000 --log out.log
---            -- /savefile <a scratch folder>/test.SCFASaveGame [/savemap SCMP_009 | X1CA_001] [/saveat 20]
+--            -- /savename test [/savemap SCMP_009 | X1CA_001] [/saveat 20]
 -- (from Git Bash with MSYS_NO_PATHCONV=1 and C:/ paths: else its "/..." words are made into paths)
--- /savefile is required (the test writes nowhere else); /savemap is a skirmish map (with the computer's rush AI in the
+-- /savename is required: the save's name, in the saved games' folder of the --prefs copy's folder (savegames/
+-- moho64ui_test/<name>.SCFASaveGame or .SCFACampaignSave, GetSpecialFilePath, as the game's Save dialog names it; a
+-- save goes nowhere else). /savemap is a skirmish map (with the computer's rush AI in the
 -- other slots) or a campaign operation (difficulty 2, its own faction choice); /saveat is the game time of the save.
 -- /savefaction uef (an operation): its faction choice is answered first (the dialog's UEF button), the commander sent
 -- once the opening is over, and the save made after that (at /saveat or 10 s after the order, the later); each load
@@ -23,8 +25,10 @@ local function arg(name)
     local a = GetCommandLineArg(name, 1)
     return a and a[1]
 end
-local file = arg("/savefile")
 local map = arg("/savemap") or "SCMP_009"
+local saveName = arg("/savename")
+local file = saveName and GetSpecialFilePath("moho64ui_test", saveName,
+    string.find(map, "CA_", 1, true) and "CampaignSave" or "SaveGame")
 local saveAt = tonumber(arg("/saveat") or "20")
 local faction = arg("/savefaction")
 local phaseKey = "moho64ui_test_savegame"
@@ -66,7 +70,7 @@ if not rawget(_G, "SessionIsActive") or not SessionIsActive() then
     -- a front end: the first (start the game) or the one after load 1 (load the save from the main menu)
     local n = GetPreference(phaseKey)
     if not file then
-        LOG("TEST note: no /savefile given: skipped")
+        LOG("TEST note: no /savename given: skipped")
         finish()
         return
     end
@@ -130,6 +134,13 @@ local function first(n)
     local focus = GetFocusArmy()
     check("the player has an army", focus > 0, true)
     check("a save with no file is an error", pcall(moho64ui_SaveGame), false)
+    -- a save only into the saved games' folder, as a saved game (the path comes from scripts, a mod's among them)
+    local outside, outsideWhy = moho64ui_SaveGame(GetSpecialFolder("SaveGame") .. "../outside.SCFASaveGame")
+    check("a save outside the saved games' folder is refused", outside, false)
+    LOG("TEST note: " .. tostring(outsideWhy))
+    local other, otherWhy = moho64ui_SaveGame(GetSpecialFolder("SaveGame") .. "moho64ui_test/notes.txt")
+    check("a save that is no saved game's file is refused", other, false)
+    LOG("TEST note: " .. tostring(otherWhy))
     check("no saved game loads here", loadingAtStart, false)
     if faction then
         -- the opening's first part ends asking for a faction: answered, then its second part (the commander gates in)

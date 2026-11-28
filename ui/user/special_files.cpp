@@ -352,15 +352,39 @@ int l_LoadSavedGame(lua_State* L) {
   return failed("InternalError", "a saved game of the original game cannot be loaded by FA Remastered (only its own saves)");
 }
 
+// Whether a save may be written to `file`: only into the saved games' folder (FolderOf: savegames/ under the player's
+// folder, a profile's folder in it or deeper) and only as a saved game (.SCFASaveGame, .SCFACampaignSave). The path
+// comes from the interface's scripts, a mod's among them, and a save writes there and replaces what is there; the
+// game's own dialogs name their files with GetSpecialFilePath (FileOf), always in that folder. The folder and the
+// file are taken as the system finds them (links and "..", the case of the names): what is left must stay under it.
+bool SaveFileAllowed(lua_State* L, const std::string& file, std::string* why) {
+  const char* extension = nullptr;
+  std::error_code ec;
+  const fs::path root = fs::weakly_canonical(PathOf(FolderOf(L, "SaveGame", &extension)), ec).lexically_normal();
+  if (ec || root.empty()) return *why = "the saved games' folder is not found", false;
+  fs::path to = fs::absolute(PathOf(file), ec);
+  if (!ec) to = fs::weakly_canonical(to, ec).lexically_normal();
+  if (ec || !to.has_filename()) return *why = "not a file's name", false;
+  std::string ext = TextOf(to.extension());
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (ext != ".scfasavegame" && ext != ".scfacampaignsave")
+    return *why = "a saved game's name ends in .SCFASaveGame or .SCFACampaignSave", false;
+  fs::path inside = to.lexically_relative(root);
+  if (inside.empty() || inside == "." || *inside.begin() == "..")
+    return *why = "a game is saved only into the saved games' folder (GetSpecialFolder('SaveGame'))", false;
+  return true;
+}
+
 // moho64ui_SaveGame(file [, extra]) -> true, or false and the reason: the running game is written to `file` as a saved
-// game (saved_game.h), the table `extra` (plain values: the camera's settings, the save's name) kept with it. Ours:
-// the game's InternalSaveGame (ui/data/hook/lua/userInit.lua) calls it.
+// game (saved_game.h), the table `extra` (plain values: the camera's settings, the save's name) kept with it; `file`
+// only in the saved games' folder (SaveFileAllowed). Ours: the game's InternalSaveGame (ui/data/hook/lua/userInit.lua)
+// calls it.
 int l_SaveGame(lua_State* L) {
   const std::string file = luaL_checkstring(L, 1);
   if (!lua_istable(L, 2)) lua_settop(L, 1), lua_newtable(L);
   const auto& save = UserState::From(L)->config().saveGame;
   std::string why = "there is no game here to save";
-  if (!save || !save(L, file, 2, &why)) {
+  if (!SaveFileAllowed(L, file, &why) || !save || !save(L, file, 2, &why)) {
     Logf(LogLevel::Warning, "moho64ui: saving the game to %s failed: %s", file.c_str(), why.c_str());
     lua_pushboolean(L, 0);
     lua_pushstring(L, why.c_str());
