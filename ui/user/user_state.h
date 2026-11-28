@@ -122,6 +122,12 @@ class UserState {
     // read none back): the screenshot of the report by hand (report.cpp). False, and `got` never called, where the
     // program draws into no window. Unset: none.
     std::function<bool(std::function<void(const std::vector<uint8_t>& rgba, int w, int h)> got)> captureWindow;
+    // Saved games (ours: a game's recorded orders, resumed by playing them again; saved_game.h). saveGame writes the
+    // running game to `file`, the table at stack index `extra` (the camera, the save's name) kept with it; unset: no
+    // game here to save. loadSave starts the saved game in `file` (from the front end at once; from a game's state
+    // the host leaves the game first); false with the reason. Unset: none can be loaded from this state.
+    std::function<bool(lua_State* L, const std::string& file, int extra, std::string* why)> saveGame;
+    std::function<bool(lua_State* L, const std::string& file, std::string* why)> loadSave;
     // Whether a launched game is loading (the front end's WorldIsLoading(); unset: never).
     std::function<bool()> worldLoading;
     // Which step of a load is running (moho64ui_LoadStep, for the loading screen's line: Chris, 2026-11-27, the
@@ -459,6 +465,10 @@ void RequestSessionRestart();
 // The host leaves the running game for its replay between two frames (TakeSessionRequest gives 3; the score
 // screen's "watch this moment": GameSession::AskWatchMoment keeps which replay and where).
 void RequestSessionWatch();
+// The host leaves the running game between two frames and loads the saved game `file` (LoadSavedGame in a game's
+// state): request 4; TakeSessionLoad gives the file once.
+void RequestSessionLoad(const std::string& file);
+std::string TakeSessionLoad();
 // The world interface provider and a running session's facts (session_bindings.cpp).
 void RegisterSessionBindings(lua_State* L);
 // Units as the interface sees them, selection (user_units.cpp). RefreshUserUnits brings them up
@@ -480,6 +490,16 @@ void RegisterSoundBindings(lua_State* L);
 // same gate keeps the tests' made-up time of the graphics card (moho64ui_SetFrameCostForTests, FrameCostMeter).
 void AllowTestFileWrites(bool allowed);
 bool TestFileWritesAllowed();
+// The scripts' own sounds (PlaySound, PlayVoice, PlayTutorialVO) give nil and play nothing while on: a saved game's
+// orders played again up to its beat (GameSession::LoadSave), whose syncs reach the new interface's scripts. Ours.
+void SetScriptSoundsQuiet(bool quiet);
+// While a saved game is loaded (GameSession::LoadSave): the simulation callbacks its record holds (SimCallback's Func
+// and its Args, serialized), in order, so that the interface's scripts know which of their questions to the player the
+// record answers already (moho64ui_SavedGameLoading; our factionselect.lua hook). loading false: none is. Ours.
+struct SavedGameCallback {
+  std::string func, args;
+};
+void SetSavedGameLoading(bool loading, std::vector<SavedGameCallback> callbacks = {});
 // GetSpecialFiles, LaunchReplaySession and their kin: replays and saved games (special_files.cpp).
 void RegisterSpecialFileBindings(lua_State* L);
 void InstallUnitCategoryFunctions(lua_State* L);

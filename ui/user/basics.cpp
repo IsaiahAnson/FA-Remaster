@@ -395,6 +395,15 @@ bool ExitRequested() { return g_exitRequested; }
 void RequestExit() { g_exitRequested = true; }
 void RequestSessionRestart() { g_sessionRequest = 2; }
 void RequestSessionWatch() { g_sessionRequest = 3; }
+namespace {
+std::string g_sessionLoad;  // (request 4's saved game)
+}  // namespace
+void RequestSessionLoad(const std::string& file) { g_sessionLoad = file, g_sessionRequest = 4; }
+std::string TakeSessionLoad() {
+  std::string file = std::move(g_sessionLoad);
+  g_sessionLoad.clear();
+  return file;
+}
 int TakeSessionRequest() {
   int request = g_sessionRequest;
   g_sessionRequest = 0;
