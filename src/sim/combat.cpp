@@ -21,6 +21,8 @@
 #include "core/dmath.h"
 #include "core/workers.h"
 #include "sim/combat.h"
+#include "sim/describe.h"
+#include "sim/events.h"
 #include "sim/write_trap.h"
 
 #include <algorithm>
@@ -4056,6 +4058,14 @@ struct AttackData {
   // first entry; a guard's or a patrol's own command for their child attacks), marked started (+0x154 = 1, 0x5f2ae7)
   std::weak_ptr<UnitCommand> cmd;
 };
+// For the unit inspector (sim/describe.h): reads the attack task's data, writes only *out.
+void DescribeAttackData(const BuildTask& t, TaskDataDescription* out) {
+  if (!t.adata) return;
+  const AttackData& d = *t.adata;
+  out->data = 2;
+  out->result = d.result;
+  out->listening = d.listening;
+}
 
 namespace {
 void RelinkSuspendedAttackThread(Unit* u) {
@@ -4860,6 +4870,7 @@ int TickFireAt(Sim& sim, Unit* u, BuildTask& t) {
           if (nuke) sim.CallMethod(sim.L(), u, "OnNukeLaunched", 0);
           SetTarget(sim, w, target);
           FireNow(sim, w);
+          if (sim.events) sim.events->Launched(*u, nuke, tp);  // (sim/events.h: reads only)
           t.state = 3;
         }
         t.waitUntil = sim.tick() + 2;  // return 3

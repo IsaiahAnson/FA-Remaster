@@ -28,7 +28,7 @@ before a change, to measure the change again (no suite job runs it unless the la
 | `CAPTURE_FRAME` | test | the frame (300 unless given) at which `--window-capture`'s and the second window's pictures are taken | tests/dualhead.lua's runs |
 | `BUILD_DATE` | test | `<date>`: the build's date as `moho64ui_Build()` says it (the main menu's line "build of ..."), in place of the commit's: the stored pictures of the menu stay the same from day to day | pictures |
 | `NO_BOX` | test | `1`: an installed copy that cannot start (FAF not found) says so in the log only, without its message box | installed |
-| `REPORT_FOLDER` | test | `<folder>`: the automatic crash report is written there, not onto the Desktop (the tests': never the lab's own Desktop) | report |
+| `REPORT_FOLDER` | test | `<folder>`: the automatic crash report is written there, not onto the Desktop (the tests': never the lab's own Desktop); the same folder stands for the Desktop of the report by hand, the settings files and Open a Report's list (`moho64ui_ReportFile`) | report, report_ask.sh, report_open.sh |
 | `REPORT_PICTURE_MAX` | test | `<bytes>`: the most the screenshot of a report by hand may weigh before it is halved (6,000,000 without it; `user/report.cpp`) | window_checks (wc_report) |
 | `CRASH_TEST` | test | (`=log`: the fault is taken while the log's lock is held, and the hook's line and the dump must still come) a fault on purpose right after the start's crash set-up, half a line printed the renderer's way before it: the log must hold the crash's lines and that half line after them (`CrashSetBeforeReport(render::LogFlush)`); on Windows the environment block is held from the stack at the fault (the worst case for what a dump catches: the engine's dump since its gate 170 holds none of it) | crash_test.sh (suite job crash_test) |
 | `DEFAULT_LOG` | test | a run without a window writes the default log file, as a window does | suite (the log job) |
@@ -62,6 +62,8 @@ before a change, to measure the change again (no suite job runs it unless the la
 | `PAINT_THREADS` | old way | at most n threads paint a big repaint (`1`: the frame's thread alone) | - |
 | `REAL_TIME` | test | a run without a window is paced by the PC's clock, as a window is | suite/netlat_tools, the network runs |
 | `RECORD_FINGERPRINT` | test | a window's game records its fingerprints too (a run without a window always does) | - |
+| `NO_REPLAY_PROOF` | test | `1`: the replay proof off for every game of the run, as the option Replay Proof off (`app/game_session.h` ReplayProof): no `<replay>.gfp` written, none compared | replay_proof (its case "switch") |
+| `REPLAY_PROOF_WRITE` | test | `1`: a replay played WRITES its fingerprint beside itself (`<replay>.gfp`, written over) instead of comparing with it: a proof made for a replay that has none, and the cost of writing measured on a big recorded game. With `calls` in the value (`1+calls`: writing, `calls` alone: comparing as usual) every call of the proof that hashed is timed and listed in `<file>.gfp.calls.txt` at the end (`<tick> <ms>` a line; the engine's class keeps only the longest) | the replay proof's cost measure (not a suite job) |
 | `REWIND_RELOAD` | old way | a replay's jump back loads the replay again, not the held session | - (the measure's other half) |
 | `REWIND_REOPEN` | old way | a jump back opens the map again, not kept | - (the measure's other half) |
 | `SCREENS` | test | a made-up list of screens (`2560x1440@240,1920x1080@60`) | suite (the screens jobs) |

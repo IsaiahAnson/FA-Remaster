@@ -1,6 +1,8 @@
 // Transports (see transport.h for what the original does). Function names and addresses refer to
 // the FA exe; engine-ref/specs/transport_core.md and transport_tasks.md give the details.
 #include "core/dmath.h"
+#include "sim/describe.h"
+#include "sim/events.h"
 #include "sim/transport.h"
 
 #include <algorithm>
@@ -87,6 +89,27 @@ struct TransportTaskData {
   uint32_t workFrom = 0;
   bool rectHeld = false;  // CUnitCallTeleport+0x39: the unit's o-grid rect is reserved
 };
+// For the unit inspector (sim/describe.h): reads the transport task's data, writes only *out.
+void DescribeTransportData(const BuildTask& t, TaskDataDescription* out) {
+  if (!t.tdata) return;
+  const TransportTaskData& d = *t.tdata;
+  out->data = 4;
+  out->transportKind = d.kind;
+  out->otherRef = d.transport;
+  out->moveRunning = d.moving || d.childMove;
+  out->hasChild = d.child != nullptr || d.work != nullptr;
+  if (d.kind == 1) {  // load: the pickup point, the cargo not yet assigned
+    out->hasPos = true;
+    out->pos[0] = d.pickupPoint.x, out->pos[1] = d.pickupPoint.y, out->pos[2] = d.pickupPoint.z;
+    out->count = static_cast<int>(d.cargo.size());
+  } else if (d.kind == 3) {  // unload: its goal, the units named
+    out->hasPos = true;
+    out->pos[0] = d.goal.x, out->pos[1] = d.goal.y, out->pos[2] = d.goal.z;
+    out->count = static_cast<int>(d.which.size());
+  } else if (d.kind == 2) {
+    out->count = d.retries;
+  }
+}
 
 int TransportTaskChildren(const BuildTask& t, BuildTask** out) {
   int n = 0;
@@ -3826,6 +3849,7 @@ Unit* TransferUnit(Sim& sim, lua_State* L, Unit* u, Army* army) {
   // (ReleaseOccupyGround 0x6a7ab3) does not free the cells the new one stands on. Seen: Engineers 2791, army 1's land
   // factory 0x100000 captured as 0x9 on the same cells.
   u->occupiesGround = false;
+  if (sim.events) sim.events->UnitGiven(*u, *n);  // (sim/events.h: reads only)
   sim.QueueDestroy(u);
   return n;
 }

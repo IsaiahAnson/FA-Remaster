@@ -411,6 +411,9 @@ int main(int argc, char** argv) {
     if (logName.size() > 4) dumpName = logName.substr(0, logName.size() - 4) + ".dmp";
   }
   ui::SetMenuNoticeLog(logName);
+  // (the warnings and errors by kind, with the game tick each kind first and last came at, kept in memory for a report:
+  // core/log.h LogTallyKeep, the debugger's step D; emptied at each new game, GameSession's launches; report.cpp)
+  LogTallyKeep();
   // The machine's block (the report bundle's part (b), 2026-11-15): what this run ran on, before anything else is
   // written, so that a log sent from another PC answers "what machine" by itself. Only where a log is written.
   if (!logName.empty()) ui::LogMachineBlock();
@@ -867,6 +870,9 @@ int main(int argc, char** argv) {
   // (the replay put out to its disk first: the report copies the file as it is, report.cpp; the Replay dialog's copy
   // gains by it too)
   cfg.currentReplay = [&session]() { session.FlushReplay(); return session.currentReplay; };
+  // (the replay proof: moho64ui_ReplayProof("state"), the replay timeline's line and the tests; GameSession::ReplayProofNow)
+  cfg.replayProofState = [&session](lua_State* L) { session.PushReplayProof(L); };
+  cfg.gameWarnings = [&session]() { return session.GameWarnings(); };  // (the report's warnings.txt)
   // (the report's screenshot: what the window shows next, read back by the renderer; none where no window is drawn into)
   cfg.captureWindow = [&session](std::function<void(const std::vector<uint8_t>& rgba, int w, int h)> got) {
     if (!session.DrawsToWindow()) return false;
@@ -1041,7 +1047,7 @@ int main(int argc, char** argv) {
     }
     const bool primaryWindowed = display.overridden ? !fullScreen : primary == "windowed";
     ui::SetupPrimaryAdapterSettings(front->L());
-    ui::SetupSecondaryAdapterSettings(front->L(), primaryWindowed);
+    ui::SetupSecondaryAdapterSettings(front->L());
     // A live window the command line left free: the player's choice (a profile that never chose
     // has the main screen's own mode, the list's default: a full screen there).
     if (windowed && !modeGiven) {
@@ -1067,9 +1073,27 @@ int main(int argc, char** argv) {
     // (CScApp::CreateDevice 0x8d0712: secondary_adapter not "disabled" (0x8d0721..0x8d0755) and primary_adapter not
     // "windowed" (0x8d075a..0x8d0793); the second head added at 0x8d07e8, its mode from secondary_adapter, 0x8d08b3;
     // both full screen, 0x8d082e / 0x8d0838). Decided once here, as the original makes its device once (the option is
-    // restart = true): a second head when the PC has 2 screens or more, the Secondary Adapter names one of them other
-    // than the primary's, and the primary is full screen; it is that screen's own size (a full screen here never
-    // switches the screen's mode). Else one head, and the log says which condition failed (docs/ui-dualscreen.md 3.2).
+    // restart = true): a second head when the PC has 2 screens or more and the Secondary Adapter names one of them
+    // other than the primary's; it is that screen's own size (a full screen here never switches the screen's mode).
+    // Else one head, and the log says which condition failed (docs/ui-dualscreen.md 3.2). Ours, on purpose unlike the
+    // original (Chris, 2026-11-28: "Yes lift the rule"; docs/ui-dualscreen.md part 4): also beside a WINDOWED primary
+    // (our full screens are borderless windows, not the original's exclusive full-screen heads). A windowed primary's
+    // screen is the one its kept place's middle is on (Windows.Main.x / y / width / height, read above when this run
+    // keeps its place), else the main screen (where a new window opens).
+    int primaryScreen = display.screen;
+    if (primaryWindowed) {
+      primaryScreen = 0;
+      if (display.placeKept && display.placeKnown) {
+        const int mx = display.placeX + display.windowedWidth / 2, my = display.placeY + display.windowedHeight / 2;
+        for (size_t i = 0; i < display.screens.size(); ++i) {
+          const ui::DisplayScreen& s = display.screens[i];
+          if (mx >= s.x && mx < s.x + s.width && my >= s.y && my < s.y + s.height) {
+            primaryScreen = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+    }
     // Without a window no second window opens: one head unless MOHO64UI_HEADS=2 (tests: MOHO64UI_HEAD1_SIZE=WxH, else
     // head 0's size). The test window (--second-window / MOHO64UI_SECOND_WINDOW=WxH): head 1 a framed window of that
     // size on the primary's screen, whatever the option and the primary.
@@ -1083,14 +1107,13 @@ int main(int argc, char** argv) {
     if (word == "DISABLED" || word == "OVERRIDDEN") {
     } else if (second < 0) {
       noSecond = "the Secondary Adapter names no screen (" + secondary + ")";
-    } else if (primaryWindowed) {
-      noSecond = "the primary is windowed (the original's rule: a second head only beside a full screen)";
     } else if (display.screens.size() < 2) {
       noSecond = "the PC has one screen";
     } else if (second >= static_cast<int>(display.screens.size())) {
       noSecond = "the Secondary Adapter's screen " + std::to_string(second + 1) + " is not there";
-    } else if (second == display.screen) {
-      noSecond = "the Secondary Adapter names the primary's own screen";
+    } else if (second == primaryScreen) {
+      noSecond = primaryWindowed ? "the Secondary Adapter names the screen of the primary's window"
+                                 : "the Secondary Adapter names the primary's own screen";
     } else {
       display.secondScreen = second;
       if (!windowed) noSecond = "the Secondary Adapter names screen " + std::to_string(second + 1) + ", but there is no window";

@@ -79,13 +79,14 @@ add_library(mohocore STATIC
   src/sim/terrain.cpp src/sim/sim.cpp src/sim/entities.cpp src/sim/effects.cpp src/sim/effect_aliases.cpp src/sim/bp_reflect.cpp
   src/sim/bp_derived.cpp src/sim/skeleton.cpp src/sim/motion.cpp src/sim/air.cpp src/sim/transport.cpp src/sim/navigation.cpp src/sim/hpath.cpp src/sim/landnav.cpp src/sim/formation.cpp
   src/sim/steering.cpp
+  src/sim/describe.cpp
   src/sim/entity_grid.cpp
   src/sim/write_trap.cpp
   src/sim/prop_motor.cpp
   src/sim/ai_threat.cpp
   src/sim/ai_brain.cpp
   src/sim/commands.cpp src/sim/economy.cpp src/sim/build.cpp src/sim/collision.cpp
-  src/sim/combat.cpp src/sim/damage.cpp src/sim/projectile.cpp src/sim/anim.cpp src/sim/intel.cpp src/sim/recorder.cpp src/sim/fingerprint.cpp
+  src/sim/combat.cpp src/sim/damage.cpp src/sim/projectile.cpp src/sim/anim.cpp src/sim/intel.cpp src/sim/recorder.cpp src/sim/fingerprint.cpp src/sim/events.cpp
   src/sim/script_bits.cpp src/sim/command_stream.cpp src/sim/session.cpp src/sim/sim_view.cpp src/sim/sim_snapshot.cpp src/sim/command_writer.cpp src/sim/lockstep.cpp src/sim/ai_personality.cpp src/sim/ai_platoon.cpp
   src/sim/ai_build.cpp src/sim/moments.cpp src/sim/army_stats.cpp
   src/ai/map_analysis.cpp src/ai/scripts.cpp src/ai/unit_index.cpp)

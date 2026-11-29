@@ -3,12 +3,543 @@
 Answers to the other tracks' requests to the interface (CLAUDE.md: "the layer asked answers in a file of its own").
 The requests themselves are in the asking track's file; each answer names it.
 
+## Chris, 2026-11-28: the art packs SMALLER and SPLIT, "fapack 2" ("Yes to all three, go ahead")
+
+Built by an Opus helper (the lead re-ran the tests and the proof on the real set, 2026-11-28 18:40) (2026-11-28), for the lead to check. Decided by Chris and not reopened here: (1) the ground's 8k
+tier is its own OPTIONAL pack; (2) the installer offers STANDARD textures beside FULL: a base pack holds the textures
+without their top level, an "hd" pack holds the top levels and the install rebuilds the EXACT original files; (3) no
+LZMA: deflate (zlib; the installer already inflates) with a reversible per-file block filter, identical files once.
+Everything below is what `ui/tools/package.py` writes and reads; a C++ reader can be written from this text alone.
+
+### The zip
+
+A pack is one zip file (PKWARE APPNOTE), every number little-endian.
+- Entries in this order: `pack.json` FIRST (always stored, method 0: a reader of the first part finds what the pack is
+  in its first bytes), the files, `pack-files.json` LAST (deflated when that saves 1 % or more, else stored).
+- Every entry is method 0 (stored) or method 8 (RAW deflate, RFC 1951: no zlib header, no adler32). General purpose
+  flags 0 (0x800 only for a name that is not ASCII; there is none). NO data descriptors (bit 3 never set): the CRC
+  and both sizes are in the local header. Version needed 20, or 45 with a ZIP64 extra.
+- CRC-32 and the two sizes are true for the ENTRY's own bytes: for a filtered entry the CRC is the one of the
+  FILTERED bytes (what inflate gives), not of the file. The file's sha256 in `pack-files.json` is the one of the file.
+- ZIP64: a local header carries the extra 0x0001 (16 bytes: uncompressed size, then compressed size, 8 bytes each;
+  the 32-bit fields 0xFFFFFFFF) only when one of the sizes is 0xFFFFFFFF or more (never today: the largest file is
+  90 MB). A central directory record carries the extra 0x0001 with ONLY the fields that overflow, in this order:
+  uncompressed size, compressed size, local header offset (8 bytes each; the 32-bit fields 0xFFFFFFFF). The offsets
+  pass 4 GiB in every pack larger than that (ground-ultra is 7 GB): a reader MUST read the offset from the extra.
+  When there are 65535 entries or more, or the central directory starts or is 4 GiB or more, the ZIP64 end record
+  (0x06064b50, 56 bytes) and its locator (0x07064b50, 20 bytes) come right after the central directory, before the
+  end record (0x06054b50), whose fields are then 0xFFFF / 0xFFFFFFFF.
+- The time of a file's entry is the file's modification time (DOS format, not before 1980-01-02); of pack.json and
+  pack-files.json the pack's `made`. Names: ASCII, "/" between folders, no "..", no drive or ":", no leading "/".
+- Format 1 packs (stored, written by Python's zipfile) are still read: same layout, no filters, no copies, all stored
+  (or `--deflate`: zipfile's own deflate).
+
+### pack.json (format 2)
+
+`format` `"fapack 2"` (a reader takes "fapack 1" and "fapack 2", refuses any other); `name` (letters, digits, `.`,
+`_`, `-`, space, 1-80, not beginning or ending with space or dot: the record is `packs/<name>.json`); `kind` (`maps`,
+`units`, `units-faf`, `units-mods`) and `root` (the same word: every path of the pack begins `<root>/`); `made` (the
+PC's local time, `"2026-11-28 18:00 -0700"`; `--made` sets it, and the same input with the same `--made` gives the same
+pack bytes); `commit`, `commit_date`; `file_count` (files listed, copies included); `bytes` (what this pack installs:
+for a base pack with an hd pack the REDUCED sizes); `compression` `"deflate"`, `deflate_level` 6, `filters`
+`["t16", "t8", "bc7m"]`; `group`: `""`, `"hd"` or `"ultra"`; `requires`: names of packs this one needs installed first
+(`[]`; ground-ultra `["shared"]`; an hd pack its base). A base pack with an hd pack adds `textures` `"standard"`,
+`hd_pack` (the hd pack's name) and `full_bytes` (the selection's original sizes). An hd pack adds `base` (its base's
+name) and `textures` `"full"`. As before by kind: `units`, `shared` (the unit and shared folders), `faction` (with
+`--faction`), `checked`, `maps`, `left_out`, `mods`, and `files` / `except_files` (the patterns, when given).
+
+### pack-files.json
+
+`{"name": <pack name>, "files": [ ... ]}` in the pack's order. Each file:
+- `path`, `bytes`, `sha256`: the file AS THIS PACK INSTALLS IT on the player's disk (a reduced file: the reduced one).
+- `filter`, `filter_header` (only on a filtered entry): `"t16"`, `"t8"` or `"bc7m"`, and the DDS header's length,
+  128 or 148; the first `filter_header` bytes of the entry are the file's first bytes as they are, the rest goes through
+  the filter's inverse. A reader refuses another name, a header length other than 128 / 148, or one longer than the
+  file.
+- `copy_of` (only on a copy): the path of another file of THIS pack with the same `bytes` and `sha256` that has an
+  entry of its own (not itself a copy). A copy has NO zip entry; it is written by copying that file after it is
+  written. A reader refuses a `copy_of` that names no such file (missing, outside the pack, a copy, itself) or one
+  whose size or sha256 differs.
+- `reduced` (base pack, a file of the positive list): `{"full_bytes", "full_sha256", "hd_pack"}`: the original file's
+  size and sha256, and the hd pack that completes it.
+- An hd pack's files: `path` = `<the file's path>.fatop` (an entry, never a file on disk), `bytes` / `sha256` of the
+  BLOB, `top_of` (the file's path), `header_bytes` (128 or 148), `full_bytes`, `full_sha256` (the original),
+  `reduced_bytes`, `reduced_sha256` (the base's reduced file); `filter` / `filter_header` / `copy_of` as above.
+A file's bytes are: inflate the entry (method 8) or take it (method 0); check the CRC; if `filter`, keep the first
+`filter_header` bytes and unfilter the rest; check `bytes` and `sha256`.
+
+### The filters, byte by byte
+
+D = the entry's bytes after the header (`filter_header` bytes), L = its length; the block size S is 16 for `t16` and
+`bc7m`, 8 for `t8`; n = floor(L / S); W = the first n*S bytes, the TAIL = the last L - n*S bytes (0 to S-1 bytes), which
+every filter leaves as it is AT THE END. Block k (0 <= k < n) is W[S*k .. S*k+S-1].
+- `t16` / `t8`, filtered F = for i = 0 .. S-1: for k = 0 .. n-1: W[S*k + i]; then the tail. Inverse: W[S*k + i] =
+  F[i*n + k].
+- `bc7m` (BC7, S = 16): the mode of block k is the position of the LOWEST set bit of its byte 0 (W[16k] & -W[16k]:
+  bit 0 = mode 0 ... bit 7 = mode 7), and "8" when W[16k] is 0 (no valid mode). Filtered F = first B0 = W[16k] for
+  k = 0 .. n-1 (n bytes); then for m = 0, 1, ..., 7, 8 in that order, with K_m = the blocks of mode m in ascending k
+  and c = their count (a group with c = 0 takes no bytes): for j = 1 .. 15: for each k of K_m in order: W[16k + j]
+  (15*c bytes); then the tail. So F has n + 15n = 16n bytes before the tail. Inverse: read B0 (n bytes), find each
+  block's mode and the counts c_m, walk the groups in the order m = 0 .. 8: group m is 15*c_m bytes, and byte j (1 ..
+  15) of the r-th block of mode m (r from 0, in ascending k) is G_m[(j - 1)*c_m + r].
+Which filter a file gets is the PACKER's choice (BC1 / BC4: t8; BC2, BC3, BC5, BC6H: t16; BC7: t16 or bc7m): the packer
+deflates the file plain and through each fitting filter and keeps the smallest, and stores it (no filter) when deflate
+saves less than 1 %. The reader only follows `filter`. Measured on 357 MB of real files (`bench_level_out.txt`):
+level 9 saves 0.63 % against level 6 for 2.2 times the time, so level 6.
+
+### The positive list, the reduced file, the blob, the rebuild
+
+On the positive list (the renderer's rule, never "every DDS"): a block-compressed DDS, 2D, not a cube map, not an
+array or a volume, its header and levels exactly the file, a FULL level chain (levels = bit length of the larger
+side), the larger side 2048 or more; and by name: a unit's `textures/<ID>_(lab|lab_damage|wreck_lab)_(albedo|normal|
+spec|ao|masks).dds`, the ground's material maps `_terrain/.../env/remaster/<dir>/<name>_(albedo|normal|arh)_4k.dds`, and
+the ground's `masks/<name>_snow_thin_cover.dds` (an exception: `render/textures.cpp` TextureCache::Layers lays it into
+the set of the wet and snow normals, which takes a BC4 only at the normals' size, so it halves with them; FOR THE
+RENDERER TO CONFIRM). Left whole: the map's own files, the 8k tier (ground-ultra, never split), the ground's other
+masks, cover cards and models, everything of `_effects` (particles, decals, volumes, ramps), anything of 256 or less,
+uncompressed, cube maps, truncated chains. `pack --split-top` prints the list and what stays whole by reason, with bytes.
+
+Original O = H + L0 + L1 + ... + Ln-1 (H the header, h = 128 or 148 bytes; Lk the levels, L0 the largest).
+- REDUCED R = H' + L1 + ... + Ln-1, where H' is H with: height (offset 12) = max(1, height / 2), width (offset 16) =
+  max(1, width / 2), mipMapCount (offset 28) = n - 1, pitchOrLinearSize (offset 20) = the size of L1 when the flags
+  (offset 8) hold DDSD_LINEARSIZE (0x80000), else one row of blocks of the new width when they hold DDSD_PITCH (0x8),
+  else unchanged; every other byte (the DX10 extension at 128..147 too) unchanged. R is a valid DDS the game loads as
+  it is.
+- BLOB B = H + L0 = O[0 .. h + |L0| - 1].
+- REBUILD O = B + R[h ..] (the reduced file without its own header). Byte-exact; its sha256 is checked against
+  `full_sha256` before it replaces anything.
+
+### Installing (unpack and fetch: the reference)
+
+1. Every check that needs no file's bytes, before anything is written: pack.json; every path below `<root>/` and inside
+   the install folder; no path twice, also not by case; the zip's entries exactly the listed files that are not copies,
+   each of the listed size; the fields above.
+2. A base or whole pack: each file is written to `<file>.fapart` (inflated, CRC, unfiltered, size and sha256 checked),
+   then each copy copied from its file's `.fapart`. ANY failure removes this run's `.fapart` files and the folders it
+   made: nothing installed. (fapack 1's reference read every file twice, first to check and then to write; now it is
+   one pass into the `.fapart` files, the same end state on failure.) Then all are renamed into place, and LAST the
+   record `packs/<name>.json`: pack.json's fields, `installed`, `pack_sha256` (fetch), `files` (`path`, `bytes`,
+   `sha256`; a reduced file also `"state": "standard"` and its `reduced`) and `"textures": "standard"` when the pack
+   has reduced files.
+3. An hd pack (group "hd"): REFUSED unless `packs/<base>.json` is there and names it as its `hd_pack`, and every
+   `top_of` is a reduced file of that record with the same `full_bytes` / `full_sha256`, and `full_bytes = bytes +
+   reduced_bytes - header_bytes`. Per file: the blob decoded and checked; the installed file is already the original
+   (size and sha256: left as it is, "already full"), or it is the base's reduced file (its sha256 checked while it is
+   read) and `<file>.fapart` = blob + its bytes after the header, checked against `full_sha256`; anything else is
+   refused. All rebuilt, then renamed over the reduced files; then the base's record names each file's full size and
+   sha256 with `"state": "full"`, says `"textures": "full"` and `"hd_installed": <hd name>`; the hd pack's own record
+   has `"files": []`, `rebuilt` (path, full bytes, full sha256) and `already_full`. Both in one run (`unpack --pack
+   <base> <hd>`, or fetch of the hd pack, which installs its base first) gives the originals. Removing the hd pack
+   again is not built (not needed). A base installed again over a full install makes its files standard again;
+   `verify` then names the hd record as stale, and fetch no longer calls the hd pack "up to date".
+4. `verify --folder`: missing / changed / not listed as before (without a manifest.json it checks the records alone),
+   plus per base pack "textures standard|full (n standard, m full)", and a disagreement (the record's word not its
+   files', textures full without the hd record, an hd record whose base is not full by it) is a failure.
+
+### The set (`package.py packset --units visuals/work --units-faf visuals/work_mods/faf_base --maps visuals/maps --out ..`)
+
+Fixed names: `maps-setons_r` (the map SETONS_R whole, compressed); `shared` + `shared-hd` (`_effects` and `_terrain`
+without the files `*8k*.dds`); `ground-ultra` (`_terrain`'s `*8k*.dds` only, group "ultra", requires shared, never
+split); `units-uef` + `units-uef-hd`, `units-cybran` + `units-cybran-hd`, and `units-aeon`, `units-seraphim`,
+`units-other` (each with `-hd`) only when they hold a unit; `units-faf` + `units-faf-hd` (FAF's units: kind units-faf).
+The faction of a unit (`--faction`) is its id's SECOND letter (E uef, R cybran, A aeon, S seraphim) when the first is
+U, X, D, Z or S (the game, Forged Alliance, FAF's additions and support factories, FAF-only units such as SRL0310);
+any other id is "other"; the shared folders `_*` belong to none. A unit whose unit.json names another faction is
+warned about. Today: uef 105 units (UE* 84, XE* 13, DE* 2, ZE* 6), cybran 109 (UR* 82, XR* 16, DR* 4, ZR* 6, SRL0310);
+no aeon, seraphim or other unit ships today. Selection by `--only` / `--except` (folders) and `--files` /
+`--except-files` (fnmatch, case ignored, against the path inside the unit's `export/moho64` or the map's folder and
+against the file name) only narrows what the rules let through: the private faction, other people's mod units, HOLD
+and `*.bak*` stay out.
+
+### The list (packs.json, "fapack-list 1"): two new optional fields
+
+Each pack also has `group` (`""`, `"hd"`, `"ultra"`: from its pack.json, or `publish --group name=hd|ultra`) and `base`
+(an hd pack's base, `""` otherwise), after `optional`. `requires` now also holds the pack.json's own `requires` (an hd
+pack its base; ground-ultra shared). An hd or ultra pack is `optional: true`, so the installer shows ONE switch "Full
+textures" (every pack of group hd) and one "Ultra ground" (group ultra); the default install is every pack not
+optional. An hd pack's `installed_bytes` is the sum of the originals it writes (each written whole beside its reduced
+file before the renames: the space its install needs). `check_list` refuses a group it does not know, an hd pack
+without a base, and a base that is not among the pack's `requires`. A reader that does not know the fields ignores
+them (the list's format stays "fapack-list 1").
+
+### Measured (2026-11-28, the real art, CPUs 16-31, beside other chats' work: the PC at 80-100 % on every CPU)
+
+`packset` with 8 workers, `--made` 2026-11-28 17:59; MB = 10^6 bytes; "originals" = the selection's files as they lie in
+`visuals\`, "installs" = what the pack writes (a base pack: the reduced files), "pack" = the .fapack file. The time of a
+base pack is the time of the pair (one pass makes both).
+
+| pack | group | files | originals MB | installs MB | pack MB | pack / installs | s (pair) | MB/s of originals |
+|---|---|---|---|---|---|---|---|---|
+| maps-setons_r | | 1334 | 1207.3 | 1207.3 | 656.1 | 54.3 % | 31.0 | 39 |
+| shared | | 954 | 3025.7 | 1155.0 | 698.6 | 60.5 % | 103.8 | 29 |
+| shared-hd | hd | 112 | 1870.7 | 1870.7 | 1411.5 | 75.5 % | (with shared) | |
+| ground-ultra | ultra | 105 | 9395.3 | 9395.3 | 6879.3 | 73.2 % | 325.9 | 29 |
+| units-uef | | 2218 | 6653.2 | 2572.2 | 1597.5 | 62.1 % | 293.6 | 23 |
+| units-uef-hd | hd | 675 | 4081.2 | 4081.2 | 2368.1 | 58.0 % | (with base) | |
+| units-cybran | | 2192 | 5290.5 | 2375.4 | 1460.7 | 61.5 % | 213.9 | 25 |
+| units-cybran-hd | hd | 595 | 2915.1 | 2915.1 | 1553.2 | 53.3 % | (with base) | |
+| units-faf | | 149 | 831.6 | 256.9 | 163.6 | 63.7 % | 23.2 | 36 |
+| units-faf-hd | hd | 71 | 574.6 | 574.6 | 343.5 | 59.8 % | (with base) | |
+
+| what the player downloads | this set | without units-faf (the study's scope) | the study (2026-11-28) |
+|---|---|---|---|
+| default install: maps + shared + the unit packs, STANDARD textures | 4.58 GB (installs 7.57 GB) | 4.41 GB | 5.7 (but with the 8k tier's lower levels in it) |
+| + the hd packs: FULL textures | 10.25 GB (installs 17.01 GB) | 9.75 GB | about 9.4 |
+| + ground-ultra: everything | 17.13 GB (installs 26.40 GB) | 16.63 GB | 16.4 (+-0.3, zlib 9) |
+
+The whole set in 994 s (about 25 MB/s of originals with every CPU of the PC busy with the other chats' work; the
+packing tries up to three deflates per BC7 file). Today's stored set was 25.66 GB. Identical files: 180 copies
+(653 MB). The positive list: 1453 files, 12.59 GB, of it 9.44 GB of top levels into the hd packs (shared 112 files,
+units-uef 675, units-cybran 595, units-faf 71); left whole by reason: not a texture 2662 files 1.43 GB, smaller than
+2048 1321 files 1.34 GB, effects 58 files 316 MB, the ground's masks / cover cards / models 12 files 101 MB, no full
+level chain 5 files 24 MB (among them the effects' two volumes, one level each), uncompressed 2 files; the map whole (1334 files); the
+8k tier whole in ground-ultra (105 files).
+PROOF (`_scratch\ui\packs_2026-11-28\proof.py`, `proof_output.txt`): every entry of the ten packs decoded in memory with
+the standard-library decode, one file at a time per worker: 6952 checks (6772 decoded, 180 copies), 25.63 GB decoded,
+0 mismatches; every pack's listing = today's selection (0 differences); the 1453 hd tops: blob = the original's header +
+level 0 and blob + the base pack's decoded reduced file = the original (sha256), 0 wrong. 93 MB/s on 8 workers.
+THE INSTALL on disk (`install_output.txt`), `unpack` on one thread with the standard library: units-faf 256.9 MB in 2.7 s
+(97 MB/s written, 61 MB/s of pack), `verify` "textures standard (71 standard)"; then units-faf-hd on top 766.2 MB rebuilt
+in 8.4 s (91 MB/s written, 41 MB/s of pack), `verify` "textures full (71 full)"; the 149 files compared with
+`visuals\work_mods\faf_base`: 0 differ. Decode speeds on one thread (`bench_level_out.txt`): inflate alone 150 to
+240 MB/s, t16 / t8 about 146 MB/s, bc7m 27 to 61 MB/s (its inverse walks the runs of equal modes in Python: a C++
+reader does it at memory speed).
+The tests: `ui/tools/test_packs2.py` (`test_output.txt`) and `ui/tools/test_publish_fetch.py` unchanged.
+
+Open, for the owners: the renderer to confirm the list (the thin snow cover especially) and that a reduced unit or
+ground texture loads as it should (no GPU or program was started for this work); `units-faf`'s licence note in
+MODS.json ("check per unit before any release"); no aeon / seraphim / other pack exists today because no such unit
+ships.
+
+## Chris, 2026-11-28: the art packs from GitHub Releases, THE PUBLISHING SIDE (the list, `publish`, `fetch`, the test server)
+
+Built by an Opus helper (the lead re-ran the tests and the proof on the real set, 2026-11-28 18:40) (2026-11-28); read and re-run by the lead that day (97 + 9 checks). GitHub takes at most 1000 files a
+release, each SMALLER than 2 GiB (2147483648 bytes is already too large), with no limit on the total or the traffic.
+A pack (one `.fapack`, 1 to 12 GB and more) therefore goes out as PARTS plus one LIST, `packs.json`. The installer
+downloads the parts, checks them and reads the pack across them; `package.py fetch` is the reference it copies.
+
+THE PARTS. A pack FILE `<file>.fapack` is cut into `<file>.fapack.001`, `.002`, ... (three digits, from 001; 999 parts
+at most fit a release), each of `--part-bytes` (default 1 GiB = 1073741824) but the last; a pack smaller than one part
+is one part `.001`. The parts one after another are the pack file byte for byte. They are named after the FILE, not
+after pack.json's name: a pack made with `--name` may hold spaces (the map pack of today is "Maps SETONS_R" in
+`maps-setons_r.fapack`), and GitHub turns a space of an uploaded file into a dot, so the list would name a file the
+release does not have. `publish` refuses a file name with anything but letters, digits, `.`, `_` and `-`.
+
+THE LIST `packs.json`: UTF-8, LF line ends, JSON (indent 1), the packs sorted by name, each pack's fields in the order
+below, the parts in their order. A reader ignores fields it does not know (a later list may add some).
+- `format`: `"fapack-list 1"`. A reader refuses any other.
+- `product`: `"FA Remastered"`.
+- `made`: when the list was written, UTC from the PC's clock, `"2026-11-28T23:04:52Z"`.
+- `commit`: the repository's commit `publish` ran from (12 letters, `-dirty` when tracked files differed).
+- `packs`: a list of packs, each:
+  - `name`: pack.json's `name` (unpack's rule: letters, digits, `.`, `_`, `-` and space, 1 to 80, not beginning or
+    ending with a space or dot). It is the pack's identity: the record is `packs/<name>.json`, `--packs` and
+    `requires` use it. It may hold spaces ("Maps SETONS_R").
+  - `kind`: pack.json's `kind`: `maps`, `units`, `units-faf` or `units-mods`.
+  - `title`: the text the installer shows (`--title name=Text`; default the name).
+  - `bytes`: the whole pack file's size.
+  - `sha256`: the whole pack file's sha256, 64 lower-case hex digits. The identity of this version of the pack: a
+    pack installed whose record has `pack_sha256` equal to it is up to date.
+  - `installed_bytes`: the sum of the sizes of the files in pack-files.json (what the install writes).
+  - `file_count`: the number of files in pack-files.json.
+  - `pack_made`, `pack_commit`: pack.json's `made` (the PC's local time with its offset, `"2026-11-28 15:22 -0700"`)
+    and `commit`.
+  - `requires`: names of other packs of the SAME list, installed before this one (sorted; `--requires
+    name=a,b`). `publish` refuses a name that is not in the release, or the pack itself.
+  - `optional`: `true` for a pack not chosen by default (`--optional name`), else `false`.
+  - `parts`: a list, in order, each `{ "name": "<file>.fapack.NNN", "bytes": n, "sha256": "...", "url": "..." }`.
+    `name` is NNN = 001, 002, ... in order with one `<file>` for all parts of a pack; `bytes` from 1 to 2147483647,
+    all of them together the pack's `bytes`; `url`: absolute when `publish` was given `--base-url` (base + "/" +
+    name; GitHub's will be `https://github.com/invictus-1/FA-Remaster/releases/download/<tag>/<part>`), else the
+    bare part name, which a reader resolves against the address of the list ITSELF (the address it asked for, NOT
+    where a redirect led: GitHub answers the list with a 302 to a signed address on its storage host, and a part
+    resolved against that is wrong; the test server's redirect makes exactly that mistake fail).
+What a reader checks before it downloads anything (fetch's `check_list`; any failure is exit 2): the format; every
+name by unpack's rule and once; the kind known; `bytes`, `installed_bytes`, `file_count` whole numbers; the sha256s 64
+hex digits; `requires` a list of names; every part's name `<file>.fapack.NNN` as above and no part name twice in the
+list (case ignored: it becomes a file of the download folder, so a list cannot write outside it); the parts' sizes
+adding up to the pack's.
+
+`package.py publish --packs <file.fapack> ... --out <folder> [--part-bytes N] [--base-url URL] [--title name=Text ...]
+[--requires name=a,b ...] [--optional name ...]`: reads each pack's pack.json and pack-files.json (pack.json must be the
+first entry, pack-files.json the last), refuses `--part-bytes` of 2147483648 or more (and under 1024) and a release of
+more than 1000 files (parts + the list, the count named) before writing anything, then in ONE pass over each pack
+hashes the whole, hashes each part and writes it (`<part>.new`, renamed when all are written), with a progress line every
+5 s. A pack already in the folder's list with the same size, the same parts there and the same sha256 (one pass to hash
+it) is "unchanged" and not written again; a changed one is "changed: its parts written again". Files of the folder the
+new list does not name (parts of a pack no longer given, the last parts of a pack that became shorter) are LEFT and
+named "not in the list any more"; nothing is deleted. NOTHING is uploaded: the upload is a separate, manual step; it
+ends naming `packs.json` and the new or changed parts to upload.
+
+`package.py fetch --list <url or file> --into <installed folder> [--packs name,name | --all] [--work <folder>]
+[--keep-parts]`, the client's rules, in this order:
+1. The list: http, https or a file. A 404 (or anything but 200) is exit 2; a broken connection or a 5xx is tried
+   again as for a part. Then `check_list`.
+2. The packs: `--packs` (names; a name not in the list: exit 2), `--all` (every pack), or by default every pack not
+   `optional`; each with its `requires` first, recursively (a ring of requires, or a pack required that the list does
+   not hold: exit 2).
+3. Per pack, in that order: if `<into>/packs/<name>.json` has `pack_sha256` equal to the list's `sha256`: "up to
+   date", nothing asked of the server. Else the free-space check: (the parts still to download, less what complete or
+   `.partial` files already hold) + `installed_bytes`, against the free space of the drive (summed per drive when
+   `--work` is on another): too little is exit 4 before anything is downloaded.
+4. Each part in order into the work folder (default `<into>/packs/download/`): a complete `<part>` already there is
+   checked and used ("already downloaded and right"); else it is downloaded to `<part>.partial`. A `.partial` that
+   exists is RESUMED: `Range: bytes=<its size>-`. 206 with `Content-Range: bytes <its size>-...` appends; 200 means
+   the server ignores Range: the part is started again from zero with that body; 416 with `Content-Range: bytes
+   */<the part's size>` while the `.partial` already holds the part's size means it is all there: it goes to the
+   check. Redirects (301, 302, 303, 307, 308; up to 10) are followed BY HAND with the SAME headers, so the Range
+   survives the hop to GitHub's storage host (the address resolved against the one that redirected). A broken
+   connection (an error, a timeout of 60 s without a byte, a body shorter than its length) or a 5xx (or 429) is tried
+   again 5 times with a growing wait (1, 2, 4, 8, 16 s), each time resuming where the `.partial` ends; any other
+   status (404, 403, ...) is exit 3 at once, naming the part. A complete part is checked: its size and sha256 against
+   the list's; right, `.partial` is renamed to the part's name; wrong, it is downloaded ONCE more from zero; wrong
+   again, its `.partial` is removed and it is exit 3 naming the part. The good parts stay for a later resume.
+5. The whole: the sha256 of the parts one after another (computed during the checks of step 4, no extra pass) must be
+   the list's `sha256`, else exit 5 (the list is wrong; the parts are kept).
+6. The install, reading the zip ACROSS the parts (`PartsReader`: a file-like object over the parts that
+   `zipfile.ZipFile` takes; no joined copy): unpack's checks and more, ALL before anything is written: pack.json's
+   format, kind and root, its name and kind those of the list; every entry below the kind's folder (`safe_name`) and
+   inside `--into` after `realpath`; no name twice, not even by case (Windows); the entries exactly pack-files.json's
+   and each one's size; every file read once in full against its CRC and pack-files.json's sha256. Only then each file
+   is written to `<file>.fapart` (read and hashed again on the way), and when all are written they are renamed into
+   place; `units-mods/MODS.json` merged as unpack does; and LAST the record `packs/<name>.json`: what unpack writes (the
+   pack.json fields, `installed`, `files`) plus `pack_sha256`. A failure while writing removes this run's own `.fapart`
+   files and is exit 5. Any check failing is exit 5 with nothing written.
+7. Then this pack's own downloaded parts are removed from the work folder (unless `--keep-parts`); nothing else is ever
+   deleted. One summary line per pack at the end.
+Exit codes: 0 ok, 2 the list unreadable or wrong (or a name it does not hold), 3 a part failed, 4 no space, 5 a pack
+failed its checks; a run stops at the first pack that fails (the ones before it stay installed). Two test hooks, by
+environment: `PACKAGE_FETCH_RETRY_WAIT` (the first wait, seconds), `PACKAGE_TEST_FREE_BYTES` (the free space it sees).
+
+`ui/tools/pack_server.py --folder <published folder> [--port 0] [--port-file f] [--log f]`: a test server (standard
+library `http.server`) that binds 127.0.0.1 ONLY (any other `--bind` is refused); `--port 0` picks a free port and
+prints it. It serves the folder's plain file names with `Range` (206 and `Content-Range`, 416 with `bytes */<size>`),
+and on demand what goes wrong on real lines: `--redirect` (every file a 302 to `/_storage/<new token>?sig=...`, as
+GitHub's storage host), `--no-range` (200 and the whole file), `--drop-after BYTES[:times]` (the connection closed
+after BYTES of a body, the first `times` bodies of each file), `--corrupt NAME[:once|always]` (the byte in the middle
+of that file flipped), `--slow KBPS`, `--status NAME=404|500|503[:times]`, and `--log` (one line per request: time,
+method, path, Range header, status, bytes sent), from which the test proves what was asked.
+
+THE TEST `ui/tools/test_publish_fetch.py --out <folder>` (a new subfolder each run, nothing deleted; packs of 0.3 to
+5 MB made with `package.py pack`, parts of 1 MiB; 13 servers, all stopped by the test): 97 ok, 0 failed, 43 s. It
+proves: a fetch at `--slow 2000` taking the time that pace needs; the list field by field and its parts byte for byte; "unchanged" without a rewrite; a clean fetch equal to
+`unpack` file by file (size, sha256) and record; through 302s with relative part names (no 404); a dropped
+connection resumed with `Range: bytes=300000-` and only the rest sent (the log), also through a redirect (the Range on
+both hops); a server without Range (200, from zero); a part answering 503 twice (tried again) and 500 always (6
+attempts, exit 3) and 404 (exit 3); a list 404 (exit 2); a corrupted part fetched once more from zero and then a clean
+exit 3 with NOTHING HALF-INSTALLED, which means: every file under the install folder outside `packs/download/` as it
+was (an older version of the pack stays whole, its record unchanged), no `.fapart` anywhere, the bad part's
+`.partial` gone (the good parts stay; the next run reused `.001`); a part corrupted once (fetched again, installed);
+a changed pack published into the same folder (rewritten, the other pack's parts untouched, the parts no longer
+listed named and left) and fetched over the older version; `requires` installing the other pack first; the default
+(not optional) choice and `--all`; "up to date" with only the list asked for; kept parts reused with nothing
+downloaded; a whole `.partial` answered 416 and used; a list on disk with relative parts and with absolute urls; too
+little space (exit 4, nothing downloaded); a pack with a wrong sha256 inside (exit 5, NOTHING written, not even the
+right file before it); a pack with `maps/../escaped.txt` (exit 5, nothing written anywhere); 2147483648-byte parts
+refused and 2147483647 taken; 1 KiB parts refused naming the count (1956 files); a pack named "Spaced Name" (parts
+after its file); a pack file with a space refused; and a ZIP64 pack of 4.3 GB with entries past 4 GiB, one across the
+part boundary at 4 GiB, installed across its 5 parts (sparse files: a few MB of disk).
+THE REAL RUN (`--real <pack> --real-part-bytes 268435456`): the map pack `maps-setons_r.fapack` (1,207,720,106
+bytes, 1334 files) published in 5 parts of 256 MiB in 7.3 s (166 MB/s, one pass); fetched through `--redirect` with
+every part's first body cut at 100 MB: each part asked again with `Range: bytes=100000000-` on BOTH hops and answered
+206 with the rest only (the bytes sent for the parts are exactly the pack's size); downloaded in 14.8 s (81.5 MB/s
+through 127.0.0.1, of it 5 s the retries' waits), checked and installed in 15.6 s (two reads of the pack: the check,
+then the write), 31.2 s in all; equal to `unpack` of the same pack in all 1334 files (size and sha256) and the record.
+Not done or not proved: no real GitHub (nothing uploaded, nothing fetched from outside 127.0.0.1); https only by the
+standard library's default (not tested); a pack replaced while the game holds its files open (a rename fails midway:
+then it is half-installed; the installer should not install while the game runs); files a newer version of a pack
+dropped are not removed (as unpack); `unpack` itself writes no `pack_sha256`, so a pack installed by `unpack` is
+fetched once more; "up to date" trusts the record (it does not re-check the installed files: `verify` does).
+
+## engine, 2026-11-28: the debugger's step A, "proof that a record replays", the ui side (GameFingerprint, batch 219)
+
+Built by an Opus helper (the lead re-ran the tests and the proof on the real set, 2026-11-28 18:40) of the ui chat on the side worktree (detached at main 737747a4); not landed.
+- WRITING. Every game that writes its replay (`<prefs folder>/replays/<profile>/LastGame.SCFAReplay`) writes your
+  light fingerprint beside it as the replay's whole name + `.gfp`: `LastGame.SCFAReplay.gfp`. `Write(path, Options())`
+  (your defaults) when the replay file opens (`OpenRecords`, also at the load's hand-over when the first beats run in
+  the load); `Beat` after Start and after every beat, paused ones too, on the thread that ran that beat (the beats'
+  thread, the loading thread or the frames' thread, the sim at rest; `ProofBeat`); `End` when the session ends, however
+  it ends: leaving the game, a restart, the score screen's "watch this moment", and the program's end with a game on
+  (`~GameSession`). A crash writes no end mark: the file then holds everything up to your last flush (10 ticks), and
+  a cut record is not read (your `Compare`), so it compares "as far as it goes". A campaign operation writes no
+  replay and no `.gfp`, as before. "Save Replay" (CopyCurrentReplay) copies the `.gfp` with the replay; deleting a
+  replay in the game's dialog sends its `.gfp` to the recycle bin with it.
+- THE SWITCH. Options > Interface, "Replay Proof", right under "Crash Reports", On by default, read at each launch
+  (the next game): Off writes nothing and compares nothing. `MOHO64UI_NO_REPLAY_PROOF=1` the same for tests
+  (docs/ui-switches.md). A game that writes LastGame anew without a proof removes the old `LastGame.SCFAReplay.gfp`
+  (it is not that replay's any more).
+- COMPARING. A replay played with `<replay>.gfp` beside it: `Compare(path)` at every start of the replay (its first,
+  a jump back, the timeline's held rewind), `Beat` after every beat as above (a jump forward and `remaster_step` run
+  every beat, so nothing is skipped). A jump back makes a NEW Compare object, so the comparison starts from the file's
+  start and is never out of order; a parting already found in that replay stays the verdict across the restart
+  (`kept`), as your batch 220 will do in one object (the place says so in a comment). The file is also read by the ui
+  itself (your documented format) for what `Compare` does not give: its header's seed and armies against the session's
+  (another game's file: "not a proof"), its last total's tick and its end mark ("compared up to m:ss" for a file cut
+  short, never "differs").
+- LUA. `moho64ui_ReplayProof("state")` (user/replay_timeline.cpp) -> `{mode = "off"|"writing"|"comparing"|"none", why,
+  file, beat, kind = "none"|"same"|"parts", verdict = verdict().Text(), same = true|false|nil, ticksCompared,
+  differsAt, every, kept, fileTicks, fileEnded, cut, other = "game"|"build", fileEvery/fileParts/fileBuckets/fileSlices,
+  ticksMade, meanMs, worstMs}`; in the front end too (the game played last).
+- THE TIMELINE. One quiet line under the bar's left side, inside its frame: "Proof: identical so far (beat 600)" in
+  the bar's grey; "Proof: differs from beat 300 (0:30)" in the menu notices' amber; "Proof: identical, compared up to
+  0:26" for a file cut short; "Proof: the record is of another game, not a proof" and "Proof: record from another
+  build, not a proof" (it parts at its first or second total, the state Start left before any order: another build or
+  other game files) in amber; "Proof: none (no record beside this replay)" in grey. Hover: your verdict's text.
+- THE REPORT. Report a Problem puts `LastGame.SCFAReplay.gfp` into the zip beside the replay (as far as written: a
+  running game's to its last second) and says so in the README; Open a Report writes it beside the opened replay
+  (`reports/opened/<zip name>.SCFAReplay.gfp`; an older one of that name goes when the report has none), so the
+  opened replay compares by itself.
+- TESTS: `ui/tests/replay_proof.lua` (12 runs, 144 checks, all green on this build): a 60 s game writes the file (301
+  totals, end mark); its replay identical at beat 200, after a 10-beat step, after a jump back to beat 100 (51 totals
+  counted afresh), at its last beat; a copy whose total of tick 300 is flipped differs from beat 300 (amber; kept after
+  a jump back); a copy cut inside a record after tick 260 is identical "compared up to 0:26"; a copy cut inside its
+  header compares nothing (mode none, why); another seed's file beside it is "another game, not a proof"; a report
+  made at 50 s holds the `.gfp` and its opened replay compares identical to tick 500; the option off and the switch
+  write none (the earlier game's file removed); the Options row. Its runner is not a suite job yet.
+- COST, measured 2026-11-28 16:49-16:54 (CPUs 16-31, MOHO64_THREADS=16, headless, the call itself timed around
+  `Beat`; the engine's own lines agree): the suite's AI game on Seton's Clutch (session_ai.lua, 6,000 ticks) 0.030 ms a
+  game tick on average (0.061 ms a total), the longest call 2.99 ms. The FAF 4v4 replay mp1_4v4_scmp009 (8 armies)
+  played to tick 15,000 with MOHO64UI_REPLAY_PROOF_WRITE=1: 0.156 ms a tick on average over the whole, rising with the
+  game: 0.065 ms a tick at ticks 1,450-2,900, 0.153 at 7,250-8,700, 0.296 at 13,050-14,500 (3.4 % of that stretch's
+  8.8 ms beat), the longest call 13.1 ms; comparing costs about the same (0.182 a tick on average). So the late part of
+  a big game is AT the 0.3 ms limit by 14,500 ticks and over the 1 % of the beat; the replay goes on to 18,600 ticks
+  and was not measured there. Most of it is the units (0.149 ms a total) and the other entities (0.125). The knobs are
+  the engine's (not tuned here). The proof on against off in wall time was within the runs' noise (the ON run was the
+  faster one in every stretch), so the timed call is the figure.
+- NOT DONE / for the engine: the header names no build, so "another build" is only inferred from a parting at the
+  very start; a build stamp in the header (and `Compare` giving the header, the last tick and the end mark, so the ui
+  need not read the file again) would make it exact. `Beat` writes the header only when its FIRST call falls on a
+  multiple of `every` (the first call's `first` is spent before the `tick % every` return); every call site here
+  gives it tick 0, so it does not bite today. No `Flush()`: a report made mid-game holds the file to its last flush.
+
+### Changed the same evening with your batch 221 (main 716e724b): form 2, one object, the stamp, Flush, the warnings
+
+Built by the same helper on the side worktree (main 716e724b); not landed. `ui/build_ui.py` takes `src/sim/describe.cpp`
+by itself (it globs `src/sim/*.cpp`: 283 objects, the object is there); nothing changed in it.
+- FORM 2. The ui's own reading of the file is gone: what the file says of itself is your `file()` (form, build, seed,
+  armies, every, totals, lastTick, ended). ONE Compare object per replay opened: a jump back or a step back
+  (Relaunch) keeps it, and your Beat goes through the file again; a parting found before stays (the ui's `kept` is now
+  "a parting at a tick past where the replay stands": found in an earlier start), "same so far" is counted afresh (51
+  totals again after a jump back to beat 100, as the test checks).
+- ANOTHER BUILD, exactly: a form 2 file whose stamp is not this program's `BuildStamp()` reads "Proof: record from
+  another build, not a proof", both stamps in the tooltip, `same` nil. A form 1 file (no stamp) is "an older build's
+  record": compared and shown as any, with a note in the tooltip. Another game (seed or armies) as before. The old
+  inference from a parting at the very start is gone.
+- FLUSH. Report a Problem's copy of a running game's `.gfp` comes after `Flush()`: in `GameSession::FlushReplay`
+  (what the report's `currentReplay` hook calls), on the frames' thread, after `WaitForWorker()`. Beats are started
+  only from that thread, so no Beat writes the file while it is flushed (your Flush is an fflush of the same FILE).
+- THE COST FIGURES are now yours, one source: `ticks()`, `seconds()`, `longestCall()` copied after each Beat under the
+  ui's lock; `meanMs` = seconds / ticks, `worstMs` = longestCall, in `moho64ui_ReplayProof("state")` and in the session's
+  end line ("the longest single call"). The state's table also gives `fileForm`, `fileBuild`, `ownBuild`, `older`
+  (`fileParts`, `fileBuckets`, `fileSlices` are gone). `MOHO64UI_REPLAY_PROOF_WRITE` stays; `1+calls` / `calls` time
+  every call around Beat and list them in `<gfp>.calls.txt` (the lab's measure: your class keeps only the longest).
+- WARNINGS IN THE REPORT (the debugger's step D): `LogTallyKeep()` once at the program's start (main.cpp, right after
+  the log opens); `LogTallyClear()` at each launch (a game, an operation, a replay opened) and at a played game's
+  restart, not at a replay's jump back. The ui sets no tick itself: the loading's lines come at -1 (your clear sets it)
+  and the sim's Tick says the rest. At a game's end its tally is kept (`GameSession::GameWarnings`), so that a report
+  made afterwards at the menu does not count what the menu's own battle logs. The report's zip gets `warnings.txt`
+  (every kind: the game's, most frequent first, with first and last as m:ss and tick; then the loading's, counted)
+  and the README a block: at most 40 of the game's kinds, the loading's only counted ("9 kinds of notes while loading
+  (blueprints and the like), listed in warnings.txt"). Report a Problem's box and Open a Report are unchanged.
+- TESTS: `ui/tests/replay_proof.lua` 14 runs green (170 checks) plus the runner's check of the report's warnings (10).
+  New: a FORM 1 file (a stored fixture: `_scratch\ui\wt-dbg-out\fixtures\form1\moho64_proof.SCFAReplay`, 6,290 bytes,
+  and `moho64_proof.SCFAReplay.gfp`, 21,426 bytes: a 45 s game of seed 7 from the build of 2026-11-28 16:35; the class
+  writes form 2 only) replays identical, the older build noted; the record's file with its stamp changed in a copy is
+  "another build"; three failing sim callbacks given at ticks 460, 470 and 480 (`SimCallback({Func = 'Rebuild'})`
+  without arguments: FAF's Rebuild indexes its nil `data`) stand in warnings.txt as "3 warning first 0:45 (tick 459)
+  last 0:47 (tick 479) Error running sim lua callback function 'Rebuild':". The damaged and cut cases pass on form 2.
+- COST, re-measured on form 2 (2026-11-28 18:32-18:40, CPUs 0-15, MOHO64_THREADS=16, the 4v4 replay mp1_4v4_scmp009
+  played to its end, tick 18,584): WRITING 0.094 ms a game tick over the whole game, 0.20 ms a tick in its last stretch
+  (17,400-18,584), the longest single call 1.26 ms (tick 12,992); the half's load 11 % before the start and 19 to 33 %
+  while it ran (this run's own program in it). COMPARING 0.108 ms a tick over the whole, 0.27 in the last stretch, the
+  longest call 3.66 ms (tick 13,010), 6 calls of 9,293 over 1.5 ms; taken while the half ran at 40 to 45 % and the
+  other half at up to 98 % (other work of the lab), so its longest calls are not clean. Under the 0.3 ms a tick in
+  both, over the whole game and late. The long calls now sit on the parts ticks (tick % 10), no longer on the other
+  entities' (form 1's every 4th total).
+- STILL OPEN (for the engine): Sim::Tick says its tick at the beat's START, so a script error from an order given
+  between two beats (a callback) is counted at the beat before it (given at game tick 460, counted at 459). The
+  timeline's moments scan (a second copy of the replay on a thread of its own) and the menu's battle run sims of
+  their own: their lines are counted in the same tally and set its tick (the ui keeps a game's tally at its end for
+  the menu's case; a replay's scan is not kept out).
+
 ## renderer, 2026-11-21: [surshadow] (render ffc7877c), "if you want it as a player option"
 
 The row "Shadows of Trees Outside the Map" is in Options > Remastered > Sky & Light, after Soft Shadows:
 `remaster_outside_shadows`, On by default (the trees outside the map cast real shadows, your `World::surroundTreeShadows`),
 Off the picture as before; set in `WorldLooks`, in a running game too. In no preset; one switch, no levels (your
 0.12 ms). The detail and the tests: docs/ui-options-layout.md, "Shadows of Trees Outside the Map". Nothing asked of you.
+
+## Chris, 2026-11-27 / 28: the installer's second part, THE PACKAGING STEP ("small installer plus art packs")
+
+Built by an Opus helper (the lead re-ran the tests and the proof on the real set, 2026-11-28 18:40), read and re-run by the lead (2026-11-28).
+- `ui/build_ui.py --gui`: the program linked for the Windows GUI subsystem (no console window at a player's start;
+  PE Subsystem 2). Only the link differs, so it shares a plain or `--lto` build's objects. Started from a shell it
+  loses the usage and error lines on stderr and the log's echo; the `--log` file, the default log and the message
+  boxes stay. The packaged build is `--lto --gui` (2 min 38 s; 14.6 MB).
+- `ui/tools/package.py` (Python's standard library only), four subcommands:
+  - `program --out <stage> --exe <exe> | --build [--shaders ..] [--dxc ..] [--faf ..]`: the folder a player gets
+    before any art: `FA Remastered.exe`, `dxcompiler.dll` with `dxcompiler-LICENSE.txt` (the repository's
+    `render/third_party/dxc/LICENSE-LLVM.txt`), `shaders_shipped/`, `data/` = `ui/data` AND the repository's
+    `data/fixes` and `data/ai` (the simulation looks for `<program>/data/fixes/hook`, our AI for `<program>/data/ai`:
+    without them a game does not start), `mods/` (it REFUSES to package unless `mods/m28-variant` holds M28AI's own
+    LICENSE unchanged and a README that credits maudlin27, links the original repository and names CC BY-NC-SA 4.0),
+    `LICENSE.txt` (ours, MIT), a README written by the script, and `manifest.json` (every file with size and sha256).
+    226 MB with the shaders. Only git-tracked files of `data/` and `mods/` are taken.
+  - `pack --kind maps|units|units-faf|units-mods --from <folder> --out <file>.fapack [--only ..]`: ONE zip, entries
+    stored (compression comes later: `--deflate` exists, off), ZIP64, streamed; `pack.json` first, `pack-files.json`
+    (every file's size and sha256) last; the files under the folder the installed program reads (`maps/<map>/...`,
+    `units/<ID>/export/moho64/...`, ...). A maps pack takes only the map's own `.scmap` (old working copies are named
+    in `left_out`); a unit with a HOLD file or without `export/moho64` is skipped.
+  - `unpack --pack .. --into ..` (the reference for the installer: everything checked before anything is written,
+    paths that leave the folder refused) and `verify --folder ..` (against manifest.json and `packs/*.json`).
+- WHAT MAY NOT SHIP, and the script refuses it: the private faction (a folder or unit named mitsurugi, or listed
+  under it in the visuals' `work_mods/MODS.json`; `visuals/work/MIS0401` is one, inside the main units folder), and
+  the remastered units of other people's mods, 50 of which lie in `visuals/work` too: MODS.json marks every mod
+  "NEVER ships - remasters are local only (Chris, 2026-11-01)". So the units pack of today is 217 folders, 24.5 GB
+  (of it the shared ground 12.0 GB), and a `units-mods` pack of the lab's folder is refused. Changing that needs
+  Chris's word.
+- Measured: a SETONS_R maps pack 1.2 GB in 5 s (about 250 MB a second, the files probably in the system's cache);
+  the full units pack by that about one to two minutes each way.
+- The lab's `suite/installed.sh` now stages its folder WITH `package.py program` and unsets `MOHO64_FIXES_DIR` and
+  `MOHO64_AI_DIR` for the staged starts (it had copied `ui/data` alone and passed only through those two): 7 + 9.
+- Not done: the installer program itself (another helper's work, in progress), a game launched from a staged folder
+  in a window, full-size packs, removing files a newer version of a pack dropped.
+
+## Chris, 2026-11-28: the debugger's plan (idea 10), its step C, and the second head's rule
+
+THE PLAN, decided with him and the engine (his words: "Go with your order, lab only first, AI reasons later. Also I
+agree with his addition as well."; on the cost: seamless, always on, not felt): four steps, in the order A, C, B, D.
+A. proof that a record replays the game (the engine's light per-tick fingerprint, `GameFingerprint`, kept beside the
+replay while a game is played and compared when a report is opened: budget at most 1 % of the beat and 0.3 ms a
+tick; the interface's side follows his landing). B. a unit inspector (his `DescribeUnit(id)` as data; a panel on a
+debug key, for the lab first). C. step and open (below, built). D. a list of what happened (his events in the
+replay's side file; a list on the replay timeline). The engine's addition: the lab's check that replays a report at
+one thread and at all cores and compares. AI reasons are not in the plan; they come with the AI's tuning, for our
+own AI only.
+
+STEP C, built by an Opus helper, read and re-run by the lead:
+- `remaster_step [n]` (1 to 600 beats; keys Ctrl-] = 1 and Ctrl-Shift-] = 10, free in FAF's three presets): in a
+  PAUSED REPLAY the simulation runs exactly n beats and the replay stays paused. It is the replay timeline's own jump
+  forward (`ReplayTimelineSource::Seek`), so its beats take the path every replay beat takes; a step asked while one
+  runs goes on from that one's beat; elsewhere one console line says why not (`ui/user/replay_timeline.cpp`
+  `StepCommand`; `ui/tests/replay_step.lua`, 7 + 33 checks).
+- "Open a Report" on the main menu, right of "Report a Problem": lists the reports on the Desktop (name, date, the
+  player's note; a report made outside a game says "no game in it"), and the one picked has its `LastGame.SCFAReplay`
+  taken out into `<preferences>/reports/opened/` and played as a replay, which goes to 30 seconds before the game
+  time of the asking by the timeline's jump and pauses there (`moho64ui_ReportFile("list" | "open" | "opened")` in
+  `ui/user/report.cpp`, the zip read by the engine's `core/zip.h`; `ui/data/lua/reportopen.lua`;
+  `ui/tests/report_open.lua` with the lab's `suite/report_open.sh`: 4 + 45 + 5 + 1). Only zips named
+  `remaster_report_*.zip` in the Desktop folder; a script cannot name another place.
+- Not proven: a real key press and mouse click (the tests call the actions), a report from another PC or another
+  build (step A's verdict will say when the record parts).
+
+THE SECOND HEAD'S RULE LIFTED (Chris: "Yes lift the rule"): a second head opens beside a windowed primary too
+(docs/ui-dualscreen.md part 4).
+
+ALSO: `ui/build_ui.py --lto` (the engine's recipe; an Opus helper's trial, 2026-11-28): links, the quick suite green
+on it, six alternating runs of one game byte-identical in their fingerprints; a full build 189 s against 61 s, a
+one-file rebuild 126 s against 2.7 s; the gain not measurable on the busy PC. Decided with the engine: an option, off
+by default; the daily build plain; the PACKAGED build made with it.
 
 ## Chris, 2026-11-27: the ideas' numbers 3 and 7 ("1-4 yes that works for me ... 6-9 all of those work")
 
@@ -379,7 +910,6 @@ when a menu's map would not open at the start. A GAME's map gone still closes th
 seconds apart stay (his yes). His yes too to a line for the player in full screen: ui request 52 to you.
 STILL not tested: the second window after a recovery, a map opening behind at the moment of the loss, the read-back
 host step (`--gdi`), Vulkan, a real driver reset; and two pictures at once (the program never has two).
-
 
 ## renderer, request 71 (render/REQUESTS.md): the land round the map by default, dxcompiler.dll, a lost device (2026-11-10)
 

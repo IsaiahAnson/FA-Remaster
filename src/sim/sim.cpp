@@ -1,5 +1,6 @@
 #include "core/fpenv.h"
 #include "sim/entity_grid.h"
+#include "sim/events.h"
 #include "sim/prop_motor.h"
 #include "sim/landnav.h"
 #include "sim/sim.h"
@@ -239,7 +240,11 @@ int l_ArmyIsOutOfGame(lua_State* L) {
 }
 
 int l_SetArmyOutOfGame(lua_State* L) {
-  if (Army* a = S(L)->GetArmy(L, 1)) a->outOfGame = true;
+  Sim& sim = *S(L);
+  if (Army* a = sim.GetArmy(L, 1)) {
+    if (sim.events && !a->outOfGame) sim.events->ArmyOut(*a);  // (sim/events.h: reads only)
+    a->outOfGame = true;
+  }
   return 0;
 }
 
@@ -2081,6 +2086,7 @@ void Sim::ProcessDestroyQueue() {
       Unit* u = static_cast<Unit*>(e);
       if (u->occupiesGround) GroundFreeRect(*this, u);
       if (!u->dead) {
+        if (events) events->UnitLost(*u, nullptr, false);  // (sim/events.h: reads only; a given unit's old body: none)
         AdjacencyLost(*this, L, u);
         CallMethod(L, u, "SetDead", 0);
         u->dead = true;
@@ -3390,6 +3396,9 @@ static void CrashTestHook(lua_State* L, lua_Debug*) {
 }
 
 void Sim::Tick() {
+  // (for the log's count of warnings by kind: the game tick a kind first and last came at, core/log.h; with two sims
+  // in one process the later beat's tick: a report is of one game)
+  LogSetGameTick(static_cast<int>(tick_));
   // The beat in the sim's floating-point state (core/fpenv.h), whatever thread the host runs it on. Seen
   // 2026-10-20: a played game run with MXCSR FTZ + DAZ (as a library could leave a thread) differs from beat 6496
   // (a T1 artillery's orientation x and z decaying to 8.3e-40 / -2.9e-39 become 0) and plays differently after.

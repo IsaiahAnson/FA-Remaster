@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "app/flight_cost.h"
+#include "core/log.h"
 #include "draw/draw.h"
 #include "maui/world_source.h"
 #include "script/lua.hpp"
@@ -236,10 +237,53 @@ class GameSession {
   // running or last played, "" for none.
   std::string userDir;
   std::string currentReplay;
-  // The replay being written put out to its disk now (the report copies the file as it is: report.cpp).
-  void FlushReplay() {
-    if (replay_) std::fflush(replay_);
-  }
+  // The replay being written put out to its disk now, and its replay proof's file (GameFingerprint::Flush; the beats'
+  // thread waited for first, so that no Beat writes the file meanwhile): the report copies both files as they are
+  // (report.cpp).
+  void FlushReplay();
+  // --- The replay proof (ours; the debugger's step A, Chris 2026-11-28: "seamless, always on, not felt"; the engine's
+  // light fingerprint, src/sim/fingerprint.h GameFingerprint, docs/two-copies.md's last section). Every game that writes
+  // its replay (LastGame.SCFAReplay) writes beside it `<the replay's whole name>.gfp` (LastGame.SCFAReplay.gfp): Write
+  // when the replay file opens (OpenRecords), Beat after Start and after every beat on the thread that ran that beat
+  // (ProofBeat), End when the session ends however it ends (End, the program's end: ~GameSession). A replay played with
+  // a `.gfp` beside it compares as it plays: ONE Compare object for the replay opened, kept across its restarts (a jump
+  // back, a step back: the engine's Beat sees the tick go back and goes through the file again from its start; a
+  // parting found before stays the verdict, a "same so far" is counted afresh). Off: the option Replay Proof
+  // (Options > Interface, remaster_replay_proof = 0) or MOHO64UI_NO_REPLAY_PROOF=1, read at each launch (the next game):
+  // nothing written nor compared, and a LastGame.SCFAReplay.gfp of an earlier game is removed when a game writes the
+  // replay over without one. ReplayProof: how it stands, for moho64ui_ReplayProof("state") and the timeline's line.
+  struct ReplayProof {
+    std::string mode = "none";  // "off", "writing", "comparing", "none" (no game, or nothing to compare with)
+    std::string why;            // (none / off: why, in words)
+    std::string file;           // the .gfp written or compared with
+    uint32_t beat = 0;          // the game tick of the last beat seen
+    // comparing: the engine's verdict (kind "none" | "same" | "parts", its Text(), the totals compared, the first tick
+    // whose total differs); kept: that parting was found in an earlier start of this replay and stays the verdict
+    std::string kind = "none", verdict;
+    uint32_t ticksCompared = 0, differsAt = 0, every = 0;
+    bool kept = false;
+    // comparing: what the file says of itself (GameFingerprint::file(): its form, the build that wrote it, its last
+    // total's tick, its end mark: one without was cut short, its `every`), and "game" when its header names another game
+    // (seed, armies) or "build" when its build stamp is not this program's (core/build_stamp.h): then it is no proof
+    // either way. older: a form 1 file (no stamp: an older build's record), compared and shown as any, with a note.
+    uint32_t fileTicks = 0, fileEvery = 0;
+    int fileForm = 0;
+    bool fileEnded = false, older = false;
+    std::string other, fileBuild, ownBuild;
+    // the cost so far, the engine's own figures (GameFingerprint::ticks, seconds, longestCall): the totals made or
+    // compared, their mean and the longest single Beat, in ms
+    uint32_t ticksMade = 0;
+    double meanMs = 0, worstMs = 0;
+  };
+  ReplayProof ReplayProofNow() const;
+  // moho64ui_ReplayProof("state")'s table: {mode, why, file, beat, kind, verdict, same (true / false / nil), ticksCompared,
+  // differsAt, every, kept, fileTicks, fileEnded, cut, other, fileForm, fileBuild, ownBuild, older, fileEvery, ticksMade,
+  // meanMs, worstMs} (user/replay_timeline.cpp; nil fields left out).
+  void PushReplayProof(lua_State* L) const;
+  // The game's warnings and errors by kind for a report (core/log.h LogTallyEntries: counted from the program's start,
+  // emptied at each new game and each replay opened): those of the game running, or of the game played last as they
+  // stood when it ended (kept then, so that what the menu's background does afterwards is not counted in).
+  std::vector<LogTallyEntry> GameWarnings() const;
   // Start a session from a replay file (a host path): its header makes the session, a replay
   // that the player watches (SessionIsReplay; the focus army none), and its command stream gives
   // the orders, beat by beat. False with the reason when it cannot start.
@@ -874,6 +918,21 @@ class GameSession {
   bool fpPlayback_ = false;
   bool Fingerprinting() const { return fp_ && sim_ && (!play_ || fpPlayback_); }
   void FingerprintBeat();
+  // The replay proof (ReplayProof above): what it writes or compares with, made and let go of on this thread with no
+  // beat running; ProofBeat after Start and after every beat, on the thread that ran it (game_session.cpp).
+  struct Proof;
+  std::unique_ptr<Proof> proof_;
+  bool proofOn_ = true;          // (the option and the switch at the last launch)
+  std::string proofOffWhy_;
+  std::string playFile_;         // (the replay file played: its .gfp is compared with)
+  std::string proofNoneWhy_;     // (a replay with nothing to compare with: why)
+  void ReadProofOption(lua_State* L);
+  void OpenProofWrite(const Sim& sim);
+  void OpenProofCompare(const Sim& sim);
+  void EndProof(const Sim* sim, bool replayGoesOn);
+  void ProofBeat(const Sim& sim);
+  std::vector<LogTallyEntry> lastTally_;  // (GameWarnings: the game played last's, kept at its end)
+  bool tallyKept_ = false;
   // A network game (LaunchNetwork; nullptr: a local game or a replay).
   struct Net;
   std::unique_ptr<Net> net_;
