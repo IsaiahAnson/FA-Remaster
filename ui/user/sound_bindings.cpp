@@ -68,11 +68,9 @@ int ToHandle(lua_State* L, int idx) {
   return box ? *box : 0;
 }
 
-bool g_scriptSoundsQuiet = false;  // (SetScriptSoundsQuiet)
-
 int Play(lua_State* L, bool prepareOnly, bool duck = false) {
   std::string bank, cue;
-  sound::SoundSystem* s = g_scriptSoundsQuiet ? nullptr : System(L);  // (quiet: as with no sound system, nil)
+  sound::SoundSystem* s = System(L);
   int handle = s && ReadParams(L, 1, &bank, &cue) ? s->Play(bank, cue, prepareOnly) : 0;
   if (handle && duck) s->Duck(handle);
   if (handle) PushHandle(L, handle);
@@ -370,7 +368,6 @@ int l_GetCueBank(lua_State* L) {
 }  // namespace
 
 void AllowTestFileWrites(bool allowed) { g_testFileWrites = allowed; }
-void SetScriptSoundsQuiet(bool quiet) { g_scriptSoundsQuiet = quiet; }
 bool TestFileWritesAllowed() { return g_testFileWrites; }
 
 void RegisterSoundBindings(lua_State* L) {

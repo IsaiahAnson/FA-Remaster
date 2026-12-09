@@ -18,7 +18,6 @@
 #include <mutex>
 #include <set>
 #include <thread>
-#include <utility>
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
@@ -63,7 +62,6 @@
 #include "user/replay_timeline.h"
 #include "user/events.h"
 #include "user/notices.h"
-#include "user/saved_game.h"
 #include "user/user_state.h"
 #include "sound/sound_system.h"
 
@@ -1658,7 +1656,6 @@ void GameSession::KeepMenuMap(const std::string& map) {
 // interface over it), and the interface is stepped and drawn as ever from then on.
 void GameSession::EndRewind() {
   rewinding_ = rewindArrived_ = false;
-  resumeTick_ = 0;  // (a saved game's hold: its note goes with it)
   freezeAsked_ = frozenTaken_ = false;
   std::vector<uint32_t>().swap(frozen_);
   frozenW_ = frozenH_ = 0;
@@ -1677,16 +1674,10 @@ int GameSession::JumpBackPercent() const {
 // The host's note over the held picture: where the jump goes, and how far the run ahead has got.
 void GameSession::DrawHeld(DrawTarget& target) const {
   if (!rewinding_) return;
-  const uint32_t to = resumeTick_ ? resumeTick_ : seekTo_ ? seekTo_ : back_.to;
+  const uint32_t to = seekTo_ ? seekTo_ : back_.to;
   char text[96];
   const int percent = JumpBackPercent();
-  if (resumeTick_) {  // (a saved game loads: LoadSave; its beats so far, once its session runs)
-    if (resume_ && sim_ && !loadSession_ && resumeBeats_)
-      std::snprintf(text, sizeof text, "Loading saved game %u:%02u ...  %u%%", to / 600, (to / 10) % 60,
-                    std::min<uint32_t>(100, static_cast<uint32_t>(100.0 * resume_->beats() / resumeBeats_)));
-    else
-      std::snprintf(text, sizeof text, "Loading saved game %u:%02u ...", to / 600, (to / 10) % 60);
-  } else if (percent >= 0)
+  if (percent >= 0)
     std::snprintf(text, sizeof text, "Rewinding to %u:%02u ...  %d%%", to / 600, (to / 10) % 60, percent);
   else
     std::snprintf(text, sizeof text, "Rewinding to %u:%02u ...", to / 600, (to / 10) % 60);
@@ -2268,380 +2259,23 @@ bool GameSession::LaunchReplay(lua_State* L, const std::string& file, std::strin
   return true;
 }
 
-// --- saved games (user/saved_game.h): the game's orders so far, played again behind a held picture. Ours. ---
-
-struct GameSession::SavedGame {
-  std::string replay;  // the replay's header, then its stream
-  ReplayHeader header;
-  uint32_t beats = 0, tick = 0;
-  int focusArmy = -1, gameSpeed = 0, fixes = -1, simOrder = -1;
-  bool adjustable = false, createReplay = true;
-  std::string state, camera, map, name;  // (camera: the world camera's SaveSettings, serialised; "" for none)
-};
-
-namespace {
-// The state's tick and total (Fingerprint::StateLine's second and third words: the lua part is kept out of the total).
-std::string StateHead(const Sim& sim) {
-  const std::string line = Fingerprint::StateLine(sim, 0);
-  const size_t a = line.find(' ');
-  if (a == std::string::npos) return line;
-  size_t b = line.find(' ', a + 1);
-  if (b != std::string::npos) b = line.find(' ', b + 1);
-  return line.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
-}
-
-// The mods' uids of a replay header's GameMods (a list of tables with a uid).
-std::vector<std::string> HeaderModUids(lua_State* L, const std::string& mods) {
-  std::vector<std::string> uids;
-  const int top = lua_gettop(L);
-  if (PushSerializedLua(L, mods) && lua_istable(L, -1)) {
-    for (int i = 1;; ++i) {
-      lua_rawgeti(L, top + 1, i);
-      if (!lua_istable(L, -1)) break;
-      lua_getfield(L, -1, "uid");
-      if (lua_isstring(L, -1)) uids.push_back(lua_tostring(L, -1));
-      lua_pop(L, 2);
-    }
-  }
-  lua_settop(L, top);
-  return uids;
-}
-}  // namespace
-
-bool GameSession::ReadSave(lua_State* L, const std::string& file, SavedGame* out, std::string* why) {
-  auto data = hostfs::ReadFile(file);
-  if (!data) {
-    *why = "cannot read " + file;
-    return false;
-  }
-  const std::string& d = *data;
-  auto u32at = [&](size_t at) {
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(static_cast<uint8_t>(d[at + i])) << (8 * i);
-    return v;
-  };
-  if (d.size() < kSavedGameHead || std::memcmp(d.data(), kSavedGameMagic, sizeof kSavedGameMagic) != 0) {
-    *why = "not a saved game of FA Remastered";
-    return false;
-  }
-  const uint32_t version = u32at(8), n = u32at(12);
-  if (version != kSavedGameVersion) {
-    *why = "a saved game of another version of FA Remastered (" + std::to_string(version) + ")";
-    return false;
-  }
-  if (n > d.size() - kSavedGameHead) {
-    *why = "the saved game is cut short";
-    return false;
-  }
-  const int top = lua_gettop(L);
-  if (!PushSerializedLua(L, d.substr(kSavedGameHead, n)) || !lua_istable(L, -1)) {
-    lua_settop(L, top);
-    *why = "the saved game's details cannot be read";
-    return false;
-  }
-  const int info = lua_gettop(L);
-  auto num = [&](const char* key, double otherwise) {
-    lua_getfield(L, info, key);
-    const double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : otherwise;
-    lua_pop(L, 1);
-    return v;
-  };
-  auto str = [&](const char* key) {
-    lua_getfield(L, info, key);
-    std::string v = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    return v;
-  };
-  auto flag = [&](const char* key, bool otherwise) {
-    lua_getfield(L, info, key);
-    const bool v = lua_isnil(L, -1) ? otherwise : lua_toboolean(L, -1) != 0;
-    lua_pop(L, 1);
-    return v;
-  };
-  out->beats = static_cast<uint32_t>(num("beats", 0));
-  out->tick = static_cast<uint32_t>(num("tick", 0));
-  out->focusArmy = static_cast<int>(num("focusArmy", -1));
-  out->gameSpeed = static_cast<int>(num("gameSpeed", 0));
-  out->fixes = static_cast<int>(num("fixes", -1));
-  out->simOrder = static_cast<int>(num("simOrder", -1));
-  out->adjustable = flag("adjustable", false);
-  out->createReplay = flag("createReplay", true);
-  out->state = str("state"), out->map = str("map"), out->name = str("name");
-  out->camera.clear();
-  lua_getfield(L, info, "camera");
-  if (lua_istable(L, -1)) SerializeLua(L, lua_gettop(L), &out->camera);
-  lua_settop(L, top);
-  out->replay = d.substr(kSavedGameHead + n);
-  auto h = ReadReplayHeader(out->replay, why);
-  if (!h) {
-    *why = "the saved game's orders: " + *why;
-    return false;
-  }
-  out->header = *h;
-  if (out->beats == 0) {
-    *why = "the saved game has no beats";
-    return false;
-  }
-  return true;
-}
-
-bool GameSession::CheckSave(lua_State* L, const std::string& file, std::string* why) {
-  SavedGame g;
-  return ReadSave(L, file, &g, why);
-}
-
-// A saved game loads: the same session as the game saved (its header: the map, the armies, the seed, the mods), its
-// orders then played again beat by beat behind a held picture (rewinding_: the held jump back's frames and note,
-// DrawHeld) up to the beat it was saved at, where ResumeReached hands the game to the player.
-bool GameSession::LoadSave(lua_State* L, const std::string& file, std::string* why) {
-  if (sim_ || Loading()) {
-    *why = "a session is running already";
-    return false;
-  }
-  SavedGame g;
-  if (!ReadSave(L, file, &g, why)) return false;
-  SessionDescription session;
-  session.header = g.header;
-  session.replay = false;  // (a game played on: the player's own army, the player's orders once it is through)
-  session.focusArmy = g.focusArmy;
-  session.gameSpeed = g.gameSpeed;
-  session.adjustableSpeed = g.adjustable;
-  session.createReplay = g.createReplay;
-  session.fixes = g.fixes;
-  session.simOrder = g.simOrder;
-  const std::vector<std::string> uids = HeaderModUids(L, g.header.mods);
-  skyNow_ = sky;
-  seed_ = g.header.seed;
-  const int top = lua_gettop(L);
-  if (PushSerializedLua(L, g.header.scenario) && lua_istable(L, -1)) {
-    lua_getfield(L, -1, "Options");
-    if (lua_istable(L, -1)) ReadLookOptions(L, lua_gettop(L));
-  }
-  lua_settop(L, top);
-  profile_ = ProfileName(L);
-  aheadable_ = false;  // (its beats are the saved game's: none run behind a loading screen)
-  playData_.clear();
-  play_.reset();
-  PrepareSession(session, uids);
-  resumeData_ = std::move(g.replay);
-  resume_ = std::make_unique<CommandStream>(resumeData_, g.header.streamOffset);
-  resumeBeats_ = g.beats, resumeTick_ = g.tick;
-  resumeState_ = g.state;
-  resumeCamera_ = g.camera;
-  rewinding_ = true, rewindArrived_ = false;  // (held: the window keeps the picture it has, black from the menus)
-  keepMap_ = false;
-  seekTo_ = 0, seekBack_ = false;
-  back_ = BackClock{};
-  SetScriptSoundsQuiet(true);  // (the operation's voices and the scripts' sounds of the beats played again)
-  {
-    // The simulation callbacks in the record (message 22: the Func's name, then its Args serialized, then the units),
-    // for the interface's scripts while it loads: a question to the player its record answers already (the
-    // operation's faction choice: SimCallback FactionSelection) is not put to them again (moho64ui_SavedGameLoading).
-    std::vector<SavedGameCallback> callbacks;
-    const std::string& s = resumeData_;
-    for (size_t p = g.header.streamOffset; p + 3 <= s.size();) {
-      const size_t len = static_cast<uint8_t>(s[p + 1]) | static_cast<size_t>(static_cast<uint8_t>(s[p + 2])) << 8;
-      if (len < 3 || p + len > s.size()) break;
-      if (s[p] == 22) {
-        const size_t body = p + 3, end = p + len, nul = s.find('\0', body);
-        if (nul != std::string::npos && nul < end) callbacks.push_back({s.substr(body, nul - body), s.substr(nul + 1, end - nul - 1)});
-      }
-      p += len;
-    }
-    SetSavedGameLoading(true, std::move(callbacks));
-  }
-  last_ = std::make_unique<SessionDescription>(session);
-  lastUids_ = uids;
-  lastWasReplay_ = false;
-  lastWasNetwork_ = false;
-  Logf(LogLevel::Info, "moho64ui: loading the saved game %s (\"%s\", %s): %u beats to play again, to tick %u", file.c_str(), g.name.c_str(),
-       g.header.map.c_str(), g.beats, g.tick);
-  return true;
-}
-
-bool GameSession::SaveGame(lua_State* L, const std::string& file, int extra, std::string* why) {
-  if (extra < 0) extra = lua_gettop(L) + extra + 1;
-  if (!sim_ || Loading() || !last_) {
-    *why = "no game is running";
-    return false;
-  }
-  if (play_) {
-    *why = "a replay is not saved (it is a file already)";
-    return false;
-  }
-  if (net_) {
-    *why = "a network game cannot be saved";
-    return false;
-  }
-  if (resume_) {
-    *why = "the saved game is still loading";
-    return false;
-  }
-  if (!saveable_ || saveStreamAt_ == 0 || saveRecord_.size() < saveStreamAt_) {
-    *why = "this game cannot be saved";
-    return false;
-  }
-  WaitForWorker();  // (the beat on its thread through: its Advance is in the record already, its state now the sim's)
-  uint32_t beats = 0;
-  for (size_t p = saveStreamAt_; p + 3 <= saveRecord_.size();) {
-    const size_t len = static_cast<uint8_t>(saveRecord_[p + 1]) | static_cast<size_t>(static_cast<uint8_t>(saveRecord_[p + 2])) << 8;
-    if (len < 3) break;
-    if (saveRecord_[p] == 0) ++beats;
-    p += len;
-  }
-  if (beats == 0) {
-    *why = "the game has not begun yet";
-    return false;
-  }
-  const int top = lua_gettop(L);
-  lua_newtable(L);
-  const int info = lua_gettop(L);
-  auto setNum = [&](const char* key, double v) {
-    lua_pushstring(L, key);
-    lua_pushnumber(L, v);
-    lua_rawset(L, info);
-  };
-  auto setStr = [&](const char* key, const std::string& v) {
-    lua_pushstring(L, key);
-    lua_pushstring(L, v.c_str());
-    lua_rawset(L, info);
-  };
-  auto setFlag = [&](const char* key, bool v) {
-    lua_pushstring(L, key);
-    lua_pushboolean(L, v ? 1 : 0);
-    lua_rawset(L, info);
-  };
-  if (extra > 0 && lua_istable(L, extra)) {
-    lua_getfield(L, extra, "name");
-    if (lua_isstring(L, -1)) setStr("name", lua_tostring(L, -1));
-    lua_pop(L, 1);
-    lua_getfield(L, extra, "camera");
-    if (lua_istable(L, -1)) {
-      lua_pushstring(L, "camera");
-      lua_pushvalue(L, -2);
-      lua_rawset(L, info);
-    }
-    lua_pop(L, 1);
-  }
-  setNum("beats", beats);
-  setNum("tick", sim_->tick());
-  setStr("map", last_->header.map);
-  setNum("focusArmy", last_->focusArmy);
-  setNum("gameSpeed", last_->gameSpeed);
-  setFlag("adjustable", last_->adjustableSpeed);
-  setFlag("createReplay", last_->createReplay);
-  setNum("fixes", sim_->fixes ? 1 : 0);
-  setNum("simOrder", sim_->order == SimOrder::kOriginal ? 0 : 1);
-  setStr("state", StateHead(*sim_));
-  setStr("build", kBuildCommit);
-  std::string details;
-  SerializeLua(L, info, &details);
-  lua_settop(L, top);
-  std::string out(kSavedGameMagic, sizeof kSavedGameMagic);
-  auto u32 = [&](uint32_t v) {
-    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
-  };
-  u32(kSavedGameVersion);
-  u32(static_cast<uint32_t>(details.size()));
-  out += details;
-  out += saveRecord_;
-  // (written beside it first, then put in its place: a save that fails half-way leaves the one before. `file` is in
-  // the saved games' folder with a save's extension: moho64ui_SaveGame checks it, SaveFileAllowed)
-  std::error_code ec;
-  const std::filesystem::path path = PathOf(file);
-  if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
-  std::filesystem::path tmp = path;
-  tmp += ".tmp";
-  std::FILE* f = OpenForWriting(tmp);
-  if (!f) {
-    *why = "cannot write " + file;
-    return false;
-  }
-  const bool written = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  const bool closed = std::fclose(f) == 0;
-  if (!written || !closed) {
-    std::filesystem::remove(tmp, ec);
-    *why = "cannot write " + file;
-    return false;
-  }
-  std::filesystem::rename(tmp, path, ec);
-  std::error_code kind;
-  if (ec && std::filesystem::is_regular_file(path, kind)) {  // (a save in the way that rename would not replace)
-    std::filesystem::remove(path, ec);
-    std::filesystem::rename(tmp, path, ec);
-  }
-  if (ec) {
-    std::filesystem::remove(tmp, ec);
-    *why = "cannot write " + file;
-    return false;
-  }
-  Logf(LogLevel::Info, "moho64ui: the game saved to %s: %u beats, tick %u, %zu bytes (state %s)", file.c_str(), beats, sim_->tick(), out.size(),
-       StateHead(*sim_).c_str());
-  return true;
-}
-
-bool GameSession::LoadSaveFromGame(lua_State* L, const std::string& file, std::string* why) {
-  // (the picture frozen at the ask, kept through the game's end: End lets go of a hold's)
-  std::vector<uint32_t> frozen = std::move(frozen_);
-  const int w = frozenW_, h = frozenH_;
-  End();
-  if (!LoadSave(L, file, why)) return false;
-  frozen_ = std::move(frozen), frozenW_ = w, frozenH_ = h;
-  return true;
-}
-
-// (GetCamera('WorldCamera'):RestoreSettings(the table saved), as the replay timeline's jump back keeps its camera)
-void GameSession::RestoreResumeCamera(lua_State* L) {
-  if (resume_ || resumeCamera_.empty() || !L) return;
-  const std::string camera = std::exchange(resumeCamera_, std::string());
-  const int top = lua_gettop(L);
-  lua_getglobal(L, "GetCamera");
-  lua_pushstring(L, "WorldCamera");
-  if (lua_isfunction(L, -2) && lua_pcall(L, 1, 1, 0) == 0 && !lua_isnil(L, -1)) {
-    const int cam = lua_gettop(L);
-    lua_pushstring(L, "RestoreSettings");
-    lua_gettable(L, cam);
-    lua_pushvalue(L, cam);
-    if (!lua_isfunction(L, -2) || !PushSerializedLua(L, camera) || lua_pcall(L, 2, 0, 0) != 0)
-      Logf(LogLevel::Warning, "moho64ui: the saved game's camera was not put back: %s", lua_isstring(L, -1) ? lua_tostring(L, -1) : "no RestoreSettings");
-  }
-  lua_settop(L, top);
-}
-
-// The saved game's last beat is through (or its orders ran out): the game is the player's from here. The state is
-// checked against the one saved (the same session, the same orders: the same state, as a replay's).
-void GameSession::ResumeReached() {
-  if (!resume_ || !sim_ || BeatRunning() || beatToFinish_) return;
-  if (ResumeLeft() > 0 && !resume_->AtEnd()) return;
-  const std::string now = StateHead(*sim_);
-  if (resume_->beats() < resumeBeats_)
-    Logf(LogLevel::Warning, "moho64ui: the saved game's orders end at beat %u of %u", resume_->beats(), resumeBeats_);
-  if (resumeState_.empty())
-    Logf(LogLevel::Info, "moho64ui: the saved game is loaded: tick %u (no state saved to check)", sim_->tick());
-  else if (now == resumeState_)
-    Logf(LogLevel::Info, "moho64ui: the saved game is loaded: tick %u, the state as saved (%s)", sim_->tick(), now.c_str());
-  else
-    Logf(LogLevel::Warning, "moho64ui: the saved game is loaded at tick %u, but its state differs from the one saved (now %s, saved %s)",
-         sim_->tick(), now.c_str(), resumeState_.c_str());
-  resume_.reset();
-  std::string().swap(resumeData_);
-  resumeBeats_ = 0;
-  resumeState_.clear();
-  SetScriptSoundsQuiet(false);
-  SetSavedGameLoading(false);
-  if (rewinding_) rewindArrived_ = true;  // (the hold ends in the host's next frame: RewindArrived, EndRewind)
-}
-
 // The replay file of a game being played (LastGame), the original's format (the header as the
 // engine's ReadReplayHeader reads it, sim/replay.cpp, then the command stream): so the game's
 // Replay dialog lists it and the original game could open it too.
 void GameSession::StartReplayFile(const SessionDescription& session, const Sim& sim) {
   if (replay_) std::fclose(replay_), replay_ = nullptr;
   if (!session.createReplay && !session.replay) currentReplay.clear();  // (a campaign's operation: none, as the original)
-  // (the replay kept for a save, SaveGame: every local game's, also one that writes no file, a campaign's operation)
-  saveRecord_.clear(), saveStreamAt_ = 0;
-  saveable_ = !session.replay && !net_;
-  if (session.replay) return;
+  if (session.replay || !session.createReplay || userDir.empty() || profile_.empty()) return;
+  std::error_code ec;
+  const std::filesystem::path folder = PathOf(userDir) / "replays" / PathOf(profile_);
+  std::filesystem::create_directories(folder, ec);
+  const std::filesystem::path file = folder / "LastGame.SCFAReplay";
+  replay_ = OpenForWriting(file);
+  if (!replay_) {
+    Logf(LogLevel::Warning, "moho64ui: cannot write the replay %s", TextOf(file).c_str());
+    return;
+  }
+  currentReplay = TextOf(file);
   const ReplayHeader& h = session.header;
   std::string out;
   auto cstr = [&](const std::string& s) { out += s, out.push_back('\0'); };
@@ -2686,18 +2320,6 @@ void GameSession::StartReplayFile(const SessionDescription& session, const Sim& 
     out.push_back(static_cast<char>(0xff));
   }
   u32(h.seed);
-  if (saveable_) saveRecord_ = out, saveStreamAt_ = out.size();
-  if (!session.createReplay || userDir.empty() || profile_.empty()) return;
-  std::error_code ec;
-  const std::filesystem::path folder = PathOf(userDir) / "replays" / PathOf(profile_);
-  std::filesystem::create_directories(folder, ec);
-  const std::filesystem::path file = folder / "LastGame.SCFAReplay";
-  replay_ = OpenForWriting(file);
-  if (!replay_) {
-    Logf(LogLevel::Warning, "moho64ui: cannot write the replay %s", TextOf(file).c_str());
-    return;
-  }
-  currentReplay = TextOf(file);
   std::fwrite(out.data(), 1, out.size(), replay_);
   std::fflush(replay_);
   Logf(LogLevel::Info, "moho64ui: this game's replay is %s", currentReplay.c_str());
@@ -2705,10 +2327,6 @@ void GameSession::StartReplayFile(const SessionDescription& session, const Sim& 
 
 void GameSession::Record(const std::string& bytes) {
   if (bytes.empty()) return;
-  // (a saved game loading: what its beats would record is its own stream, already written after the header,
-  // OpenRecords; the player's orders meanwhile are dropped, RunDueBeats)
-  if (resume_) return;
-  if (saveable_) saveRecord_ += bytes;
   if (replay_) {
     std::fwrite(bytes.data(), 1, bytes.size(), replay_);
     std::fflush(replay_);
@@ -3003,11 +2621,6 @@ void GameSession::End() {
   if (fp_) fp_->End(fpBeats_), fp_.reset();
   if (replay_) std::fclose(replay_), replay_ = nullptr;
   play_.reset();
-  if (resume_) SetScriptSoundsQuiet(false), SetSavedGameLoading(false);  // (a saved game left while it loads)
-  resume_.reset();
-  std::string().swap(resumeData_);
-  std::string().swap(saveRecord_);
-  saveStreamAt_ = 0, saveable_ = false;
   LetGoOfScan(std::move(postgame_));  // (a played game's moments' scan stops: GameMoments)
   if (!relaunching_) {  // (the replay closes: its moments' scan stops, a jump under way with it)
     // (Let go of, not waited for, as the played game's scan above: a scan still loading its copy of the game looks
@@ -3440,7 +3053,7 @@ void GameSession::TakeLoadAhead() {
   pendingSync_ = std::move(a.syncs);
   aheadRanTo_ = a.ranTo;
   if (sounds) ApplyBeatSounds(a.sounds);
-  if (!seekTo_ && !resume_)
+  if (!seekTo_)
     for (const ShakeEvent& e : a.shakes) PostCameraShake(e.position, e.radius, e.maxShakeEpicenter, e.minShakeAtRadius, e.interval);
   leadBeats_ = 0, lead_ = 0;
   Logf(LogLevel::Info,
@@ -3645,15 +3258,6 @@ void GameSession::OpenRecords(const SessionDescription& session, const Sim& sim)
 #endif
     fpBeats_ = 0;
     }
-  }
-  // A saved game loading (LoadSave): its stream so far is this game's too, at once (its beats record nothing as they
-  // are played again: Record), so that the game's replay, its record and a save made later all hold the whole game.
-  if (resume_) {
-    const size_t from = session.header.streamOffset;
-    const std::string_view old = from < resumeData_.size() ? std::string_view(resumeData_).substr(from) : std::string_view();
-    if (saveable_) saveRecord_.append(old);
-    if (replay_) std::fwrite(old.data(), 1, old.size(), replay_), std::fflush(replay_);
-    if (stream_) std::fwrite(old.data(), 1, old.size(), stream_), std::fflush(stream_);
   }
 }
 
@@ -5334,20 +4938,7 @@ bool GameSession::LoadInterfaceRules(lua_State* userState, Sim* sim, const std::
 
 // (--fast-forward's beat, or the replay timeline's jump: seekTo_; a jump back waits for the restart)
 bool GameSession::CatchingUp() const {
-  if (resume_) return sim_ && !BeatRunning() && ResumeLeft() > 0;  // (a saved game's beats played again: LoadSave)
   return sim_ && !BeatRunning() && sim_->tick() < std::max(fastForwardTo, seekBack_ ? 0u : seekTo_);
-}
-
-// (the saved game's beats still to run: its Advances not yet read)
-uint32_t GameSession::ResumeLeft() const {
-  if (!resume_ || resume_->AtEnd()) return 0;
-  return resume_->beats() < resumeBeats_ ? resumeBeats_ - resume_->beats() : 0;
-}
-
-// The beats to run this frame while catching up: up to `most', not past the jump's beat or the saved game's.
-uint32_t GameSession::CatchUpBeats(uint32_t most) const {
-  if (resume_) return std::min(ResumeLeft(), most);
-  return std::min<uint32_t>(std::max(fastForwardTo, seekTo_) - sim_->tick(), most);
 }
 
 void GameSession::AdvanceClock(double seconds) {
@@ -5512,21 +5103,12 @@ bool GameSession::RunDueBeats(bool catchingUp) {
         if (!window) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (a run without a window: no spinning)
         break;
       }
-    } else if (resume_) {
-      if (takeOrders) takeOrders();  // (a saved game loading: the beat's orders are its own, the player's dropped)
     } else if (takeOrders) {
       orders = takeOrders();
     }
     BeatOrdersTaken();  // (the beat's time for maxSP from here, in every game: MaxSimRate)
-    if (resume_) {
-      // (its stream's orders of the beat, then its Advance: as ApplyCommands carried out the player's when it was
-      // played, the stream read the same way, not as a replay's; its last beat through, ResumeReached hands the game
-      // over, and a stream that ends without one leaves this beat to the player, recorded as every beat after)
-      if (!resume_->ApplyUntilAdvance(*sim_)) ResumeReached();
-    } else {
-      Record(orders);
-      if (!orders.empty() && !ApplyCommands(*sim_, orders)) Logf(LogLevel::Warning, "moho64ui: an order was not understood by the simulation");
-    }
+    Record(orders);
+    if (!orders.empty() && !ApplyCommands(*sim_, orders)) Logf(LogLevel::Warning, "moho64ui: an order was not understood by the simulation");
     // (a network game's beat 1 runs here, not before the game's screen: its fingerprint's beat 0 as RunFirstBeat's)
     if (net_ && sim_->tick() == 0 && Fingerprinting()) fp_->Beat(*sim_, 0);
     if (sim_->tick() == 0) ProofBeat(*sim_);  // (the replay proof's tick 0 when the first beat comes this way: after its orders, as a replay's)
@@ -6153,7 +5735,6 @@ void GameSession::Advance(double seconds) {
   }
   if (beatToFinish_) FinishBeat();
   SeekReached();
-  ResumeReached();
   const bool catchingUp = CatchingUp();
   if (catchingUp) follow_.on = false;  // (a jump: no beat to follow until it is over)
   if (catchingUp && back_.to && back_.aheadFrom < 0) back_.aheadFrom = BackSeconds(), back_.aheadTick = sim_->tick();
@@ -6164,17 +5745,16 @@ void GameSession::Advance(double seconds) {
     // below: the tests' frames stay as they were.)
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kHeldChunkMs);
     for (;;) {
-      due_ = CatchUpBeats(10) * 0.1 + 0.01;
+      due_ = std::min<uint32_t>(std::max(fastForwardTo, seekTo_) - sim_->tick(), 10) * 0.1 + 0.01;
       RunDueBeats(true);
       GiveBeatSync();
       if (!CatchingUp() || (play_ && play_->AtEnd()) || std::chrono::steady_clock::now() >= until) break;
     }
     SeekReached();
-    ResumeReached();
     return;
   }
   if (catchingUp) {  // (--fast-forward, for measurements, or a jump of the replay timeline: up to 50 beats a frame until that beat)
-    due_ = CatchUpBeats(50) * 0.1 + 0.01;
+    due_ = std::min<uint32_t>(std::max(fastForwardTo, seekTo_) - sim_->tick(), 50) * 0.1 + 0.01;
   } else {
     AdvanceClock(seconds);  // (after a long stall, catch up by at most a second of beats)
   }
@@ -6182,7 +5762,6 @@ void GameSession::Advance(double seconds) {
   GiveBeatSync();  // (the last beat's sync, now that the next may be running: TakeBeatSync)
   if (begun) return;
   SeekReached();
-  ResumeReached();
 }
 
 void GameSession::DeliverBeatSync() {
@@ -6249,7 +5828,7 @@ void GameSession::StartBeatOnThread() {
   beatBegunAt_ = std::chrono::steady_clock::now();
   // (what the beats' thread needs of this one's for the beat's sounds: see DecideBeatSounds)
   const bool decideSounds = sounds != nullptr;
-  if (decideSounds) loopEntities_ = sounds->LoopEntities(), seekingAtBeat_ = seekTo_ != 0 || resume_ != nullptr;
+  if (decideSounds) loopEntities_ = sounds->LoopEntities(), seekingAtBeat_ = seekTo_ != 0;
   worker_->Start([this, decideSounds] {
     using Clock = std::chrono::steady_clock;
     const auto ts = Clock::now();
@@ -6429,7 +6008,7 @@ void GameSession::NoteBeatHere() {
   // The beat's camera shakes (the engine's ShakeEvents) go to the world's cameras.
   std::vector<ShakeEvent> shakes;
   ShakeEvents(*sim_, &shakes);
-  if (!seekTo_ && !resume_)  // (not while the replay timeline jumps, nor while a saved game is played again)
+  if (!seekTo_)  // (not while the replay timeline jumps)
     for (const ShakeEvent& e : shakes) PostCameraShake(e.position, e.radius, e.maxShakeEpicenter, e.minShakeAtRadius, e.interval);
 }
 
@@ -6444,7 +6023,7 @@ void GameSession::NoteBeatHere() {
 void GameSession::PlayBeatSounds() {
   if (!sounds) return;
   loopEntities_ = sounds->LoopEntities();
-  seekingAtBeat_ = seekTo_ != 0 || resume_ != nullptr;
+  seekingAtBeat_ = seekTo_ != 0;
   std::vector<SoundAction> actions;
   DecideBeatSounds(*sim_, &actions);
   ApplyBeatSounds(actions);
@@ -6577,9 +6156,8 @@ void GameSession::RunFirstBeat() {
   if (worker_) worker_->Wait();
   if (!sim_ || sim_->tick() != 0) return;
   if (net_) return;  // (a network game's beat 1 waits for every client's READY, after the game's screen: RunDueBeats)
-  // (A replay's first beat is its stream's first: what came before the first Advance, then it. So is a saved game's.)
+  // (A replay's first beat is its stream's first: what came before the first Advance, then it.)
   if (play_ && !play_->AtEnd()) play_->ApplyUntilAdvance(*sim_);
-  else if (resume_ && !resume_->AtEnd()) resume_->ApplyUntilAdvance(*sim_);
   if (Fingerprinting()) fp_->Beat(*sim_, 0);  // (beat 0: the state Start left)
   ProofBeat(*sim_);  // (the replay proof's tick 0: the state Start left)
   { const moho::ui::BeatScope watched(sim_->tick() + 1); sim_->Tick(); }  // (the freeze watch: user/events.h)
@@ -6600,7 +6178,6 @@ void GameSession::StartFirstBeat() {
   if (worker_) worker_->Wait();
   if (!sim_ || sim_->tick() != 0 || net_) return;  // (as RunFirstBeat)
   if (play_ && !play_->AtEnd()) play_->ApplyUntilAdvance(*sim_);  // (as RunFirstBeat)
-  else if (resume_ && !resume_->AtEnd()) resume_->ApplyUntilAdvance(*sim_);
   if (Fingerprinting()) fp_->Beat(*sim_, 0);
   ProofBeat(*sim_);  // (as RunFirstBeat; the beats' thread is not running yet)
   if (!worker_) worker_ = std::make_unique<BeatWorker>();

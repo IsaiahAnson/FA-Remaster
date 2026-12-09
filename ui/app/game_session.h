@@ -289,24 +289,6 @@ class GameSession {
   // the orders, beat by beat. False with the reason when it cannot start.
   bool LaunchReplay(lua_State* L, const std::string& file, std::string* why);
   bool playingReplay() const { return play_ != nullptr; }
-  // Saved games (ours; ui/user/saved_game.h). Every local game keeps its replay in memory as it runs (the header,
-  // then every order and beat recorded: also a campaign's operation, which writes no LastGame), and SaveGame writes
-  // it to `file` with the save's facts (the table at `extra` in L: the camera, the name; L is the game's state). Not
-  // for a replay, a network game, or a saved game still loading. CheckSave reads a saved game's file as LoadSave does
-  // and stops there. LoadSave starts the saved game: the session it was (its header, the player's army, its speed,
-  // the script fixes as it had them), its orders played again from beat 1 as the player's own were (Resuming: the
-  // window held, black or the last picture, with the host's note, as a jump back is, Rewinding; the player's orders
-  // and the world's one-shot sounds and the scripts' sounds left out meanwhile), until the beat it was saved at; then
-  // the hold ends and the game goes on from there, its new beats recorded after the old ones. Its state there is
-  // checked against the one saved (the fingerprint's total; a difference is logged). LoadSaveFromGame: the same from
-  // a game that runs (its picture frozen first, FreezePicture: that picture is held), the game ended first.
-  // RestoreResumeCamera: the world camera as it was saved, once, in the game's state L when the hold is over.
-  bool SaveGame(lua_State* L, const std::string& file, int extra, std::string* why);
-  bool CheckSave(lua_State* L, const std::string& file, std::string* why);
-  bool LoadSave(lua_State* L, const std::string& file, std::string* why);
-  bool LoadSaveFromGame(lua_State* L, const std::string& file, std::string* why);
-  bool Resuming() const { return resume_ != nullptr; }
-  void RestoreResumeCamera(lua_State* L);
   // The replay timeline's host side (ours: user/replay_timeline.h) while a replay plays, for its interface; nullptr
   // otherwise. The replay's length is its stream's Advances, counted when it opens; the moments are looked for on a
   // thread of their own from then on (StartMomentScan: the engine's ScanReplayMoments, sim/moments.h), kept
@@ -719,22 +701,6 @@ class GameSession {
   std::unique_ptr<CommandStream> play_;
   bool lastWasReplay_ = false;
   std::string profile_;
-  // The game's replay kept in memory for a save (SaveGame): its header, then what Record writes (saveStreamAt_: where
-  // the stream starts; saveable_: kept for this game, a local one). A saved game being loaded (LoadSave): its replay's
-  // bytes and the stream over them, played in place of the player's orders until resumeBeats_ Advances are through,
-  // and what it was saved with (its tick, the fingerprint's total there, the camera).
-  std::string saveRecord_;
-  size_t saveStreamAt_ = 0;
-  bool saveable_ = false;
-  struct SavedGame;
-  bool ReadSave(lua_State* L, const std::string& file, SavedGame* out, std::string* why);
-  std::string resumeData_;
-  std::unique_ptr<CommandStream> resume_;
-  uint32_t resumeBeats_ = 0, resumeTick_ = 0;
-  std::string resumeState_, resumeCamera_;
-  uint32_t ResumeLeft() const;  // (the beats still to run, 0 when none is loading)
-  uint32_t CatchUpBeats(uint32_t most) const;  // (a catch-up's beats this frame: to the jump's beat or the save's)
-  void ResumeReached();         // after beats: a saved game that got to its beat is resumed
   struct Timeline;
   std::unique_ptr<Timeline> timeline_;
   uint32_t seekTo_ = 0;  // a jump of the timeline under way: the beat it goes to (0: none)

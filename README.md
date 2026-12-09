@@ -370,9 +370,6 @@ unchanged. Details: [ui/README.md](ui/README.md); what is left and in which orde
   score screen; leaving and restarting a game.
 - **Replays:** every game is recorded in the original's replay format and can be played back from
   the game's own Replay dialog.
-- **Saved games:** a skirmish or an operation saved from the game menu and loaded from the main
-  menu, the lobby or the game menu: the game's orders so far are played again up to the moment
-  saved (ours; the original's saves are not loaded, `ui/README.md`).
 - **Sound:** the game's own sound banks read and mixed: interface sounds, music, voices, and the
   world's sounds at their place, heard only where the player's army sees.
 
@@ -383,6 +380,8 @@ unchanged. Details: [ui/README.md](ui/README.md); what is left and in which orde
   the remaster's options in a tab of their own.
 
 In work: the campaign (operations start from the main menu and reach their first objectives).
+
+Not yet: saved games.
 
 ## Platforms
 

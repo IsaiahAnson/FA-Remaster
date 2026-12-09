@@ -126,10 +126,7 @@ The original runs a session's interface in its own script state, separate from t
 - Leaving a game: back to the menu, restart (`ExitGame`, `RestartSession`).
 - Replays: writing one while playing (the command writer already gives the bytes), the replay list,
   playing one with the interface (`LaunchReplaySession`).
-- **Done** (2026-11-28, `ui/tests/savegame.lua`): saved games (`InternalSaveGame`, `LoadSavedGame`),
-  skirmishes and operations: a save is the game's orders so far, a load plays them again behind the
-  picture held up to the beat saved (`ui/README.md`, Replays and saved games). The original's saves
-  (a dump of its simulation) are not loaded.
+- Saved games (`InternalSaveGame`, `LoadSavedGame`): needs the engine to save and load a simulation.
 - The campaign: operation select, briefings, `LaunchSinglePlayerSession`, objectives, cinematics.
 - The console and its commands (`ConExecute`), as far as players and mods use them.
 

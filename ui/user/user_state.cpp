@@ -458,8 +458,6 @@ void UserState::LinkSession(const Config& links) {
   config_.timeline = links.timeline;
   config_.gameMoments = links.gameMoments;
   config_.watchMoment = links.watchMoment;
-  config_.saveGame = links.saveGame;
-  config_.loadSave = links.loadSave;
   config_.net = links.net;
   config_.multiplayer = links.multiplayer;
   SetHeadSize(links.width, links.height);

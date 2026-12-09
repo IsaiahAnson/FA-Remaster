@@ -1,16 +1,8 @@
--- FA Remastered: saved games are ours (ui/user/saved_game.h). The engine cannot write a running simulation out as the original did;
--- a save holds the game's orders so far (its replay, kept as it runs) with the camera and the name, and a load starts the same game
--- again and plays those orders behind a held picture up to the beat saved. moho64ui_SaveGame writes it at once and says whether it
--- worked; the game's dialogs (saveload.lua, QuickSave in gamemain.lua) close their "Saving game..." popup only in this callback, so it
--- is always called, with false and the reason when the save failed ("Save failed! ...").
--- This file is read after the game's /lua/userInit.lua, so after FAF's wrapper of the same function (a cap on the names' length for
--- the original engine's buffers; ours takes any string).
+-- FA Remastered: a save that cannot happen says so. This engine cannot save a simulation yet (docs/ui-roadmap.md; LoadSavedGame
+-- reports the same), and its InternalSaveGame is a stub that never calls back. The game's "Saving game..." popup has no button and
+-- only that callback closes it (saveload.lua, QuickSave in gamemain.lua), so asking for a save left it up until the program was closed.
+-- The callback now gets what a failed save gets, false and the reason, and the game's own dialog shows it ("Save failed! ...").
+-- This file is read after the game's /lua/userInit.lua, so after FAF's wrapper of the same function. It goes when saved games are built.
 _G.InternalSaveGame = function(filename, friendlyFilename, onCompletionCallback)
-    local camera = nil
-    local cam = GetCamera and GetCamera('WorldCamera')
-    if cam then
-        camera = cam:SaveSettings()
-    end
-    local worked, why = moho64ui_SaveGame(filename, { name = friendlyFilename, camera = camera })
-    ForkThread(onCompletionCallback, worked, why)
+    ForkThread(onCompletionCallback, false, "Saved games are not available in FA Remastered yet. Your game is still running.")
 end
