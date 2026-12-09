@@ -1,5 +1,6 @@
 // Unit commands and their Lua bindings (see commands.h).
 #include "sim/air.h"
+#include "core/sim_heap.h"
 #include "sim/commands.h"
 #include "sim/describe.h"
 #include "sim/entity_grid.h"
@@ -330,10 +331,10 @@ bool RefusesUpgradeAgain(Sim& sim, Unit* u, const std::string& bpId) {
 
 void EndMoveTaskReservation(Unit* u) { EndMoveTaskRect(u); }
 
-uint64_t NextCommandCreateSeq() {
-  static std::atomic<uint64_t> n{0};
-  return ++n;
-}
+static std::atomic<uint64_t> g_commandCreateSeq{0};
+uint64_t NextCommandCreateSeq() { return ++g_commandCreateSeq; }
+uint64_t CommandCreateSeq() { return g_commandCreateSeq; }
+void CommandCreateSeqAtLeast(uint64_t n) { g_commandCreateSeq = std::max<uint64_t>(g_commandCreateSeq, n); }
 
 // CUnitCommandQueue::AddCommandToQueue 0x6edd80 (read): the index is the queue's length, except when the queue holds
 // more than one command, the new one is a Patrol or FormPatrol (cmd+0x98 0x10 / 0x12) and so is the head
@@ -1312,6 +1313,7 @@ void StartHead(Sim& sim, Unit* u) {
                     (c.targetId ? ", entity target" : "") + "): the order is finished at once, not carried out");
       std::lock_guard<std::mutex> logLock(logMutex);
       if (dbgTasks) {
+        const simheap::Scope outside(-1);
         const int n = ++notDone[static_cast<int>(c.type)];
         if (notDoneFor.insert({static_cast<int>(c.type), bp}).second)
           Logf(LogLevel::Info, "moho64: tick %u: command %s not carried out for %s (unit %#x, %s%s; x%d for the type)",
@@ -3201,39 +3203,67 @@ int l_GetCurrentMoveLocation(lua_State* L) {
   return 1;
 }
 
-bool CanPath(Sim& sim, Unit* u, const Vec3& to) {
-  if (!u->motion.bp || !u->motion.bp->mobile()) return false;
-  if (u->motion.bp->motionType == kMotionAir) return true;
-  std::vector<Vec3> path;
-  const NamedFootprint& f = UnitFootprint(u);  // (Unit:CanPathTo 0x6cba42: Entity::GetFootprint)
-  if (!sim.navigation().FindPath(f, u->position, to, &path) || path.empty()) return false;
-  // reachable only if the path ends in the goal's cell
-  int gx, gz, ex, ez;
-  GoalCell(f, to.x, to.z, &gx, &gz);
-  GoalCell(f, path.back().x, path.back().z, &ex, &ez);
-  return gx == ex && gz == ez;
-}
-
-int l_CanPathTo(lua_State* L) {
-  Vec3 p;
-  if (!PosArg(L, 2, &p)) luaL_error(L, "CanPathTo: expected a position");
-  lua_pushboolean(L, CanPath(*S(L), U(L), p));
-  return 1;
-}
-
-int l_CanPathToRect(lua_State* L) {
-  luaL_checktype(L, 2, LUA_TTABLE);
-  float r[4];
-  const char* k[4] = {"x0", "y0", "x1", "y1"};
-  for (int i = 0; i < 4; ++i) {
-    lua_pushstring(L, k[i]);
-    lua_gettable(L, 2);
-    r[i] = static_cast<float>(lua_tonumber(L, -1));
-    lua_pop(L, 1);
+// IAiNavigator::CanPathTo (navigator vt+0x3c): an air navigator says yes to anything (0x5a49e0) and leaves *at as it
+// is; a land one searches. (A unit without a navigator: the original reads through a null pointer; no here.)
+bool NavigatorCanPathTo(Sim& sim, Unit* u, const int goal[4], Vec3* at) {
+  if (!u->motion.bp || !u->motion.bp->mobile()) {
+    *at = u->position;
+    return false;
   }
-  Vec3 c{(r[0] + r[2]) * 0.5f, 0, (r[1] + r[3]) * 0.5f};
-  lua_pushboolean(L, CanPath(*S(L), U(L), c));
-  return 1;
+  if (u->motion.bp->motionType == kMotionAir) return true;
+  return LandNavCanPathTo(sim, u, goal, at);
+}
+
+// The one-cell goal at a world position: the footprint's origin cell (fistp(p - size / 2); Unit:CanPathTo
+// 0x6cbb6e..0x6cbbd0, the navigator's CanPathToGoal 0x5a6b66..0x5a6be0)
+void OneCellGoal(const NamedFootprint& f, const Vec3& to, int goal[4]) {
+  GoalCell(f, to.x, to.z, &goal[0], &goal[1]);
+  goal[2] = goal[0] + 1;
+  goal[3] = goal[1] + 1;
+}
+
+constexpr float kNoPos = std::numeric_limits<float>::quiet_NaN();
+
+// Unit:CanPathTo(position or entity) 0x6cb960: two results, whether the unit gets there and where its search ends.
+// First the unit's footprint with IgnoreStructures set (0x6cba5d) at the place itself (SFootprint::FitsAt 0x720aa0):
+// when it does not fit, false and the unit's own position. Then the navigator's search.
+int l_CanPathTo(lua_State* L) {
+  Sim& sim = *S(L);
+  Unit* u = U(L);
+  Vec3 p;
+  if (Entity* e = ToObject<Entity>(L, 2)) p = e->position;
+  else if (!PosArg(L, 2, &p)) luaL_error(L, "CanPathTo: expected a position");
+  const NamedFootprint& f = UnitFootprint(u);
+  int goal[4];
+  OneCellGoal(f, p, goal);
+  const bool air = u->motion.bp && u->motion.bp->motionType == kMotionAir;
+  if (!air || (f.caps & 0x10)) {
+    NamedFootprint over = f;
+    over.flags |= 1;
+    Navigation& nav = sim.navigation();
+    if (!nav.FootprintFits(nav.CellCaps(f, goal[0], goal[1], true), over, goal[0], goal[1])) {
+      lua_pushboolean(L, 0);
+      PushVector(L, u->position);
+      return 2;
+    }
+  }
+  Vec3 at{kNoPos, kNoPos, kNoPos};
+  lua_pushboolean(L, NavigatorCanPathTo(sim, u, goal, &at));
+  PushVector(L, at);
+  return 2;
+}
+
+// Unit:CanPathToRect(min, max) 0x6cbd70: the goal is the rect of cells floor(min) .. ceil(max) (0x6cbe9d..0x6cbf25);
+// the same two results, no test of the place first.
+int l_CanPathToRect(lua_State* L) {
+  Vec3 lo, hi;
+  if (!PosArg(L, 2, &lo) || !PosArg(L, 3, &hi)) luaL_error(L, "CanPathToRect: expected two positions");
+  const int goal[4] = {static_cast<int>(std::floor(lo.x)), static_cast<int>(std::floor(lo.z)),
+                       static_cast<int>(std::ceil(hi.x)), static_cast<int>(std::ceil(hi.z))};
+  Vec3 at{kNoPos, kNoPos, kNoPos};
+  lua_pushboolean(L, NavigatorCanPathTo(*S(L), U(L), goal, &at));
+  PushVector(L, at);
+  return 2;
 }
 
 template <int Which>
@@ -3446,7 +3476,12 @@ int l_nav_CanPathToGoal(lua_State* L) {
     lua_pushboolean(L, 0);
     return 1;
   }
-  lua_pushboolean(L, CanPath(*S(L), N(L)->unit, p));
+  // 0x5a6a80: the navigator's search alone, one result
+  Unit* u = N(L)->unit;
+  int goal[4];
+  OneCellGoal(UnitFootprint(u), p, goal);
+  Vec3 at;
+  lua_pushboolean(L, NavigatorCanPathTo(*S(L), u, goal, &at));
   return 1;
 }
 int l_nav_SetSpeedThroughGoal(lua_State* L) {

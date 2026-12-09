@@ -126,7 +126,8 @@ class HPathTables {
   // engine's fixes and more than one thread); a value given in the environment wins. Its minimum: searches played
   // ahead in a beat (all armies' together), below which none is (on:N overrides).
   void SettleSearchesAhead(bool defaultOn);
-  // Synchronous search (CanPathTo's direct probe, 500 units).
+  // Synchronous search (PathQueue::WorkImmediate 0x765dd0, CanPathTo's direct probe: 500 units); t->result holds the
+  // path to the goal, or to the nearest node found when it answers false.
   bool SearchNow(PathTraveler* t, int budget);
   // Multicore step 2a, before WorkAll: what the queued searches would make lazily, made now: the occupancy grids
   // of their cluster maps and footprints, and with margin > 0 the data of the dirty or stale clusters within
@@ -136,7 +137,7 @@ class HPathTables {
   // charged. True when a queued search is blocked by units (the caller makes the unit grid then). The grids must
   // have no pending terrain changes (Navigation::ApplyTerrainChanges first): the stage reads them on several threads.
   // `cool` (with `all`): the sweep of stale clusters leaves out those DirtyRect dirtied within the last `cool` calls
-  // (beats); 0: none left out.
+  // (beats); 0: none left out. The sweep ends for the beat at 1024 8-clusters (MOHO64_PATH_AHEAD_MOST).
   bool PrepareSearches(int margin, bool all = false, WorkerPool* pool = nullptr, int cool = 0);
   // The heightfield vertices [vx0, vx1] x [vz0, vz1] changed (FlattenMapRect): data made ahead there is dropped
   // (the clusters' own accounting is not touched: the original does not dirty them for it).

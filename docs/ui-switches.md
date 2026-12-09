@@ -66,6 +66,7 @@ before a change, to measure the change again (no suite job runs it unless the la
 | `REPLAY_PROOF_WRITE` | test | `1`: a replay played WRITES its fingerprint beside itself (`<replay>.gfp`, written over) instead of comparing with it: a proof made for a replay that has none, and the cost of writing measured on a big recorded game. With `calls` in the value (`1+calls`: writing, `calls` alone: comparing as usual) every call of the proof that hashed is timed and listed in `<file>.gfp.calls.txt` at the end (`<tick> <ms>` a line; the engine's class keeps only the longest) | the replay proof's cost measure (not a suite job) |
 | `REWIND_RELOAD` | old way | a replay's jump back loads the replay again, not the held session | - (the measure's other half) |
 | `REWIND_REOPEN` | old way | a jump back opens the map again, not kept | - (the measure's other half) |
+| `SAVES` | test | `0`: no game can be saved or loaded, and none lies in the engine's block of memory (`docs/ui-saveload.md`). `taken`: that block is not free, so the game starts as an ordinary one that cannot be saved | saved_game.sh (suite job saved_game) |
 | `SCREENS` | test | a made-up list of screens (`2560x1440@240,1920x1080@60`) | suite (the screens jobs) |
 | `SECOND_CAPTURE` | test | head 1's picture as the second window shows it, saved (`<file.png>`) | tests/dualhead.lua's runs |
 | `SECOND_HEAD` | test | `1`: the second head counts as shown | suite (the screens jobs) |
@@ -78,6 +79,8 @@ before a change, to measure the change again (no suite job runs it unless the la
 | `SOUND_TOUCH` | test | `thread` / `here`: where a wave's bytes are brought in from the disk | - |
 | `START_ONE_FRAME` | old way | a window's game shows its screen and runs its first beat in one frame | - |
 | `STATE_HERE` | old way | the game's interface state is made on the window's thread at the load's end, not on the loading thread | - |
+| `VIEWS_HERE` | old way | the units' views for a beat's sync taken on the window's thread when the sync is given (RefreshUserUnits), not on the beats' thread after the beat (2026-12-05) | - |
+| `VIEWS_CHECK` | test | each sync's units' views (those of the beats' thread, and their recon) compared field by field with the simulation's at that moment; the counts in the log every 1,000 syncs and at the end | - |
 
 ## Gone
 

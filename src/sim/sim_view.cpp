@@ -1,9 +1,12 @@
 #include "sim/sim_view.h"
+#include "core/sim_heap.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
+#include <limits>
 
 #include "core/log.h"
 
@@ -72,16 +75,22 @@ static uint32_t ViewToggleCaps(const Unit* u) {
   return u->blueprint ? u->blueprint->toggleCaps : 0;
 }
 
-void UnitViews(const Sim& sim, std::vector<UnitView>* out) {
-  out->clear();
-  out->reserve(sim.units().size());
+void UnitViews(const Sim& sim, std::vector<UnitView>* out) { UnitViews(sim, 0, out); }
+
+void UnitViews(const Sim& sim, int reconArmy, std::vector<UnitView>* out) {
+  const bool withRecon = reconArmy >= 1 && static_cast<size_t>(reconArmy) <= sim.armies().size();
+  // (the scratch lists keep their memory from call to call, per calling thread)
   // (who carries a shield: the shield entity is attached to its owner)
-  std::vector<uint32_t> shielded;
+  static thread_local simheap::Kept<std::vector<uint32_t>> shieldedKept;
+  std::vector<uint32_t>& shielded = shieldedKept.Get();
+  shielded.clear();
   for (const ShieldEntity* s : sim.shields)
     if (!s->destroyQueued && s->attachParent) shielded.push_back(s->attachParent);
   std::sort(shielded.begin(), shielded.end());
   // (what hangs on whom: units on their parent, script entities and shields on theirs)
-  std::vector<uint32_t> parents;
+  static thread_local simheap::Kept<std::vector<uint32_t>> parentsKept;
+  std::vector<uint32_t>& parents = parentsKept.Get();
+  parents.clear();
   for (const Unit* u : sim.units())
     if (!u->destroyQueued && u->parentId) parents.push_back(u->parentId);
   for (const Entity* e : sim.scriptEntities)
@@ -95,9 +104,15 @@ void UnitViews(const Sim& sim, std::vector<UnitView>* out) {
     uint64_t seq;
     uint32_t id;
   };
-  std::vector<Kid> kids;
-  for (const Unit* u : sim.units())
-    if (!u->destroyQueued && u->parentId) kids.push_back({u->parentId, u->attachSeq, u->id});
+  static thread_local simheap::Kept<std::vector<Kid>> kidsKept;
+  std::vector<Kid>& kids = kidsKept.Get();
+  kids.clear();
+  size_t live = 0;
+  for (const Unit* u : sim.units()) {
+    if (u->destroyQueued) continue;
+    ++live;
+    if (u->parentId) kids.push_back({u->parentId, u->attachSeq, u->id});
+  }
   std::sort(kids.begin(), kids.end(), [](const Kid& a, const Kid& b) {
     return a.parent != b.parent ? a.parent < b.parent : a.seq < b.seq;
   });
@@ -114,9 +129,22 @@ void UnitViews(const Sim& sim, std::vector<UnitView>* out) {
     if (l == "Orbit") return 32;
     return 0;
   };
+  // In place: the views that are there keep their strings' and lists' memory; every other field starts from a fresh
+  // view's, so nothing of the unit that had the slot before stays.
+  out->resize(live);
+  size_t slot = 0;
   for (const Unit* u : sim.units()) {
     if (u->destroyQueued) continue;
-    UnitView v;
+    UnitView& v = (*out)[slot++];
+    {
+      std::string bp = std::move(v.blueprint), mesh = std::move(v.mesh);
+      std::vector<uint32_t> attachedUnits = std::move(v.attachedUnits);
+      std::vector<WeaponView> weapons = std::move(v.weapons);
+      v = UnitView();
+      bp.clear(), mesh.clear(), attachedUnits.clear(), weapons.clear();
+      v.blueprint = std::move(bp), v.mesh = std::move(mesh);
+      v.attachedUnits = std::move(attachedUnits), v.weapons = std::move(weapons);
+    }
     v.layer = layerBits(u->layer);
     v.attached = u->parentId != 0;
     {
@@ -178,7 +206,7 @@ void UnitViews(const Sim& sim, std::vector<UnitView>* out) {
         wv.onlyAllow = w->onlyAllowSet;
       }
     }
-    out->push_back(std::move(v));
+    if (withRecon) v.recon = ReconOfEntity(sim, reconArmy - 1, u);  // (ReconOf: the unit is not waiting to be destroyed)
   }
 }
 
@@ -281,11 +309,13 @@ void PropEvents(Sim& sim, std::vector<PropEvent>* out) {
     for (int i = 0; i < 3; ++i) ev.scale[i] = p->scale[i];
     ev.drawScale = p->drawScale;
     out->push_back(std::move(ev));
+    p->viewChanged |= p->viewSent;
     p->viewSent = true;
     p->viewPos = p->position;
     p->viewOri = p->orientation;
     for (int i = 0; i < 3; ++i) p->viewScale[i] = p->scale[i];
     p->viewScale[3] = p->drawScale;
+    const simheap::InGame inGame(p);
     p->viewMesh = p->mesh;
   }
 }
@@ -542,6 +572,7 @@ void NoteCopiedPose(Sim& sim, const Unit* from, const Entity* to, bool withUnitT
   if (!sim.collectCopiedPoses) return;
   CopiedPose p;
   p.entityId = to->id;
+  p.ref = EntityRef(to);
   p.unitId = from->id;
   p.beat = sim.tick();
   p.withUnitTransform = withUnitTransform;
@@ -558,8 +589,52 @@ void NoteCopiedPose(Sim& sim, const Unit* from, const Entity* to, bool withUnitT
 }
 
 void CopiedPoses(Sim& sim, std::vector<CopiedPose>* out) {
-  out->clear();
-  out->swap(sim.copiedPoses);
+  if (!simheap::Contains(&sim)) {
+    out->clear();
+    out->swap(sim.copiedPoses);
+    return;
+  }
+  simheap::Outside([&] {
+    *out = sim.copiedPoses;
+    return 0;
+  });
+  const simheap::InGame inGame(&sim);
+  std::move(sim.copiedPoses.begin(), sim.copiedPoses.end(), std::back_inserter(sim.toldPoses));
+  sim.copiedPoses.clear();
+  if (sim.toldPoses.size() > 2 * sim.toldPosesStood + 512) sim.DropGonePoses();
+}
+
+void Sim::DropGonePoses() {
+  std::erase_if(toldPoses, [this](const CopiedPose& p) { return !FindEntity(p.ref); });
+  toldPosesStood = toldPoses.size();
+}
+
+void TellHostAgain(Sim& sim);  // (sim/effects.cpp: effects, decals, running sounds)
+void Sim::TellHostAgain() {
+  propsGone = mapPropsGone;
+  for (Prop* p : props) {
+    if (p->mapIndex < 0) p->viewSent = false;
+    else if (p->viewChanged) p->viewScale[3] = std::numeric_limits<float>::quiet_NaN();  // (equal to nothing: a Change)
+    p->snapSeen = p->snapIn = false;  // (the sync point's copies are made afresh)
+    p->snapCell = -1;
+  }
+  snapPropsGone.clear();
+  snapPropsTouched.clear();
+  snapUnitsMade.clear();
+  DropGonePoses();
+  std::move(copiedPoses.begin(), copiedPoses.end(), std::back_inserter(toldPoses));
+  copiedPoses.swap(toldPoses);
+  toldPoses.clear();
+  toldPosesStood = 0;
+  propsSeen.events.clear();
+  for (const auto& [id, armies] : propsSeen.armies) propsSeen.events.push_back({id, armies});
+  std::sort(propsSeen.events.begin(), propsSeen.events.end(), [](const PropSeenView& a, const PropSeenView& b) { return a.id < b.id; });
+  propsSeen.eventAt.clear();
+  for (size_t i = 0; i < propsSeen.events.size(); ++i) propsSeen.eventAt[propsSeen.events[i].id] = i;
+  hitEvents.clear();
+  impactEvents.clear();
+  healthEvents.clear();
+  moho::TellHostAgain(*this);
 }
 
 void HiddenBones(const Sim& sim, std::vector<UnitHiddenBones>* out) {

@@ -19,6 +19,7 @@
 // Intel (approximation, TODO(M4d): the original's recon grids): every tick each army's units
 // see enemies within their vision / radar / sonar / omni radii; allies share what they see.
 #include "core/dmath.h"
+#include "core/sim_heap.h"
 #include "core/workers.h"
 #include "sim/combat.h"
 #include "sim/describe.h"
@@ -274,7 +275,8 @@ static float TerrainBlockMax(const TerrainMap* map, int L, int bx, int bz) {
     uint64_t stamp = 0;
     std::unordered_map<uint64_t, uint16_t> m;
   };
-  static thread_local Kept kept;
+  static thread_local simheap::Kept<Kept> keptKept;
+  Kept& kept = keptKept.Get();
   if (kept.stamp != map->heightStamp() || kept.m.size() > 65536) {
     kept.stamp = map->heightStamp();
     kept.m.clear();
@@ -1066,6 +1068,7 @@ const std::vector<bool>& BpCategoryMask(Sim& sim, const char* name) {
   auto& cache = g_categoryMasks.For(sim);
   auto it = cache.find(name);
   if (it == cache.end()) {
+    const simheap::InGame inGame(&cache);
     std::vector<bool> bits(static_cast<size_t>(sim.blueprints().EntityCount()), false);
     auto c = sim.blueprints().Categories().find(name);
     if (c != sim.blueprints().Categories().end())
@@ -1074,7 +1077,8 @@ const std::vector<bool>& BpCategoryMask(Sim& sim, const char* name) {
     // (inside a parallel task, parallel order's phases on the pool: the mask is made for this call only, so that no
     // task writes the shared map while others read it; the next serial call keeps it. The same bits either way)
     if (InParallelTask()) {
-      static thread_local std::vector<bool> made;
+      static thread_local simheap::Kept<std::vector<bool>> madeKept;
+      std::vector<bool>& made = madeKept.Get();
       made = std::move(bits);
       return made;
     }
@@ -1104,6 +1108,7 @@ const WeaponBp& GetWeaponBp(lua_State* L, int bpRef) {
     lua_settop(L, top);
     return *it->second;
   }
+  const simheap::InGame inGame(&cache);
   auto w = std::make_unique<WeaponBp>();
   w->label = lu::Str(L, t, "Label");
   std::string rc = lu::Str(L, t, "RangeCategory", "UWRC_Undefined");
@@ -1188,6 +1193,7 @@ static const CombatBpData& GetCombatBpData(Sim& sim, lua_State* L, const Bluepri
   auto& cache = cacheSlot.For(sim);
   auto it = cache.find(&bp);
   if (it != cache.end()) return it->second;
+  const simheap::InGame inGame(&cache);  // (a host\'s thread may be the first to ask)
   CombatBpData d;
   int top = lua_gettop(L);
   sim.blueprints().PushTable(L, bp);
@@ -1818,7 +1824,11 @@ const std::vector<Unit*>& BlipsInRange(Sim& sim, Unit* u, int period) {
     if (a < 0 || a >= 16 || !HasBlip(t, a)) return;
     u->blipCache.push_back(t);
   });
-  std::sort(u->blipCache.begin(), u->blipCache.end(), [](const Unit* x, const Unit* y) { return x->id < y->id; });
+  // (by id only where it is the final order, no grid, or where the check below compares; the grid order below does
+  // not depend on the order the units stand in here)
+  const bool gridOrder = sim.entityGrid().ready();
+  if (!gridOrder || Sim::kVerifyUnitGrid)
+    std::sort(u->blipCache.begin(), u->blipCache.end(), [](const Unit* x, const Unit* y) { return x->id < y->id; });
   if (Sim::kVerifyUnitGrid) {  // the list the old way (every unit in the rect walked), compared
     std::vector<Unit*> old;
     sim.ForUnitsInRect(p.x - R, p.z - R, p.x + R, p.z + R, [&](Unit* t) {
@@ -1839,21 +1849,38 @@ const std::vector<Unit*>& BlipsInRange(Sim& sim, Unit* u, int period) {
   // stalled upgrade of the extractor 0x100100 (FAF's Unit.OnStartBuild gives an upgrade SetCollisionShape('None'),
   // Unit.lua 2905): never in the original's lists (probe mp3_9469b: army 0's interceptor 0x1a, 9455-9475), ours
   // listed it after the others.
-  if (!u->blipCache.empty() && sim.entityGrid().ready()) {
-    std::vector<Entity*> grid;
-    // (parallel order's acquire on the pool: the mark-free gather, the same list in the same order, step 5.4)
-    if (tl_drawTurn) sim.entityGrid().GatherBoxNoMarks(p.x - R, p.z - R, p.x + R, p.z + R, 1, &grid);
-    else sim.entityGrid().GatherBox(p.x - R, p.z - R, p.x + R, p.z + R, 1, &grid);
-    std::vector<Unit*> ordered;
-    ordered.reserve(u->blipCache.size());
-    for (Entity* e : grid) {
-      if (e->kind != Entity::Kind::Unit) continue;
-      Unit* t = static_cast<Unit*>(e);
-      if (std::binary_search(u->blipCache.begin(), u->blipCache.end(), t,
-                             [](const Unit* x, const Unit* y) { return x->id < y->id; }))
-        ordered.push_back(t);
+  // The order is taken unit by unit (EntityGrid::BoxOrderKey: the first cell of the box that holds the unit, and its
+  // place in that cell's list), not by gathering the box: the gather walked every cell of it, and a patrolling
+  // fighter's box is the whole map (replay 42: Total Mayhem's brnat1intc, reach 945, 65,536 cells walked twice to
+  // order 850 units; 76% of the list's cost in every weapon measured, 2026-12-05). Reads only, so the pool's turns
+  // take the same path. MOHO64_VERIFY_UNITGRID compares it with the gather's list.
+  if (!u->blipCache.empty() && gridOrder) {
+    std::vector<Unit*> gathered;
+    if (Sim::kVerifyUnitGrid) {  // the gather's way (the list is sorted by id here)
+      std::vector<Entity*> grid;
+      if (tl_drawTurn) sim.entityGrid().GatherBoxNoMarks(p.x - R, p.z - R, p.x + R, p.z + R, 1, &grid);
+      else sim.entityGrid().GatherBox(p.x - R, p.z - R, p.x + R, p.z + R, 1, &grid);
+      for (Entity* e : grid) {
+        if (e->kind != Entity::Kind::Unit) continue;
+        Unit* t = static_cast<Unit*>(e);
+        if (std::binary_search(u->blipCache.begin(), u->blipCache.end(), t,
+                               [](const Unit* x, const Unit* y) { return x->id < y->id; }))
+          gathered.push_back(t);
+      }
     }
-    u->blipCache.swap(ordered);
+    static thread_local simheap::Kept<std::vector<std::pair<uint64_t, Unit*>>> keyedKept;
+    std::vector<std::pair<uint64_t, Unit*>>& keyed = keyedKept.Get();
+    keyed.clear();
+    const EntityGrid& eg = sim.entityGrid();
+    const EntityGrid::Box box = eg.BoxCells(p.x - R, p.z - R, p.x + R, p.z + R);
+    for (Unit* t : u->blipCache) {
+      uint64_t k;
+      if (eg.BoxOrderKey(t, box, &k)) keyed.push_back({k, t});
+    }
+    std::sort(keyed.begin(), keyed.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    u->blipCache.clear();
+    for (const auto& e : keyed) u->blipCache.push_back(e.second);
+    if (Sim::kVerifyUnitGrid) Sim::VerifyUnitGridList(gathered == u->blipCache);
   }
   // 0x6acf27: behind a unit whose jammer is on come the blips the army holds of it that it does not know to be
   // fakes (ReconGetJamingBlips 0x5c20c0: every blip of the unit in the army's database, the real one too). The
@@ -1869,7 +1896,16 @@ const std::vector<Unit*>& BlipsInRange(Sim& sim, Unit* u, int period) {
   // so the held fake 0x301000bd kept its place and no new target came (the original's weapons 0 and 3 took the real
   // blip: SetTarget's aim-spot draws, 0x6d612c -> 0x5e2950).
   u->blipCacheFake.clear();
-  {
+  bool anyJammer = false;
+  for (const Unit* t : u->blipCache)
+    if (t->intel && t->intel->has[9] && t->intel->on[9]) {
+      anyJammer = true;
+      break;
+    }
+  if (!anyJammer) {  // (the usual case: the list stays as it is, every entry the unit itself)
+    u->blipCacheBlip.assign(u->blipCache.size(), 0);
+    u->blipCacheFake.assign(u->blipCache.size(), 0);
+  } else {
     std::vector<Unit*> withBlips;
     std::vector<std::pair<uint32_t, uint32_t>> bl;  // (blip id, fake ref; 0 for the real blip)
     for (Unit* t : u->blipCache) {
@@ -2059,8 +2095,14 @@ Unit* FindBestEnemy(Sim& sim, UnitWeapon* w, const std::vector<Unit*>& list, flo
     if (s == 1 || s == 2) {
       if (!(IsMobile(u) && (w->bp->autoInitiateAttackCommand || w->bp->slavedToBody))) continue;
     }
-    if (TerrainBlocked(sim, u, ep, w->bp->ballisticArc)) continue;
+    // The terrain test (AI_TestForTerrainBlockage 0x5d6490, at this place in the original) is asked only when the
+    // candidate would be taken, below: it reads the map and the two places and changes nothing, and a candidate that
+    // is not taken leaves no trace whether the ground hides it or not, so the outcome is the same. A weapon whose
+    // TrackingRadius multiplies its range across the whole map (mods give 100 and 250 where the game has about 1.15)
+    // has every enemy on the map in its list: one acquire of such a weapon walked the ground to each of them, 4 to
+    // 100 ms a call in Chris's test game of 2026-12-03 (Antares' CT4BS: its cannons 23 ms a call on average).
     if (CB(u).needUnpack && s != 0) continue;
+    bool terrainAsked = false;
     // the angle score: the normalised copy 0x44f7e0, then its dot with the forward summed y, z, x (0x5d7e53..0x5d7e88)
     float score = d2;
     if (useAngle) {
@@ -2078,6 +2120,10 @@ Unit* FindBestEnemy(Sim& sim, UnitWeapon* w, const std::vector<Unit*>& list, flo
       if (seen) prio = i;
       const bool curIsBest = cur == best && curBlip == bestBlip && curFake == bestFake;
       bool take = prio < bestPrio || (!cur && score < bestScore) || (cur && !curIsBest && (score < bestScore || curIsE));
+      if (take && !terrainAsked) {  // (the first take: is the ground between them? then the candidate is passed over)
+        terrainAsked = true;
+        if (TerrainBlocked(sim, u, ep, w->bp->ballisticArc)) break;
+      }
       if (take) {
         best = e;
         bestBlip = blip;
@@ -2542,7 +2588,8 @@ static void WeaponsTickParallel(Sim& sim, const std::vector<Unit*>& units) {
       wtrap::Turn trapTurn(u);
       tl_drawTurn = u;
       // (a copy: a new target wakes the weapon's fire thread, which moves it to the list's end, WakeFireThread)
-      static thread_local std::vector<std::pair<UnitWeapon*, bool>> threads;
+      static thread_local simheap::Kept<std::vector<std::pair<UnitWeapon*, bool>>> threadsKept;
+      std::vector<std::pair<UnitWeapon*, bool>>& threads = threadsKept.Get();
       threads = u->weaponThreads;
       for (const auto& [w, acquire] : threads) {
         if (!acquire || !w->bp || !w->HasLuaObject() || !AcquireOnPool(w)) continue;
@@ -3000,9 +3047,12 @@ bool MuzzlesFromLastPose(const Unit* u, const Vec3& p0, const Quat& r0, bool bon
   const auto& bones = u->skeleton->bones();
   const float s = u->meshScale * u->scale[0];
   const bool posed = u->poseQ.size() == bones.size();
-  static thread_local std::vector<Vec3> wp;
-  static thread_local std::vector<Quat> wr;
-  static thread_local std::vector<uint32_t> made;
+  static thread_local simheap::Kept<std::vector<Vec3>> wpKept;
+  std::vector<Vec3>& wp = wpKept.Get();
+  static thread_local simheap::Kept<std::vector<Quat>> wrKept;
+  std::vector<Quat>& wr = wrKept.Get();
+  static thread_local simheap::Kept<std::vector<uint32_t>> madeKept;
+  std::vector<uint32_t>& made = madeKept.Get();
   static thread_local uint32_t stamp = 0;
   if (++stamp == 0) {
     std::fill(made.begin(), made.end(), 0u);
@@ -3086,7 +3136,8 @@ void AimMuzzlesAhead(Sim& sim, const std::vector<Unit*>& order) {
   const uint32_t round = sim.tick();
   std::atomic<uint64_t> made{0};
   sim.workers().ParallelFor("aim muzzles ahead", order.size(), 16, [&](size_t b, size_t e, int) {
-    static thread_local std::vector<std::pair<Vec3, Quat>> m;
+    static thread_local simheap::Kept<std::vector<std::pair<Vec3, Quat>>> mKept;
+    std::vector<std::pair<Vec3, Quat>>& m = mKept.Get();
     uint64_t n = 0;
     for (size_t i = b; i < e; ++i) {
       Unit* u = order[i];
@@ -3168,7 +3219,8 @@ void AimReadLastPose(Sim& sim, Unit* u) {
       }
     }
     if (!ahead || st.mode == SpecMode::kVerify) {
-      static thread_local std::vector<std::pair<Vec3, Quat>> now;
+      static thread_local simheap::Kept<std::vector<std::pair<Vec3, Quat>>> nowKept;
+      std::vector<std::pair<Vec3, Quat>>& now = nowKept.Get();
       MuzzlesFromLastPose(u, p0, r0, true, &now);
       size_t k = 0;
       for (AimController* c : u->aimControllers) {
@@ -3407,7 +3459,8 @@ void UnitAimTickManipulators(Sim& sim, Unit* u, bool anims) {
   // (The list is made for every unit with manipulators every beat: it lives in a buffer kept from call to call. A
   // manipulator's step may run Lua (a builder arm's tracking callback), so a call made from inside it takes the next
   // buffer, and one nested deeper than the pool its own.)
-  static thread_local std::vector<Manip> pool[4];
+  static thread_local simheap::Kept<std::array<std::vector<Manip>, 4>> poolKept;
+  std::array<std::vector<Manip>, 4>& pool = poolKept.Get();
   static thread_local int depth = 0;
   std::vector<Manip> own;
   std::vector<Manip>& order = depth < 4 ? pool[depth] : own;
@@ -3418,7 +3471,8 @@ void UnitAimTickManipulators(Sim& sim, Unit* u, bool anims) {
     ~Nest() { --d; }
   } nest(depth);
   if (anims) {
-    static thread_local std::vector<AnimatorRef> al;  // (filled and read here, before any step runs)
+    static thread_local simheap::Kept<std::vector<AnimatorRef>> alKept;  // (filled and read here, before any step runs)
+    std::vector<AnimatorRef>& al = alKept.Get();
     al.clear();
     AnimatorsCollect(sim, u, &al);
     for (const AnimatorRef& r : al) order.push_back({r.precedence, r.seq, 0, r.a});

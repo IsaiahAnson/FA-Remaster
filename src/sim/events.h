@@ -34,8 +34,9 @@
 //             SetArmyOutOfGame, the first time for that army)
 //   launched  unit id, blueprint, army, "nuke" or "tactical", "x z"    a Nuke or Tactical order fires its missile
 //             (the fire-at task asks its weapon to fire, CUnitFireAtTask state 2); "x z" the order's target
-//   long_beat ms (one decimal)                                         a beat took kLongBeatMs or more (as the
-//             host measured it; the sim keeps its stages' times only under MOHO64_PROFILE, so the total alone)
+//   long_beat ms (one decimal), then up to three "stage ms"            a beat took kLongBeatMs or more (as the
+//             host measured it), with its longest stages that took a tenth of it or more, longest first (the
+//             profiler's stage names: threads = the scripts' threads, entitypass, navigators+paths, weapons, ...)
 //   warning   "error" or "warning", the count so far, the message's kind   a kind of warning or error came for the
 //             first time (core/log.h LogTallyEntries; Write switches the count on with LogTallyKeep), the setup's
 //             at tick 0
@@ -72,7 +73,9 @@ class GameEvents {
   // listed at tick 0) or right after.
   void Attach(Sim& sim);
   // After Start and after every beat, on the sim's thread: the events noted since the last call, sorted, written
-  // at the sim's tick now. beatMs: how long the beat took (0: not known; a long_beat at kLongBeatMs or more).
+  // at the sim's tick now. beatMs: how long the beat took as the host measured it, a long_beat at kLongBeatMs or
+  // more; 0 when there is no beat to time or the host did not time it (the call right after Start, a paused beat;
+  // moho64 times its beats only when the list is written): then no long_beat, whatever the beat took.
   void Beat(const Sim& sim, double beatMs);
   // An event of the host's own, written with the next Beat (or End) in the tick it names.
   void Note(uint32_t tick, const char* kind, const std::string& text);

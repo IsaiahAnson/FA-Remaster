@@ -321,7 +321,7 @@ const std::vector<const char*>& ConsoleNames() {
         "remaster_sea_sparkle", "remaster_unit_detail", "remaster_cloud_layout", "remaster_storm_clouds", "remaster_night_sky",
         "remaster_menu_background", "remaster_menu_sound", "remaster_haze_mist", "remaster_warpin_colours",
         "remaster_water_mirror", "remaster_wrecks_once_seen", "remaster_allies_pause_marks", "remaster_head_lamp_colour",
-        "remaster_wreck_poses", "remaster_land_mirror", "remaster_contrail_vapour", "remaster_outside_shadows",
+        "remaster_wreck_poses", "remaster_land_mirror", "remaster_contrail_vapour", "remaster_outside_shadows", "remaster_sounds",
         "remaster_shield_opacity", "remaster_trail_length"};
     std::sort(all.begin(), all.end(), ConNameLess);
     return all;
@@ -411,6 +411,9 @@ int l_LooksForTests(lua_State* L) {
   lua_pushstring(L, "alliesPauseMarks");
   lua_pushboolean(L, looks.alliesPauseMarks);
   lua_rawset(L, -3);
+  lua_pushstring(L, "pictureSamples");  // (the game's picture now drawn: LookSettings::pictureSamples)
+  lua_pushnumber(L, looks.pictureSamples);
+  lua_rawset(L, -3);
   lua_pushstring(L, "wreckPoses");
   lua_pushboolean(L, looks.wreckPoses);
   lua_rawset(L, -3);
@@ -461,6 +464,9 @@ int l_LooksForTests(lua_State* L) {
   lua_rawset(L, -3);
   lua_pushstring(L, "menuBattleSound");
   lua_pushboolean(L, looks.menuBattleSound);
+  lua_rawset(L, -3);
+  lua_pushstring(L, "remasteredSounds");
+  lua_pushboolean(L, looks.remasteredSounds);
   lua_rawset(L, -3);
   lua_pushstring(L, "colorVision");
   lua_pushnumber(L, looks.colorVision);
@@ -1723,6 +1729,12 @@ void RunConsoleCommand(lua_State* L, const std::string& text) {
       else if (v.rfind("DISTANT", 0) == 0 || v == "1") looks.menuBattleSound = true;
       return;
     }
+    if (key == "REMASTER_SOUNDS") {  // (Sounds: the original's or the remastered; 0 / 1 too: from the next sound)
+      const std::string v = Upper(value);
+      if (v.rfind("ORIGINAL", 0) == 0 || v == "0") looks.remasteredSounds = false;
+      else if (v.rfind("REMASTERED", 0) == 0 || v == "1") looks.remasteredSounds = true;
+      return;
+    }
     if (key == "REMASTER_SEASON") {  // (0 summer, 1 autumn; or those words, "fall" too: from the next map opened)
       if (!value.empty()) {
         const std::string v = Upper(value);
@@ -2091,6 +2103,24 @@ void RegisterKeyMapBindings(lua_State* L) {
     const int known = Looks().rayTracingSupported;
     if (known < 0) lua_pushnil(S);
     else lua_pushboolean(S, known);
+    return 1;
+  });
+  // moho64ui_TemporalWaits(row) -> what of the Remastered tab's row `row` ("upscale": Temporal Upscaling (FSR 3);
+  // "frames": Frame Generation) waits for the next map in the game's picture now drawn (LookSettings::pictureSamples):
+  // "off" when the row switched off now stays on until the next map (the picture has one sample a pixel, the player's
+  // Anti-Aliasing asks more, the row is on in the picture and the other of the two is off by the player's choice:
+  // GameSession keeps the two as they were rather than show the picture without any anti-aliasing), "on" when switched
+  // on now it is drawn only from the next map (the picture has more samples: the renderer draws neither then), nil when
+  // a switch shows at once or no picture is drawn. The two rows say it in their choices (Chris's test of 2026-12-03: FSR switched off in a game "does nothing", the tip's
+  // "stays on until the next map" read as broken).
+  lua_register(L, "moho64ui_TemporalWaits", [](lua_State* S) -> int {
+    const LookSettings& looks = Looks();
+    const bool frames = std::string(luaL_optstring(S, 1, "upscale")) == "frames";
+    const bool drawn = frames ? looks.pictureFrames : looks.pictureTemporal;
+    const bool other = frames ? looks.temporalUpscale : looks.frameGeneration;
+    if (looks.pictureSamples == 1 && looks.sceneSamples > 1 && drawn && !other) lua_pushstring(S, "off");
+    else if (looks.pictureSamples > 1) lua_pushstring(S, "on");
+    else lua_pushnil(S);
     return 1;
   });
   // The first-start graphics check's measurement (FrameCostMeter): moho64ui_MeasureFrameCost() starts one (the last

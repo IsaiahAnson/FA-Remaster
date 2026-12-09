@@ -16,7 +16,7 @@ cbuffer SightCamera : register(b1) {
   float4 mapInfo;      // x, y: 1 / the map's size; z: what an unseen place keeps of its light; w: a place never seen
   float4 cover;        // x: what an unseen place under radar keeps; y: the water's level; z: [fogframe] how far outside the map the dimming is held (0: let go from the edge on)
   float4 playable;     // BoundaryPS: the part of the map that can be played now, x0, z0, x1, z1
-  float4 boundary;     // BoundaryPS: x what lies outside keeps of its light (0: black); y 1: only on the map
+  float4 boundary;     // BoundaryPS: x what lies outside keeps of its light (0: black); y 1: only on the map; z [closedsoft] over how many world units it dims (0: the map's edge's), without a shadow along the line close in
 };
 Texture2D sight : register(t0);
 #ifdef MSAA
@@ -65,6 +65,12 @@ float4 PS(float4 position : SV_Position) : SV_Target {
     // (beyondland) the soft edge: going on from what the fog of war is at the edge over twice the soft edge's
     // width, not dimmed all at once there
     [branch] if (beyondLand.x > 0.5) far = lerp(SightKeeps(saturate(uv), world), far, smoothstep(0, beyondLand.y * 2, outside));
+    // [edgeframe] (Chris's Flicker.mp4, 2026-12-03: far out in a storm at night the lit map stood in a dark hard-edged
+    // frame; laid over the finished picture the dimming takes the rain's and the mist's light too, which is most of
+    // what is seen then) cover.w > 0: the world beyond goes on as the map's EDGE beside it is - lit where the army
+    // sees the edge, dark where it does not - a little dimmer (cover.w of it) so that the edge is still found, and
+    // back to its full light where the frame is let go. Never a frame darker than the map beside it.
+    [branch] if (cover.w > 0) far = lerp(SightKeeps(saturate(uv), world) * lerp(1, cover.w, smoothstep(0, max(beyondLand.y * 2, 8), outside)), 1, let);
     return float4(far, 1);
   }
   return float4(SightKeeps(uv, world), 1);
@@ -88,10 +94,12 @@ float4 BoundaryPS(float4 position : SV_Position) : SV_Target {
   // [groundfix] (beyondland: World::beyondLand) the soft edge the map's own edge has (lighting.h, BeyondFar): dimmed and
   // turned toward blue little by little over beyondLand.y world units past the line, with a soft shadow along it fading
   // out over beyondLand.x pixels at any zoom, in place of the dark line
-  [branch] if (beyondLand.x > 0.5) {
-    float grow = smoothstep(0, beyondLand.y, outside);
+  [branch] if (beyondLand.x > 0.5 || boundary.z > 0) {  // ([closedsoft] without the land outside too: no line)
+    float band = boundary.z > 0 ? boundary.z : beyondLand.y;
+    float grow = smoothstep(0, band, outside);
     float3 keeps = lerp(1, float3(0.9, 0.95, 1.08) * boundary.x, grow);
-    return float4(keeps * (1 - beyondLand.z * exp(-outside / max(pixel * beyondLand.x, 1e-4))), 1);
+    float shadow = beyondLand.z * (boundary.z > 0 ? 1 - smoothstep(6, 24, band / max(pixel, 1e-5)) : 1);  // (lighting.h, BeyondFar: from far up only)
+    return float4(keeps * (1 - shadow * exp(-outside / max(pixel * beyondLand.x, 1e-4))), 1);
   }
   float edge = saturate(1 - outside / max(pixel * 1.6, 1e-4));
   return float4(float3(0.9, 0.95, 1.08) * boundary.x * (1 - 0.8 * edge), 1);
@@ -179,7 +187,7 @@ void SightShade::Draw(const View& view, const Camera& camera, gfx::Texture scene
                                up.x, up.y, up.z, aspect,
                                back.x, back.y, back.z, camera.zNear,
                                1 / mapWidth, 1 / mapHeight, darkness, neverSeen,
-                               std::max(covered, darkness), waterLevel, held, 0,
+                               std::max(covered, darkness), waterLevel, held, frameByEdge ? edgeKeeps : 0.0f,
                                0, 0, 0, 0,
                                0, 0, 0, 0};
   device_->SetPipeline(pipeline_);
@@ -200,7 +208,7 @@ void SightShade::DrawBoundary(const View& view, const Camera& camera, gfx::Textu
                                1 / mapWidth, 1 / mapHeight, 0, 0,
                                0, 0, 0, 0,
                                rect[0], rect[1], rect[2], rect[3],
-                               dimmed ? outsideKeeps : 0.0f, dimmed ? 0.0f : 1.0f, 0, 0};
+                               dimmed ? (closedSoft > 0 ? closedKeeps : outsideKeeps) : 0.0f, dimmed ? 0.0f : 1.0f, closedSoft, 0};
   device_->SetPipeline(boundary_);
   device_->SetConstants(0, &view.constants, sizeof view.constants);
   device_->SetConstants(1, constants, sizeof constants);

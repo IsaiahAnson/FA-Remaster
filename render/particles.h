@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "effect_try.h"
 #include "gfx.h"
 #include "linalg.h"
 #include "textures.h"
@@ -83,6 +84,8 @@ struct EmitterBlueprint {
   gfx::Texture motion;
   float motionStrength = 0;
   float refractionScale = 1;
+  bool ours = false;  // [deathtest] its file is one of the visuals track's
+  Vec3 tryColor;      // (Particles::Try; 0: its own)
   bool collideGround = false, keepAtLowQuality = false;
   float lightRadius = 0, lightSeconds = 0, lightStrength = 1;
   // (volume explosions, volume_blasts.h) VolumeReplaces: what the blast's volume draws in its place (a nuke's fireball and
@@ -164,6 +167,14 @@ class Particles {
   // The emitter throws out no more; what it threw lives out its time.
   void Stop(uint32_t emitter);
   bool Running(uint32_t emitter) const;
+  // [fxlean] Running, Move and Hide with one lookup of the emitter (the effects ask all three of each of theirs every
+  // frame: ten thousand late in a full game). False, and nothing done: not running. `position` and `orientation` (both
+  // or neither) as Move takes them, `hidden` as Hide; null: left as they are.
+  // `jumped` ([fxstill]): it was not placed for some frames and is put where it belongs now: it starts there, not along
+  // the way from where it was left (as one seen again, Hide).
+  bool Placed(uint32_t emitter, const Vec3* position, const Quat* orientation, const bool* hidden, bool jumped = false);
+  // [fxstill] Does that emitter throw particles only where a view sees it (its blueprint's EmitIfVisible)?
+  bool EmitsOnlySeen(uint32_t emitter) const;
   // [heldworld] How long an emitter of that blueprint has something to show, in ticks from its start: its own lifetime and
   // the longest its last particles live. Below 0: until it is stopped. 0: the blueprint cannot be read (nothing would start).
   // (Effects::QueueHeld asks before it knows whose the emitter is: the longest of the shared blueprint's and, in the
@@ -290,6 +301,14 @@ class Particles {
   };
   std::vector<Flash> flashes;
   double Now() const { return now_; }
+  // [deathtest] (the map tool's death test; a game has none of it) Emitters played otherwise than their files say, in the
+  // remastered look, by blueprint path as Vfs::Normalize has it: not at all, larger, slower, stronger, in another colour.
+  using Try = EffectTry;  // effect_try.h
+  // Clears all that plays.
+  void SetTries(const std::unordered_map<std::string, Try>& tries);
+  // While set: every emitter asked for in the remastered look, in the order they first came.
+  using Played = EffectPlayed;
+  std::vector<Played>* played = nullptr;
   // The modern look: how much brighter than its texture a particle that adds its light is (it is
   // light, and the picture's last pass brings it back into what a screen shows).
   float glow = 2.5f;
@@ -343,6 +362,7 @@ class Particles {
     std::vector<Pending> pending;   // [emitahead] thrown, not yet born
     Quat orientation;
     float scale = 1;
+    float trySize = 1;  // [deathtest] (beside what its script makes of it)
     float lifetime = 1, repeatTime = 1, lodCutoff = 0;  // the blueprint's, or what a script set
     bool emitIfVisible = true;
     bool attached = false;
@@ -395,6 +415,10 @@ class Particles {
   std::vector<float> heatRows_;
   int heatCount_ = 0;
   std::unordered_map<std::string, std::unique_ptr<EmitterBlueprint>> blueprints_;
+  std::unordered_map<std::string, Try> tries_;  // [deathtest]
+  std::unordered_map<const EmitterBlueprint*, std::unique_ptr<EmitterBlueprint>> tried_;  // (the files' own -> as tried)
+  std::vector<gfx::Texture> triedRamps_;
+  const EmitterBlueprint* Tried(const EmitterBlueprint* bp, const Try& t);
   std::unordered_map<std::string, bool> factionFiles_;  // "<path>|remastered|<faction>" -> has the faction its own file
   std::unordered_map<const EmitterBlueprint*, std::unique_ptr<Set>> sets_;
   std::vector<Set*> order_;  // the sets in drawing order

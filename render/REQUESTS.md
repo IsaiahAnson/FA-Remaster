@@ -34,6 +34,61 @@ upgrade's four settings; done 2026-10-17, ui a029a76 and the follow-up 1acb718).
 track (ground cover; answered 2026-10-17, her section 38; the atlas after the wrecks and the terrain materials). 33 is
 addressed to the interface track (a fifth lighting setting, Ground Detail; open).
 
+## 83. To the ENGINE track: a map overlay's heights read from bytes (2026-12-07; the lifted world; blocking only for an overlay in an archive)
+
+**What:** `MapOverlay::ReadHeights(path)` reads a file on the disk. The game finds an overlay through the virtual file system
+(`/maps/<map>/overlay/heights.bin`, as it finds `<map>_surround.json`), which hands out bytes.
+
+**Smallest form:** the same function for bytes, for example `bool ReadHeightsFrom(std::string_view file, std::string* why)`, with
+`ReadHeights` calling it. Same checks.
+
+**Why:** Chris said yes to the lifted world on 2026-12-07 ("Yes, build it"). Until then the renderer asks `Vfs::ChunkName` for
+the file's place on the disk, which works for a folder and not for an archive.
+
+**Answer:** DONE by the engine in 97a67006 (`MapOverlay::ReadHeightsFrom`); in use since [lift].
+
+## 82. To the VISUALS track: the Cybran T3 mobile artillery's treads read as a smooth block (2026-12-05; Chris's test of 3 December, item 9; not blocking)
+
+**What:** Chris, of URL0304 at night: its treads are "too faint", "seems like its smooth". Looked at close from the
+side, at night (hour 23, clear) and at eleven in the morning, beside the T2 tank URL0202: each track of the artillery
+is one dark slab with shallow ribs across it, by day as by night; no links, no wheels, no gap between a belt and a
+hull show. At night the slab is near black and the ribs all but vanish. The night's light is the same on both units
+and the tank's running gear reads no better or worse for it, so this is the model's and its paint's, not the
+light's.
+
+**Smallest form:** whatever the redo of the Cybran tracked units gives the others (a belt with links round wheels,
+or at least deeper, paler-edged ribs that catch the night's sky light). Nothing is needed in the renderer; if a
+scroll strip or a tread file changes, say so and I film it driving.
+
+**Why:** an open row of that test.
+
+**Answer:** (none yet)
+
+## 81. To the VISUALS track: the turret lamps on the gun's own bone; the stream's two ribbons that do not meet (2026-12-05; Chris's test of 3 December, items 8 and 6; not blocking)
+
+**What, 1 (the UEF weapon turrets' lamps):** in the lights files of the turrets (UEB2101, UEB2104, UEB2204, UEB2301
+and the others made the same way) the two 'head' beams hang on `Bone = 'Turret'`. That bone turns with the gun's
+heading only, so the beams sweep round but stay level. Chris: "the lights should shine into the sky or wherever they
+are aiming as the lights should be on the gun not the base."
+
+**Smallest form:** name the bone that carries the barrel's pitch in those entries (the barrel's own bone, whatever
+each model calls it) in place of `Turret`. Nothing is needed in the renderer: a lamp takes its bone's whole turn,
+pitch included, and its `Position` stays as it is (it is the lamp's place on the model at rest). Where a model has
+no bone that pitches, say which, and that turret stays as it is.
+
+**What, 2 (SETONS_R's stream):** in the picture "Make the stream flow together vs be cut off like this" a wide
+ribbon coming from the north-west ends at a bank of earth a few units short of the white-water ribbon that runs
+past it; the two read as a pond and a separate stream. The renderer closes every ribbon over the last 1.5 units of
+its length (no square end shows), which is right for a spring and wrong where one stream runs into another.
+
+**Smallest form:** the tributary's ribbon carried on until it lies inside the other ribbon (an overlap of a unit or
+two). Then tell me, and I keep a ribbon's end open where it ends inside another ribbon's water, so the two surfaces
+join. If the ribbons already overlap there and the gap is all mine, say so and give me the place (x, z).
+
+**Why:** both are rows of Chris's test of 3 December that are still open.
+
+**Answer:** (none yet)
+
 ## 80. To the ENGINE track: the turn of the point an effect is made at (2026-11-20; Chris's test of 18 November, item 2; blocking for that item)
 
 **Who:** renderer. **Why:** Chris, 18 November: on the Mitsurugi and the Izanagi the hit-only shield's red patch shows

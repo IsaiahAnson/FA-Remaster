@@ -5,6 +5,7 @@
     py render/build.py                 -> build-render/moho64view.exe
     py render/build.py --jobs 32
     py render/build.py --no-debug      (leave out -g)
+    py render/build.py --map-tool      also build-render/moho64map.exe, the map tool (render/maptool)
     py render/build.py --tracy         the profiler build (docs/profiling.md): Tracy's client and the marks
                                        (src/core/trace.h, render/render_trace.h) in every file; out
                                        build-render-tracy/ unless --out. Without it no line of Tracy is built.
@@ -21,6 +22,8 @@ ZLIB = ["adler32", "crc32", "inffast", "inflate", "inftrees", "zutil"]
 LIBS = ["-ld3d12", "-ldxgi", "-ld3dcompiler_47", "-luser32", "-lgdi32", "-lshell32"]
 # The profiler build's settings (--tracy): tools/build_zig.py's TRACY_DEFINES, for every file (docs/profiling.md 1)
 TRACY_DEFINES = ["-DTRACY_ENABLE", "-DTRACY_ON_DEMAND", "-DTRACY_ONLY_LOCALHOST", "-DTRACY_NO_CRASH_HANDLER"]
+# The map tool's own: its command channel (sockets) and its pictures (Windows' JPEG encoder), its panels (ImGui's Windows part)
+MAP_TOOL_LIBS = ["-lws2_32", "-lole32", "-loleaut32", "-lwindowscodecs", "-ldwmapi", "-limm32", "-lwinmm", "-Wl,--subsystem,windows"]
 TRACY_LIBS = ["-ldbghelp", "-ladvapi32", "-lsecur32", "-lws2_32"]
 
 
@@ -69,6 +72,7 @@ def main():
     ap.add_argument("--no-debug", action="store_true")
     ap.add_argument("--out", help="output folder (default build-render; build-render-tracy with --tracy)")
     ap.add_argument("--tracy", action="store_true", help="the profiler build (docs/profiling.md)")
+    ap.add_argument("--map-tool", action="store_true", help="also the map tool, moho64map.exe (render/maptool)")
     a = ap.parse_args()
     if not a.out:  # (its own folder: the objects do not track the flags)
         a.out = os.path.join(ROOT, "build-render-tracy" if a.tracy else "build-render")
@@ -108,10 +112,31 @@ def main():
                 (['-DMOHO64_BUILD_STAMP="' + build_stamp() + '"'] if f == stamp_src else []), True)
     for f in sorted(glob.glob(os.path.join(ROOT, "render", "*.cpp"))):
         add(f, ["-std=c++20", "-Wall", "-Wextra", *includes], True)
+    # The map tool, with its panels (ui/takumi, drawn with Dear ImGui) where they are there
+    map_tool = []  # (its folders: none of them in the viewer)
+    if a.map_tool:
+        imgui = os.path.join(ROOT, "ui", "third_party", "imgui")
+        map_tool = [os.path.join(ROOT, "render", "maptool"), os.path.join(ROOT, "ui", "takumi"), imgui]
+        for d in map_tool:
+            for f in sorted(glob.glob(os.path.join(d, "*.cpp"))):
+                add(f, ["-std=c++20"] + (["-w"] if d == imgui else ["-Wall", "-Wextra"]) + ["-I", imgui, "-I", os.path.join(ROOT, "ui"), *includes], True)
+        # (the colours of a BC7 texture for the tool, by the interface's decoder: that one file)
+        map_tool.append(os.path.join(ROOT, "ui", "draw"))
+        add(os.path.join(map_tool[-1], "bc7.cpp"), ["-std=c++20", "-Wall", "-Wextra", "-I", os.path.join(ROOT, "ui"), *includes], True)
+        # (the Sound page's: the interface's reader of the game's sound files, its mixer and its sound device)
+        takumi_sound = os.path.join(ROOT, "ui", "sound")
+        map_tool.append(takumi_sound)
+        for f in sorted(glob.glob(os.path.join(takumi_sound, "*.cpp"))):
+            if os.path.basename(f) not in ("device_sdl.cpp", "sound_system.cpp"):  # (the game's)
+                add(f, ["-std=c++20", "-Wall", "-Wextra", "-I", os.path.join(ROOT, "ui"), *includes], True)
     if a.tracy:  # Tracy's client, unchanged (third_party/tracy), once
         add(os.path.join(ROOT, "third_party", "tracy", "TracyClient.cpp"), ["-std=c++20", "-w"], True)
 
-    todo = [j for j in jobs if j[0] == stamp_src or stale(j[0], j[1])]
+    # (the map tool's main asks whether the interface's parts are there: compiled again when one has come, which its .d cannot say)
+    parts = [n for n in ("panels.h", "sound_commands.h") if os.path.exists(os.path.join(ROOT, "ui", "takumi", n))]
+    tool_main = os.path.join(ROOT, "render", "maptool", "maptool_main.cpp")
+    todo = [j for j in jobs if j[0] == stamp_src or stale(j[0], j[1]) or
+            (j[0] == tool_main and any(n not in open(j[1] + ".d", encoding="utf-8", errors="replace").read() for n in parts))]
     print(f"render/build: {len(todo)} of {len(jobs)} objects to compile, {a.jobs} jobs")
     failed = []
     with cf.ThreadPoolExecutor(a.jobs) as ex:
@@ -126,17 +151,24 @@ def main():
                 sys.stderr.write(f"--- {os.path.relpath(j[0], ROOT)}\n{r.stderr}\n")
     if failed:
         sys.exit(f"render/build: {len(failed)} file(s) failed")
-    exe = os.path.join(a.out, "moho64view.exe")
-    fresh = os.path.join(a.out, "moho64view.new.exe")
+    viewer = os.path.join(ROOT, "render", "main.cpp")  # (the viewer's own main; the map tool has its own)
+    link(a, "moho64view", [j[1] for j in jobs if os.path.dirname(j[0]) not in map_tool], target + common, LIBS + (TRACY_LIBS if a.tracy else []))
+    if a.map_tool:
+        link(a, "moho64map", [j[1] for j in jobs if j[0] != viewer], target + common, LIBS + MAP_TOOL_LIBS + (TRACY_LIBS if a.tracy else []))  # (no console: -Wl,--subsystem,windows is in them)
+
+
+def link(a, name, objects, flags, libs):
+    """Links <out>/<name>.exe."""
+    exe = os.path.join(a.out, name + ".exe")
+    fresh = os.path.join(a.out, name + ".new.exe")
     # (src/app/utf8.rc: the program's code page is UTF-8, so file names in any language are found whatever the PC's)
-    r = subprocess.run(zig("c++", *target, *common, "-o", fresh, *[j[1] for j in jobs], os.path.join(ROOT, "src", "app", "utf8.rc"),
-                           *LIBS, *(TRACY_LIBS if a.tracy else []), "-static"),
+    r = subprocess.run(zig("c++", *flags, "-o", fresh, *objects, os.path.join(ROOT, "src", "app", "utf8.rc"), *libs, "-static"),
                        capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit("render/build: link failed\n" + r.stderr)
     # Put it in place. While a copy of the program is running, Windows refuses to overwrite its file
     # but allows renaming it: the running copy is moved aside and cleared away by a later build.
-    for old in glob.glob(os.path.join(a.out, "moho64view.old-*.exe")):
+    for old in glob.glob(os.path.join(a.out, name + ".old-*.exe")):
         try:
             os.remove(old)
         except OSError:
@@ -144,7 +176,7 @@ def main():
     try:
         os.replace(fresh, exe)
     except PermissionError:
-        aside = os.path.join(a.out, "moho64view.old-%d.exe" % os.getpid())
+        aside = os.path.join(a.out, name + ".old-%d.exe" % os.getpid())
         os.rename(exe, aside)
         os.rename(fresh, exe)
         print("render/build: a copy was running; it keeps running from " + os.path.basename(aside))

@@ -38,7 +38,7 @@ cbuffer SkyPicture : register(b1) {
   float4 moonPlace;   // toward the moon
   float4 starAxis;    // what the stars turn about; w: 1 = a cinematic camera (cinecam): the cloud layer in more steps
   float4 cloudLight;  // the falling light on the clouds; w: 1 = volumetric clouds (cloudPicture) in place of the layer
-  float4 nightLook;   // [starry] x: the starry night's share (0: the night sky as before)
+  float4 nightLook;   // [starry] x: the starry night's share (0: the night sky as before); [planetair] y: the aurora's
 };
 Texture2D cloudPicture : register(t1);  // (clouds.h: rgb their light, a what comes through)
 
@@ -192,13 +192,44 @@ void CloudSteps(float3 d, const int steps, float start, float under, float3 arou
   }
 }
 
+// [planetair] An aurora low in the north (-z): curtains that hang over bent lines, seen by steps up through their height;
+// green at the foot, going over to teal and a little violet, with fine upright rays that wander along them.
+float3 Aurora(float3 d, float start) {
+  if (d.y < 0.015 || d.z > 0.1) return 0;
+  const int steps = 22;
+  float3 sum = 0;
+  for (int k = 0; k < steps; ++k) {
+    float high = (k + start) / steps;  // 0 the foot .. 1 the top
+    float2 q = d.xz * ((1 + 1.3 * high) / (d.y + 0.03));
+    float bend = 1.1 * sin(q.x * 0.33 + time * 0.021) + 0.55 * sin(q.x * 0.83 - time * 0.034 + 1.7) + 1.3 * (Noise(float3(q.x * 0.4, 3.1, time * 0.025)) - 0.5);
+    float ray = Noise(float3(q.x * 8 + bend, 7.7, time * 0.11));
+    float rays = 0.2 + 2.1 * ray * ray;
+    float waves = 0.2 + 0.8 * smoothstep(0.2, 0.65, Noise(float3(q.x * 0.28 + time * 0.018, 1.3, time * 0.03)));
+    float a = (q.y + 5.2 + bend) * 3.2, b = (q.y + 8.2 - bend * 1.4) * 2.2;
+    float curtain = exp(-a * a) + 0.55 * exp(-b * b);
+    float fall = exp(-high * 3.2) * saturate(high * 14);
+    sum += lerp(float3(0.16, 1.0, 0.42), float3(0.30, 0.42, 0.85), saturate(high * 1.25)) * (curtain * rays * waves * fall);
+  }
+  return sum * (saturate((d.y - 0.015) * 16) * saturate((0.1 - d.z) * 4) / steps);
+}
+
 float4 PS(VOut i) : SV_Target {
   float3 d = normalize(i.ray);
   [branch] if (skyZenith.w < 0.5) {
     // the map's own light: the map's sky picture stands behind everything (in the modern look as
     // bright as the map's full light makes a white thing)
-    float3 picture = mapSky.SampleLevel(samplerLinear, d, 0).rgb;
-    return float4(look > 0.5 ? pow(max(picture, 0), 2.2) * (lightMultiplier * modern.x) : picture, 1);
+    float4 far = FarPicture(d);  // [farsky]
+    float3 picture = mapSky.SampleLevel(samplerLinear, far.xyz, far.w).rgb;
+    float3 own = look > 0.5 ? pow(max(picture, 0), 2.2) * (lightMultiplier * modern.x) : picture;
+    [branch] if (far.w > 0) {  // (the far distance, as lighting.h's BeyondBack has it)
+      float3 back = BeyondGrey(own) * FarTone(d);
+      [branch] if (air.x > 0.5) {
+        float4 a = AirAt(cameraPosition + d * (air.y * exp(air.z) * 0.999));
+        back = back * a.a + a.rgb;
+      }
+      own = lerp(own, back, far.w / 8);
+    }
+    return float4(own, 1);
   }
   float3 sun = skyBody.xyz, moon = moonPlace.xyz;
   // the air's light: the sun's until it is well below the horizon, the moon's while it is up
@@ -252,6 +283,9 @@ float4 PS(VOut i) : SV_Target {
     float low = saturate(d.y * 3.5);
     c += (stars * 0.16 + glow) * (night * low * low * (1 - sunSky.w));  // ([stormcells] behind a storm's grey: no stars)
   }
+
+  // [planetair] (behind the clouds, which are laid over it below)
+  [branch] if (nightLook.y > 0) c += Aurora(d, Hash(float3(i.position.xy, 2.9))) * (2.6 * nightLook.y * (1 - sunSky.w));
 
   // the sun: a disc of 0.6 degrees
   c += sunDisc.rgb * (smoothstep(0.999935, 0.999955, dot(d, sun)) * overHorizon * (1 - sunSky.w));  // ([stormcells] hidden)
@@ -739,10 +773,10 @@ constexpr float kMoonHaze = 0.2f;  // of the glow the haze would make around the
 // Everything of the light at that hour but how bright it is against noon. `strength`: what the
 // air's light is multiplied by so that the sky has the brightness the rest of the picture is made
 // for. `noonReach`: what the air leaves of the noon sun.
-SkyLight Parts(float hours, float strength, Vec3 noonReach, bool tables = false) {
+SkyLight Parts(float hours, float strength, Vec3 noonReach, bool tables = false, float sunTilt = kSunTilt) {
   const float a = (hours - 6) / 12 * kPi;
   SkyLight s;
-  s.body = OnCircle(a, kSunTilt);
+  s.body = OnCircle(a, sunTilt);
   s.moonPlace = OnCircle(a - kMoonBehind * kPi / 180, kSunTilt - 9);
   s.starTurn = a;
   const float h = s.body.y;  // the sine of the sun's height
@@ -847,7 +881,7 @@ float GroundLight(const SkyLight& s) {
 
 }  // namespace
 
-SkyLight SkyAt(float hours, float cloudCover, bool tables) {
+SkyLight SkyAt(float hours, float cloudCover, bool tables, float sunHeight) {
   // once: the strength at which the noon sky overhead is as bright as the picture is made for, what
   // the air leaves of the noon sun, and how much light there is at noon
   static const Vec3 noonSun = OnCircle(kPi * 0.5f, kSunTilt);
@@ -864,7 +898,7 @@ SkyLight SkyAt(float hours, float cloudCover, bool tables) {
     reachNow = noonReachTables;
     noonNow = noonTables;
   }
-  SkyLight s = Parts(hours, strengthNow, reachNow, tables);
+  SkyLight s = Parts(hours, strengthNow, reachNow, tables, 90 - sunHeight);
   // clouds: white in the falling light; the more of them, the more the sky's light is theirs, grey
   s.cover = std::clamp(cloudCover, 0.0f, 1.0f);
   s.cloudLight = s.color * 1.25f;
@@ -1026,7 +1060,8 @@ void Sky::Draw(const View& view, const Camera& camera, const SkyLight& sky, gfx:
   four(pc.starAxis, axis, camera.cinematic ? 1.0f : 0.0f);  // (w: cinecam, the cloud layer seen from below: more steps)
   four(pc.cloudLight, sky.cloudLight, clouds ? 1.0f : 0.0f);
   pc.nightLook[0] = std::clamp(starry, 0.0f, 1.0f);  // [starry]
-  pc.nightLook[1] = pc.nightLook[2] = pc.nightLook[3] = 0;
+  pc.nightLook[1] = std::clamp(sky.aurora, 0.0f, 1.0f);  // [planetair]
+  pc.nightLook[2] = pc.nightLook[3] = 0;
   // (the sky from tables when they were built this frame for a computed sky)
   const bool fromTables = tablesNow_ && view.constants.skyZenith[3] > 0.5f;
   tablesNow_ = false;

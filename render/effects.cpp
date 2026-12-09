@@ -18,6 +18,16 @@
 #include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
 namespace render {
+
+// (MOHO64_DEBUG_SHOTGLOW=1: once for each effect blueprint on a shot: whether it lights, its ramp and the light's colour)
+static void SayGlow(const char* what, const std::string& blueprint, const std::string& ramp, bool glows, Vec3 color) {
+  static const bool on = std::getenv("MOHO64_DEBUG_SHOTGLOW") != nullptr;
+  if (!on) return;
+  static std::set<std::string> said;
+  if (!said.insert(blueprint).second) return;
+  printf("render: shot glow: %s %s: %s, ramp %s, colour %.2f %.2f %.2f\n", what, blueprint.c_str(), glows ? "lights" : "no light",
+         ramp.empty() ? "(none)" : ramp.c_str(), color.x, color.y, color.z);
+}
 namespace {
 
 constexpr uint32_t kNone = 0xffffffffu;
@@ -212,10 +222,24 @@ void Effects::ReleaseHeld() {
   heldNow_ = 0;
 }
 
+const FrameUnit* Effects::UnitOf(const Frame& frame, uint32_t entity) const {  // [fxlean]
+  auto find = [&]() -> const FrameUnit* {
+    auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
+    return unit != frame.units.end() && unit->id == entity ? &*unit : nullptr;
+  };
+  if (!inUpdate_ || unitSlot_.empty()) return find();
+  UnitSlot& slot = unitSlot_[entity & (unitSlot_.size() - 1)];
+  if (slot.entity != entity) {
+    const FrameUnit* unit = find();
+    slot.entity = entity;
+    slot.index = unit ? static_cast<uint32_t>(unit - frame.units.data()) : 0xffffffffu;
+  }
+  return slot.index == 0xffffffffu ? nullptr : &frame.units[slot.index];
+}
+
 bool Effects::Hidden(const Frame& frame, uint32_t entity) const {
   if (entity == kNone) return false;
-  auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
-  if (unit != frame.units.end() && unit->id == entity) return !unit->Seen();
+  if (const FrameUnit* unit = UnitOf(frame, entity)) return !unit->Seen();
   auto shot = projectileAt_.find(entity);
   if (shot != projectileAt_.end()) return !frame.projectiles[shot->second].seen;
   auto made = entityAt_.find(entity);
@@ -229,8 +253,7 @@ bool Effects::Hidden(const Frame& frame, uint32_t entity) const {
 // [fogwar] Is that entity in the frame's lists (a unit, a shot, a script's entity with a mesh), so that Hidden can say?
 bool Effects::Listed(const Frame& frame, uint32_t entity) const {
   if (entity == kNone) return false;
-  auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
-  return (unit != frame.units.end() && unit->id == entity) || projectileAt_.count(entity) || entityAt_.count(entity) || beamAt_.count(entity);
+  return UnitOf(frame, entity) || projectileAt_.count(entity) || entityAt_.count(entity) || beamAt_.count(entity);
 }
 
 bool Effects::Explosion(const FrameEffectEvent& event, const Frame& frame) const {
@@ -253,8 +276,7 @@ bool Effects::Explosion(const FrameEffectEvent& event, const Frame& frame) const
 bool Effects::AttachPoint(const Frame& frame, uint32_t entity, int bone, Vec3* position, Quat* orientation, const Model** remembered) {
   if (entity == kNone) return false;
   // a unit: the frame's units are in entity-id order
-  auto unit = std::lower_bound(frame.units.begin(), frame.units.end(), entity, [](const FrameUnit& u, uint32_t id) { return u.id < id; });
-  if (unit != frame.units.end() && unit->id == entity) {
+  if (const FrameUnit* unit = UnitOf(frame, entity)) {
     Vec3 unitPosition = V(unit->position);
     Quat unitOrientation = Q(unit->orientation);
     const Model* model = remembered ? *remembered : nullptr;
@@ -266,8 +288,17 @@ bool Effects::AttachPoint(const Frame& frame, uint32_t entity, int bone, Vec3* p
       if (remembered) *remembered = model;
     };
     if (drawnMoves && drawnAt) {  // [whitecaps] (where the picture draws it: a ship riding the lifted waves)
-      loadModel();
-      drawnAt(blueprint, *unit, model, &unitPosition, &unitOrientation);
+      // [drawnonce] (the cost map of 2026-12-04: about a tenth of the frames' thread late in a full game) once a unit
+      // in an Update, not once for each of the effects hung on it: the waves' lift under the unit is the same for all
+      auto known = inUpdate_ ? drawnCache_.find(entity) : drawnCache_.end();
+      if (known != drawnCache_.end()) {
+        unitPosition = known->second.position;
+        unitOrientation = known->second.orientation;
+      } else {
+        loadModel();
+        drawnAt(blueprint, *unit, model, &unitPosition, &unitOrientation);
+        if (inUpdate_) drawnCache_[entity] = {unitPosition, unitOrientation};
+      }
     }
     *position = unitPosition;
     *orientation = unitOrientation;
@@ -674,6 +705,15 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
   } else if (f == "CreateTrail") {
     e.kind = Kind::Trail;
     e.attached = true;
+    // [trailstart] (Chris's test of 2026-12-03: the Pillar's shot "starts far from barrel") a trail begins where the thing
+    // it hangs on is DRAWN in this frame, not where the engine had it when the script made the trail: a shell new in a
+    // beat is drawn from its muzzle ([shellstart], sim_frames.cpp) while the engine's place for it is already one step
+    // out (3 units for a tank's shell), and the trail's first point lay there: a gap between the barrel and the streak.
+    if (trailStart) {
+      Vec3 p;
+      Quat q;
+      if (AttachPoint(frame, e.entity, e.bone, &p, &q)) e.position = p + Rotate(q, e.offset);
+    }
     e.handle = ribbons_->StartTrail(e.blueprint, e.position, e.faction);
     if (!e.handle) return;
     e.unlisted = !Listed(frame, event.entity);  // [fogbeam] (as a beam's, below)
@@ -799,6 +839,13 @@ void Effects::Apply(const FrameEffectEvent& event, const Frame& frame) {
 
 void Effects::Update(double tick, const Frame& frame) {
   const auto t0 = std::chrono::steady_clock::now();
+  drawnCache_.clear();  // [drawnonce] (AttachPoint)
+  unitSlot_.assign(8192, UnitSlot{});  // [fxlean] (UnitOf: this frame's)
+  inUpdate_ = true;
+  struct Leave {
+    Effects* self;
+    ~Leave() { self->inUpdate_ = false; }
+  } leave{this};
   projectileAt_.clear();
   beamAt_.clear();
   shotGlow_.clear();
@@ -841,8 +888,37 @@ void Effects::Update(double tick, const Frame& frame) {
   }
 
   unlistedHidden = 0;  // [fogbeam]
+  stillSkipped = 0;
+  ++updates_;
+  stillNot_[0] = stillNot_[1] = stillNot_[2] = 0;
   for (auto it = effects_.begin(); it != effects_.end();) {
     Effect& e = it->second;
+    // [fxstill] (effects.h) an emitter on a unit that has not moved, far from every view: left as it is
+    if (skipStill && nearView && e.stillKnown && e.kind == Kind::Emitter && e.attached && !e.unlisted && ((updates_ + it->first) & 15u) != 0) {
+      const FrameUnit* unit = UnitOf(frame, e.entity);
+      // (as it stood: within a thousandth of a unit of length and of a turn's number; the frames blend two beats, and a
+      // unit at rest is not the same to the last bit in each)
+      auto stands = [&] {
+        for (int k = 0; k < 3; ++k)
+          if (std::fabs(unit->position[k] - e.stillAt[k]) > 1e-3f) return false;
+        for (int k = 0; k < 4; ++k)
+          if (std::fabs(unit->orientation[k] - e.stillAt[3 + k]) > 1e-3f) return false;
+        return true;
+      };
+      bool leave = unit && unit->Seen() != e.stillHidden && !nearView(V(unit->position), e.stillSize);
+      if (leave && !stands()) {
+        leave = e.stillOnlySeen == 1 && !nearView(e.position, e.stillSize);
+        if (leave) e.stillLeft = true;
+        else if (sayStill_) ++stillNot_[1];
+      } else if (unit && sayStill_ && !leave) {  // (checks: MOHO64_DEBUG_FXSTILL)
+        ++stillNot_[unit->Seen() == e.stillHidden ? 0 : 2];
+      }
+      if (leave) {
+        ++stillSkipped;
+        ++it;
+        continue;
+      }
+    }
     bool here = false;  // is what it hangs on in this frame
     if (e.attached) {
       Vec3 p;
@@ -870,18 +946,32 @@ void Effects::Update(double tick, const Frame& frame) {
     switch (e.kind) {
       case Kind::Emitter:
         // one that is not attached and has run out is forgotten (the particle system has ended it)
-        if (!particles_->Running(e.handle)) {
-          const uint32_t id = it->first;
-          ++it;
-          End(id);
-          continue;
-        }
         // [fogwar] (one made at a thing's bone and left there: hidden while the army does not see that thing now, as long
         // as the thing is in the frame; its particles already out live on)
-        if (!e.attached && e.entity != kNone && Listed(frame, e.entity)) particles_->Hide(e.handle, Hidden(frame, e.entity));
+        // [fxlean] (whether it runs, where it is and whether it is hidden: said with one lookup of it, Particles::Placed)
+        {
+          bool hide = hidden, sayHide = e.attached;
+          if (!e.attached && e.entity != kNone && Listed(frame, e.entity)) hide = Hidden(frame, e.entity), sayHide = true;
+          const bool jumped = e.stillLeft;  // [fxstill]
+          e.stillLeft = false;
+          if (!particles_->Placed(e.handle, e.attached ? &e.position : nullptr, e.attached ? &e.orientation : nullptr, sayHide ? &hide : nullptr, jumped)) {
+            const uint32_t id = it->first;
+            ++it;
+            End(id);
+            continue;
+          }
+        }
         if (e.attached) {
-          particles_->Move(e.handle, e.position, e.orientation);
-          particles_->Hide(e.handle, hidden);
+          // [fxstill] (its unit as it is now, for the next Updates' question whether anything changed)
+          const FrameUnit* unit = skipStill && here && !e.unlisted ? UnitOf(frame, e.entity) : nullptr;
+          e.stillKnown = unit != nullptr;
+          if (unit) {
+            if (e.stillOnlySeen < 0) e.stillOnlySeen = particles_->EmitsOnlySeen(e.handle) ? 1 : 0;
+            std::memcpy(e.stillAt, unit->position, sizeof(float) * 3);
+            std::memcpy(e.stillAt + 3, unit->orientation, sizeof(float) * 4);
+            e.stillHidden = hidden;
+            e.stillSize = e.model && e.model->ok ? 0.5f * Length(e.model->boundsMax - e.model->boundsMin) * e.model->scale : 10.0f;
+          }
           // (a glow on a shot in flight: it lights what it passes)
           if (here && !hidden && shotLight > 0) {
             auto shot = projectileAt_.find(e.entity);
@@ -891,6 +981,7 @@ void Effects::Update(double tick, const Frame& frame) {
                 float unused = 1;
                 e.glows = particles_->Glows(e.handle, &ramp, &unused) ? 1 : 0;
                 if (e.glows) e.glowColor = lights_->RampGlow(ramp);
+                SayGlow("emitter", e.blueprint, ramp, e.glows != 0, e.glowColor);
               }
               if (e.glows) {
                 ShotGlow& g = shotGlow_[shot->second];
@@ -912,7 +1003,16 @@ void Effects::Update(double tick, const Frame& frame) {
               std::string ramp;
               Vec3 own;
               e.glows = ribbons_->Glows(e.blueprint, &ramp, &own, e.faction) ? 1 : 0;
+              // [shothue] (Chris's test of 2026-12-03: "Cybran light lasers: the light should be red, not white, since the
+              // bolt is red") the Cybran lasers' trails (cybran_laser_trail_01 / _02) take their red from the trail's
+              // picture; their colour ramp (ramp_cy_laser) is white, and the light on the ground is read from the ramp:
+              // white. Those trails' light is the bolt's red, as strong as the ramp's light was.
               if (e.glows) e.glowColor = ramp.empty() ? own : lights_->RampGlow(ramp);  // (a tracer says its colour itself)
+              if (e.glows && shotHue && e.blueprint.find("cybran_laser_trail") != std::string::npos) {
+                const float most = std::max({e.glowColor.x, e.glowColor.y, e.glowColor.z});
+                e.glowColor = Vec3{1.0f, 0.16f, 0.10f} * most;
+              }
+              SayGlow("trail", e.blueprint, ramp, e.glows != 0, e.glowColor);
               e.glowTracers = ribbons_->tracers;
             }
             if (e.glows) {
@@ -1010,6 +1110,30 @@ void Effects::Update(double tick, const Frame& frame) {
     ++shotLights;
   }
   live = static_cast<int>(effects_.size());
+  if (sayStill_ && updates_ % 120 == 0) {  // (checks)
+    printf("render: fxstill: not left: %d seen otherwise, %d moved, %d near a view\n", stillNot_[0], stillNot_[1], stillNot_[2]);
+    int emitters = 0, attached = 0, onUnit = 0, known = 0, left = 0, unlisted = 0, sameAt = 0, far = 0;
+    for (auto& fx : effects_) {
+      const Effect& e = fx.second;
+      if (e.kind != Kind::Emitter) continue;
+      ++emitters;
+      if (!e.attached) {
+        if (e.entity != kNone) ++left;
+        continue;
+      }
+      ++attached;
+      if (e.unlisted) ++unlisted;
+      if (e.stillKnown) ++known;
+      const FrameUnit* unit = UnitOf(frame, e.entity);
+      if (!unit) continue;
+      ++onUnit;
+      const bool same = std::memcmp(e.stillAt, unit->position, 12) == 0 && std::memcmp(e.stillAt + 3, unit->orientation, 16) == 0;
+      if (same) ++sameAt;
+      if (same && nearView && !nearView(V(unit->position), e.stillSize)) ++far;
+    }
+    printf("render: fxstill: %d effects, %d emitters: %d attached (%d on a unit, %d with a record, %d unlisted, %d unmoved, %d of those far from every view), %d left at an entity; skipped %d\n",
+           live, emitters, attached, onUnit, known, unlisted, sameAt, far, left, stillSkipped);
+  }
   const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
   cpuMs = cpuMs == 0 ? ms : cpuMs * 0.95f + ms * 0.05f;
 }

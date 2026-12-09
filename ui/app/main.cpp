@@ -185,6 +185,7 @@ std::string shaderCache;
 bool installed = false;
 std::string installProblem;                        // (why this installed copy cannot start; shown in a box)
 std::map<std::string, std::string> initFolders;    // (SHGetFolderPath answers for the init file alone)
+std::string soundBook;  // (--sound-book: the remastered sounds' recipes, read again whenever they change)
 std::string shippedShaders;  // (--shipped-shaders: the folder of compiled shaders that came with the build; "" = beside the program)
 std::string sessionIn;            // --session file: a recorded game configuration to start a game from at once
 std::string gameLuaFile;          // --game-lua file: a host Lua file run in a launched game's state once its interface is up
@@ -324,6 +325,7 @@ int main(int argc, char** argv) {
     else if (a == "--shader-cache") shaderCache = next();
     else if (a == "--shipped-shaders") shippedShaders = next();
     else if (a == "--no-sound") noSound = true;
+    else if (a == "--sound-book") soundBook = next();
     else if (a == "--fullscreen") fullScreen = windowed = modeGiven = true;
     else if (a == "--second-window") secondWindowArg = next();
     else if (a == "--backdrop") wantBackdrop = 1;
@@ -658,6 +660,25 @@ int main(int argc, char** argv) {
       Logf(LogLevel::Info, "moho64ui: the game's files are not FAF's: FAF's units' remasters not mounted (%s)", hostfs::DisplayPath(folder).c_str());
   }
 #endif
+  // The remastered interface pictures (ours: the factions' loading screens, Chris 2026-12-04; docs/ui-options-layout.md, "Loading Screens"):
+  // <remasters root>/_ui/export/moho64 at /remaster_ui, the first root that has the folder, unless it holds a file named
+  // HOLD (the visuals track's sign, as for the units and the effects: render/remasters.h). The lab's root is
+  // visuals/work (--remasters); an installed copy's is units/ beside the program, where the shared art pack puts
+  // _ui/ (ui/tools/package.py). The interface's scripts ask for a file there and fall back to the original's when it
+  // is missing (ui/data/hook/lua/ui/game/gamemain.lua, RemasterLoadingPicture). Not inside the world's picture's
+  // switch: the interface draws these itself.
+  for (const std::string& folder : remastersFolders) {
+    const std::string ui = folder + "/_ui/export/moho64";
+    if (!hostfs::IsDirectory(ui)) continue;
+    if (hostfs::IsFile(ui + "/HOLD")) {
+      Logf(LogLevel::Info, "moho64ui: the remastered interface pictures in %s are held (HOLD): not used", hostfs::DisplayPath(ui).c_str());
+      continue;
+    }
+    if (vfs.Mount(ui, "/remaster_ui")) {
+      Logf(LogLevel::Info, "moho64ui: remastered interface pictures from %s", hostfs::DisplayPath(ui).c_str());
+      break;
+    }
+  }
   Logf(LogLevel::Info, "moho64ui: %zu search paths, %zu files", vfs.MountCount(), vfs.FileCount());
   // The game's and the mods' part of the report bundle's block (part (b), 2026-11-15: the machine's lines are at the
   // log's head, these come once the files are mounted): whose game files (FAF's, with the version its
@@ -800,6 +821,10 @@ int main(int argc, char** argv) {
   // them aloud; a run without a window mixes them when a test asks.
   ui::sound::SoundSystem sounds(&vfs);
   cfg.sound = &sounds;
+  // The remastered sounds (the Sound tab's Sounds): by the book that comes with the program, what is made kept in the player's folder;
+  // or by a book named (Takumi's sounds.json), read again whenever it changes, what is made beside it.
+  if (!soundBook.empty()) sounds.SetRemasteredPlace({soundBook, soundBook.substr(0, soundBook.find_last_of("/\\") + 1) + "sound_cache", true});
+  else if (!ownFolder.empty()) sounds.SetRemasteredPlace({ownFolder + "/sound/sounds.json", BelowFolder("LOCAL_APPDATA", "FA Remastered/sounds"), false});
   if (windowed && !noSound && !sounds.OpenDevice()) {
     Logf(LogLevel::Warning, "moho64ui: no sound device: the run is silent");
     ui::AddMenuNotice("No sound device was found: the game is silent until one is there.");
@@ -879,6 +904,14 @@ int main(int argc, char** argv) {
     return true;
   };
   cfg.worldLoading = [&session]() { return session.Loading(); };
+  cfg.saveBlocked = [&session]() { return session.SaveBlocked(); };
+  if (ui::GameSession::SavesOn()) {  // (saved games: game_session.h)
+    cfg.saveGame = [&session](const std::string& file, std::string sync, std::string state, std::function<void(bool, const std::string&)> done,
+                              std::string* why) { return session.AskSave(file, std::move(sync), std::move(state), std::move(done), why); };
+    cfg.loadSavedGame = [&session](lua_State* L, const std::string& file, std::string* code, std::string* why) {
+      return session.AskLoad(L, file, code, why);
+    };
+  }
   cfg.loadStep = [&session]() { return session.LoadStep(); };
   cfg.liveClock = windowed;  // (a test run's clock goes in fixed frame steps)
   // (a live window's long frames name what ran long in them, by default: said before the first state is made, as the
@@ -1416,9 +1449,10 @@ int main(int argc, char** argv) {
     gameCfg.liveSim = session.sim();
     linkNetwork(gameCfg);
     gameCfg.waitForBeat = [&session]() { session.WaitForWorker(); };
+    gameCfg.readyViews = session.readyViews();
     gameCfg.groundHeight = [&session](float x, float z) { return session.TerrainHeight(x, z); };
+    gameCfg.surfaceHeight = [&session](float x, float z) { return session.SurfaceHeight(x, z); };
     gameCfg.beatRunning = [&session]() { return session.BeatRunning(); };
-    gameCfg.beatViews = [&session](const Sim& sim) { return session.BeatViews(sim); };
     gameCfg.syncsOwed = [&session]() { return session.SyncsOwed(); };
     gameCfg.gameTime = [&session]() { return session.ClockTick() * 0.1; };
     gameCfg.commandSource = session.commandSource();
@@ -1504,10 +1538,12 @@ int main(int argc, char** argv) {
       // (the first beats ran behind the loading screen: the tick the screen comes at, for gamemain's StartupSequence,
       // ui/data/hook/lua/ui/game/gamemain.lua)
       if (session.AheadRanTo()) game->RunString("moho64ui_aheadTick = " + std::to_string(session.AheadRanTo()), "=host");
+      if (session.loadedGame()) game->RunString("moho64ui_loadedGame = true", "=host");
       game->GameLoaded();
       lap("(start: CreateGameInterface)");
       game->DropPrecompiledScripts();
       for (const std::string& sync : session.TakePendingSync()) game->DeliverSync(sync);
+      if (const std::string state = session.TakeSavedState(); !state.empty()) ui::RestoreSavedInterface(game->L(), state);
       lap("(start: the first beat's sync)");
       // (the start's times: how long from the launch call to the game's screen, and how much of it came after the load)
       if (!session.Rewinding())
@@ -1604,6 +1640,18 @@ int main(int argc, char** argv) {
       if (!file.empty() && session.LaunchReplay(front->L(), file, &why)) return;
       Logf(LogLevel::Error, "moho64ui: the game's replay could not be opened: %s", why.c_str());
       ui::AddMenuNotice("The game's replay could not be opened: " + why + ".");
+      freshFrontEnd();
+      return;
+    }
+    if (request == 4) {  // (a saved game chosen in the game: GameSession::AskLoad; a front end made anew, as for a restart)
+      session.End();
+      Logf(LogLevel::Info, "moho64ui: the game is left for a saved game");
+      auto fresh = std::make_unique<ui::UserState>(&vfs, cfg);
+      if (fresh->Boot() && fresh->StartMainScript()) front = std::move(fresh), shown = front.get();
+      std::string why;
+      if (session.LaunchSaved(front->L(), &why)) return;
+      Logf(LogLevel::Error, "moho64ui: the saved game could not be loaded: %s", why.c_str());
+      ui::AddMenuNotice("The saved game could not be loaded: " + why + ".");
       freshFrontEnd();
       return;
     }
@@ -1722,6 +1770,7 @@ int main(int argc, char** argv) {
                            if (session.Loading()) ++loadingDrawn;
                            timed("(host: the sounds)", [&] {
                              listen();
+                             sounds.SetRemastered(ui::Looks().remasteredSounds);
                              sounds.Update(static_cast<float>(seconds));
                            });
                            if (session.Rewinding()) {
@@ -1864,6 +1913,7 @@ int main(int argc, char** argv) {
       }
       ui::LongFrames().notes.clear();  // (this frame's)
       listen();
+      sounds.SetRemastered(ui::Looks().remasteredSounds);
       sounds.Update(static_cast<float>(seconds));
       leaveOrRestart();
       startGameInterface();

@@ -22,6 +22,7 @@
 #include "sim/effect_aliases.h"
 #include "hitch_log.h"  // [hitches]
 #include "machinery.h"  // [machinery]
+#include "png.h"
 #include "unit_wear.h"
 #include "log_print.h"  // [logsink] (the last include: its printf / fprintf macros)
 
@@ -78,6 +79,11 @@ void ReadScmBones(const std::string& file, std::vector<ModelBone>* bones) {
 // binormal), in a copy of the file. After that the composed rest is right for it, and everything read from the vertices
 // (the bounds, the bones' boxes, the hit shape, the ray scene) stands with it. Bones that agree are not touched: a file
 // that agrees with itself is used as it is, byte for byte. Returns the file to read: `file`, or `stood` when it was made.
+// [restscale] (Chris, 2026-12-07: "high up t2 aeon gun ship wrecks are massive") Nor is a bone touched whose stored inverse is
+// no plain turn (it sizes or skews: by more than a fiftieth). FAF's UAA0203_lod1 has its vertices at the right size and
+// inverses 6.179 times as large, and through them the gunship stood six times too big from afar; fourteen of FAF's props (docks, sea
+// rocks, a building) have skewed ones, and their vertices as stored fit the sizes their blueprints give. The original's
+// palette holds a turn, a place and one scale for each bone (mesh.fx, ComputePaletteMatrix): no skew can come through it.
 const std::string& StandScm(const std::string& file, std::string* stood) {
   if (file.size() < 48 || file.compare(0, 4, "MODL") != 0) return file;
   int32_t h[11];
@@ -106,11 +112,18 @@ const std::string& StandScm(const std::string& file, std::string* stood) {
     Map& map = maps[static_cast<size_t>(i)];
     std::memcpy(map.m, file.data() + boneOffset + i * 108, sizeof map.m);
     const ModelBone& b = rest[static_cast<size_t>(i)];
+    float by = 0;
     for (const Vec3 p : {Vec3{0, 0, 0}, Vec3{10, 0, 0}, Vec3{0, 10, 0}, Vec3{0, 0, 10}}) {
       const Vec3 q = b.position + Rotate(b.rotation, into(map.m, p, true));
       if (!(Length(q - p) <= 1e-3f)) map.off = true;  // (a matrix of no numbers is off too)
-      worst = std::max(worst, Length(q - p));
+      by = std::max(by, Length(q - p));
     }
+    for (int r = 0; r < 3; ++r)  // [restscale]
+      for (int s = r; s < 3; ++s) {
+        const float dot = map.m[r * 4] * map.m[s * 4] + map.m[r * 4 + 1] * map.m[s * 4 + 1] + map.m[r * 4 + 2] * map.m[s * 4 + 2];
+        if (std::fabs(dot - (r == s ? 1.0f : 0.0f)) > 0.04f) map.off = false;
+      }
+    if (map.off) worst = std::max(worst, by);
     if (map.off && off++ == 0) first = b.name;
   }
   if (off == 0) return file;
@@ -1149,6 +1162,31 @@ const Model* ModelCache::Blueprint(const std::string& blueprintPath, bool origin
   return m;
 }
 
+const Model* ModelCache::Made(const std::string& blueprintPath) const {  // [rocks]
+  const auto it = models_.find(moho::Vfs::Normalize(blueprintPath));
+  return it == models_.end() ? nullptr : it->second.get();
+}
+
+void ModelCache::Renew(const std::string& blueprintPath) {
+  const std::string path = moho::Vfs::Normalize(blueprintPath);
+  const auto it = models_.find(path);
+  if (it == models_.end()) return;
+  for (const ModelLod& lod : it->second->lods) device_->Destroy(lod.vertices), device_->Destroy(lod.indices);
+  std::vector<LodSource> sources;
+  float scale = 1;
+  std::string error;
+  if (ReadSources(path, &sources, &scale, &error))
+    for (const LodSource& s : sources)
+      for (const std::string* f : {&s.mesh, &s.albedo, &s.normals, &s.specular, &s.secondary}) textures_->Drop(*f);
+  std::unique_ptr<Model> model = std::move(it->second);  // (made as any other, then put where the old one was)
+  models_.erase(it);
+  Blueprint(path);
+  std::unique_ptr<Model>& fresh = models_[path];
+  *model = std::move(*fresh);
+  lightsFrom_.erase(fresh.get());
+  fresh = std::move(model);
+}
+
 bool ModelCache::ReadSources(const std::string& path, std::vector<LodSource>* sources, float* scale, std::string* error,
                              std::string* meshBlueprint) {
   const size_t slash = path.rfind('/');
@@ -1693,6 +1731,305 @@ void ModelCache::PrefetchBlueprints(const std::vector<std::string>& blueprintPat
   textures_->Fetch(files);
 }
 
+// A list of lights (docs/render-unit-lights.md) put on a model. `mesh`: its finest remastered mesh ("": none), for [lightbones].
+// `bones`: the bone each light's entry names.
+bool ModelCache::ReadLights(Model* m, const std::string& text, const std::string& file, const std::string& mesh, std::vector<std::string>* bones) {
+  BpValue list;
+  if (!ReadBlueprintFile(text, &list)) {
+    fprintf(stderr, "render: %s: the list of lights cannot be read\n", file.c_str());
+    return false;
+  }
+  // [lightbones] (visuals, 2026-11-07: the Jericho's lamps on its new barrels) a lamp on a bone the remastered mesh has but
+  // the game's skeleton does not (a mount the remaster added): it rides the nearest of that bone's parents the skeleton
+  // has, where the lamp is; the mesh's own bones read once, when such a lamp is found
+  std::vector<ModelBone> ownBones;
+  bool ownRead = false;
+  for (const BpValue& entry : list.items) {
+    if (m->lights.size() >= 16) break;
+    auto three = [&](const char* name, Vec3 fallback) {
+      const BpValue& v = entry[name];
+      if (v.items.size() < 3) return fallback;
+      return Vec3{static_cast<float>(v.Item(0).NumberOr(0)), static_cast<float>(v.Item(1).NumberOr(0)), static_cast<float>(v.Item(2).NumberOr(0))};
+    };
+    ModelLight light;
+    const Vec3 at = three("Position", {0, 0, 0});  // in the mesh's own coordinates, at rest
+    light.place = at;
+    const std::string bone = Lower(entry["Bone"].StringOr(std::string()));
+    for (size_t b = 0; !bone.empty() && b < m->bones.size(); ++b)
+      if (Lower(m->bones[b].name) == bone) {
+        light.bone = static_cast<int>(b);
+        light.place = Rotate(Conjugate(m->bones[b].rotation), at - m->bones[b].position);
+        break;
+      }
+    if (!bone.empty() && light.bone < 0 && !mesh.empty()) {  // ([lightbones])
+      if (!ownRead) {
+        ownRead = true;
+        if (std::optional<std::string> finest = textures_->ReadFile(mesh)) ReadScmBones(*finest, &ownBones);
+      }
+      int own = -1;
+      for (size_t o = 0; o < ownBones.size(); ++o)
+        if (Lower(ownBones[o].name) == bone) {
+          own = static_cast<int>(o);
+          break;
+        }
+      for (int up = own >= 0 ? ownBones[own].parent : -1, guard = 0; up >= 0 && light.bone < 0 && guard < 256; up = ownBones[up].parent, ++guard) {
+        const std::string name = Lower(ownBones[up].name);
+        for (size_t b = 0; b < m->bones.size(); ++b)
+          if (Lower(m->bones[b].name) == name) {
+            light.bone = static_cast<int>(b);
+            light.place = Rotate(Conjugate(m->bones[b].rotation), at - m->bones[b].position);
+            break;
+          }
+      }
+    }
+    if (!bone.empty() && light.bone < 0) fprintf(stderr, "render: %s: no bone named %s (the light rides on the unit itself)\n", file.c_str(), bone.c_str());
+    light.color = three("Color", {1, 1, 1});
+    light.radius = static_cast<float>(entry["Radius"].NumberOr(1.5));
+    // ([unit lamps] lampScale: the viewer's --lamp-scale, to try a unit's lamps' strengths before they are written; 1)
+    light.strength = static_cast<float>(entry["Strength"].NumberOr(1)) * lampScale;
+    light.blink = static_cast<float>(entry["Blink"].NumberOr(0));
+    // a beam: Direction is the lamp's facing in the mesh's coordinates at rest, and turns with the bone
+    const Vec3 facing = three("Direction", {0, 0, 0});
+    light.cone = static_cast<float>(entry["Cone"].NumberOr(0));
+    if (Length(facing) < 0.01f || light.cone >= 179) light.cone = 0;
+    light.direction = light.bone >= 0 ? Rotate(Conjugate(m->bones[static_cast<size_t>(light.bone)].rotation), facing) : facing;
+    light.glow = static_cast<float>(entry["Glow"].NumberOr(0.15));
+    light.hull = Lower(entry["Kind"].StringOr(std::string())) == "hull";
+    light.head = Lower(entry["Kind"].StringOr(std::string())) == "head";  // [headcolour]
+    m->lights.push_back(light);
+    bones->push_back(entry["Bone"].StringOr(std::string()));
+  }
+  return true;
+}
+
+std::vector<const ModelLod*> ModelCache::SetPropLooks(const PropLooks& looks) {
+  std::vector<const ModelLod*> changed;
+  if (looks == propLooks_) return changed;
+  propLooks_ = looks;
+  for (auto& [key, m] : models_) {
+    const size_t from = key.find('/');  // ("display:/env/...")
+    if (!m || from == std::string::npos || (key.find("_prop.bp") == std::string::npos && key.find("_mesh.bp") == std::string::npos)) continue;
+    float look[4], also[4];
+    const PropLook its = looks.Of(std::string_view(key).substr(from));
+    its.Shader(look);
+    its.AlsoShader(also);
+    for (ModelLod& lod : m->lods) std::copy(also, also + 4, lod.propAlso);
+    for (ModelLod& lod : m->lods)
+      if (!std::equal(look, look + 4, lod.propLook)) {
+        std::copy(look, look + 4, lod.propLook);
+        changed.push_back(&lod);
+      }
+  }
+  return changed;
+}
+
+void ModelCache::SetUnitLook(const std::string& blueprintId, const UnitLook& look) {
+  Model* m = const_cast<Model*>(Unit(blueprintId));
+  if (!m || !m->ok) return;
+  std::shared_ptr<const UnitLookDraw> draw;
+  if (look.Any()) {
+    const auto made = std::make_shared<UnitLookDraw>(look, m->boundsMin * m->scale, m->boundsMax * m->scale);
+    const PartMap& map = PartMapOf(blueprintId);
+    made->parts = map.map, made->wear = map.wear;
+    std::vector<UnitMaterial> slices;
+    std::string names;
+    for (const auto& [part, p] : look.parts)
+      for (const UnitMaterial& u : UnitMaterials())
+        if (u.name == p.material && std::none_of(slices.begin(), slices.end(), [&](const UnitMaterial& s) { return s.name == u.name; })) slices.push_back(u), names += u.name + "\n";
+    if (!slices.empty()) {
+      const auto [set, fresh] = materialSets_.try_emplace(names);
+      if (fresh) {
+        std::vector<std::string> files[3];
+        for (const UnitMaterial& s : slices)
+          for (int k = 0; k < 3; ++k) files[k].push_back(s.files + (k == 0 ? "albedo.dds" : k == 1 ? "normal.dds" : "arh.dds"));
+        if (slices.size() == 1)  // (a set of one is no set of layers: the same one twice)
+          for (auto& f : files) f.push_back(f[0]);
+        gfx::Texture* to[3] = {&set->second.albedo, &set->second.normal, &set->second.arh};
+        for (int k = 0; k < 3; ++k) {
+          std::vector<bool> present;
+          *to[k] = textures_->Layers(files[k], &present);
+          for (size_t i = 0; i < present.size(); ++i)
+            if (!present[i]) fprintf(stderr, "render: a unit's material: %s cannot be read with the others\n", files[k][i].c_str());
+        }
+      }
+      made->albedo = set->second.albedo, made->normal = set->second.normal, made->arh = set->second.arh;
+      if (!made->albedo || !made->normal || !made->arh) slices.clear();
+    }
+    made->SetParts(look, map.parts, slices);
+    draw = made;
+    while (materialSets_.size() > 4) {  // (the pictures of a set are large; the one just asked for stays)
+      auto old = materialSets_.begin();
+      if (old->first == names) ++old;
+      bool worn = false;
+      for (const auto& [key, model] : models_)
+        for (const ModelLod& lod : model ? model->lods : std::vector<ModelLod>())
+          if (lod.unitLook && lod.unitLook->albedo.id == old->second.albedo.id) worn = true;
+      if (worn) break;
+      for (gfx::Texture t : {old->second.albedo, old->second.normal, old->second.arh})
+        if (t) device_->Destroy(t);
+      materialSets_.erase(old);
+    }
+  }
+  for (ModelLod& lod : m->lods) lod.unitLook = draw;
+}
+
+void ModelCache::SetSkin(const std::string& blueprintId, const gfx::Texture (&from)[3], const gfx::Texture (&to)[3]) {
+  Model* m = const_cast<Model*>(Unit(blueprintId));
+  if (!m || !m->ok) return;
+  for (ModelLod& lod : m->lods) {
+    gfx::Texture* worn[3] = {&lod.albedo, &lod.normals, &lod.specular};
+    for (int k = 0; k < 3; ++k)
+      if (from[k] && to[k] && worn[k]->id == from[k].id) *worn[k] = to[k];
+  }
+}
+
+std::vector<UnitPart> ModelCache::UnitParts(const std::string& blueprintId) { return PartMapOf(blueprintId).parts; }
+
+const ModelCache::PartMap& ModelCache::PartMapOf(const std::string& blueprintId) {
+  const auto [at, fresh] = partMaps_.try_emplace(blueprintId);
+  if (!fresh) return at->second;
+  const std::string base = std::string(kUnitLibrary) + "/units/" + blueprintId + "/" + blueprintId + "_";
+  const auto json = textures_->ReadFile(base + "parts.json"), parts = textures_->ReadFile(base + "parts.png"), wear = textures_->ReadFile(base + "wear.png");
+  if (!json || !parts || !wear) return at->second;
+  JsonValue v;
+  std::string why;
+  int w = 0, h = 0, ww = 0, wh = 0;
+  std::vector<uint8_t> map, rgb;
+  if (!ReadJson(*json, &v, &why) || !ReadPng8(*parts, 1, &w, &h, &map, &why) || !ReadPng8(*wear, 3, &ww, &wh, &rgb, &why)) {
+    fprintf(stderr, "render: the part map of %s cannot be read: %s\n", blueprintId.c_str(), why.c_str());
+    return at->second;
+  }
+  for (const JsonValue& p : v["parts"].items) {
+    UnitPart part;
+    part.id = static_cast<int>(p["id"].NumberOr(0));
+    part.name = p["name"].StringOr("");
+    part.share = static_cast<float>(p["share"].NumberOr(0));
+    for (size_t i = 0; i < 3 && i < p["colour"].items.size(); ++i) part.color[i] = static_cast<float>(p["colour"].items[i].number);
+    if (part.id > 0 && part.id < UnitLookDraw::kParts && !part.name.empty()) at->second.parts.push_back(part);
+  }
+  gfx::TextureDesc d;
+  d.width = w, d.height = h;
+  d.format = gfx::Format::R8;
+  d.data = map.data(), d.dataSize = map.size();
+  at->second.map = device_->CreateTexture(d);
+  std::vector<uint8_t> rgba;  // (with its smaller sizes)
+  std::vector<uint8_t> level(static_cast<size_t>(ww) * static_cast<size_t>(wh) * 4, 255);
+  for (size_t i = 0; i < level.size() / 4; ++i)
+    for (size_t c = 0; c < 3; ++c) level[i * 4 + c] = rgb[i * 3 + c];
+  int lw = ww, lh = wh, levels = 0;
+  for (;; ++levels) {
+    rgba.insert(rgba.end(), level.begin(), level.end());
+    if (lw < 2 || lh < 2) break;
+    const int nw = lw / 2, nh = lh / 2;
+    std::vector<uint8_t> next(static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4);
+    for (int y = 0; y < nh; ++y)
+      for (int x = 0; x < nw; ++x)
+        for (int c = 0; c < 4; ++c) {
+          auto of = [&](int i, int j) { return static_cast<int>(level[(static_cast<size_t>(j) * static_cast<size_t>(lw) + static_cast<size_t>(i)) * 4 + static_cast<size_t>(c)]); };
+          next[(static_cast<size_t>(y) * static_cast<size_t>(nw) + static_cast<size_t>(x)) * 4 + static_cast<size_t>(c)] =
+              static_cast<uint8_t>((of(x * 2, y * 2) + of(x * 2 + 1, y * 2) + of(x * 2, y * 2 + 1) + of(x * 2 + 1, y * 2 + 1) + 2) / 4);
+        }
+    level.swap(next);
+    lw = nw, lh = nh;
+  }
+  gfx::TextureDesc e;
+  e.width = ww, e.height = wh;
+  e.mips = levels + 1;
+  e.format = gfx::Format::RGBA8;
+  e.data = rgba.data(), e.dataSize = rgba.size();
+  at->second.wear = device_->CreateTexture(e);
+  return at->second;
+}
+
+const std::vector<UnitMaterial>& ModelCache::UnitMaterials() {
+  if (unitMaterialsRead_) return unitMaterials_;
+  unitMaterialsRead_ = true;
+  std::string why;
+  JsonValue v;
+  const std::string ours = std::string(kUnitLibrary) + "/materials/";
+  if (const auto json = textures_->ReadFile(ours + "materials.json")) {
+    if (!ReadJson(*json, &v, &why)) fprintf(stderr, "render: the units' materials cannot be read: %s\n", why.c_str());
+    for (const auto& [name, m] : v.members)
+      if (textures_->Exists(ours + name + "_albedo.dds")) unitMaterials_.push_back({name, m["what"].StringOr(""), ours + name + "_", static_cast<float>(m["size"].NumberOr(1))});
+  }
+  return unitMaterials_;
+}
+
+bool ModelCache::ReloadLights(const std::string& blueprintId, const std::string* text, std::string* why) {
+  const Model* made = Unit(blueprintId);
+  const auto from = lightsFrom_.find(made);
+  if (!made->ok || from == lightsFrom_.end()) return *why = "that unit's model cannot have lights", false;
+  std::optional<std::string> own;
+  if (!text) {
+    own = vfs_->Exists(from->second.file) ? vfs_->ReadFile(from->second.file) : std::nullopt;
+    if (own) text = &*own;
+  }
+  Model* m = const_cast<Model*>(made);  // (this cache's own)
+  std::vector<ModelLight> before;
+  before.swap(m->lights);
+  std::vector<std::string> bones;
+  if (text && !ReadLights(m, *text, from->second.file, from->second.mesh, &bones)) {
+    m->lights.swap(before);
+    return *why = "its list of lights cannot be read (a comma or a bracket missing?); the lights are as they were", false;
+  }
+  from->second.bones = bones;
+  return true;
+}
+
+const std::vector<std::string>* ModelCache::LightBones(const Model* model) const {
+  const auto from = lightsFrom_.find(model);
+  return from == lightsFrom_.end() ? nullptr : &from->second.bones;
+}
+
+std::string ModelCache::LightsText(const std::string& blueprintId) {
+  const auto from = lightsFrom_.find(Unit(blueprintId));
+  if (from == lightsFrom_.end() || !vfs_->Exists(from->second.file)) return {};
+  return vfs_->ReadFile(from->second.file).value_or(std::string());
+}
+
+std::shared_ptr<const UnitSurface> ModelCache::Surface(const std::string& blueprintId) {
+  const Model* m = Unit(blueprintId);
+  if (m == surfaceOf_) return surface_;
+  surfaceOf_ = m, surface_ = nullptr;
+  const auto from = lightsFrom_.find(m);
+  if (!m->ok || from == lightsFrom_.end()) return nullptr;
+  const std::optional<std::string> given = textures_->ReadFile(from->second.finest);
+  if (!given) return nullptr;
+  std::string stood;
+  const std::string& file = from->second.ours ? *given : StandScm(*given, &stood);  // (as LoadScm)
+  if (file.size() < 48 || file.compare(0, 4, "MODL") != 0) return nullptr;
+  int32_t h[11];
+  std::memcpy(h, file.data() + 4, sizeof h);
+  const int64_t points = h[5], corners = h[7], bytes = h[0] == 6 ? 4 : 2;
+  if (points <= 0 || corners <= 0 || h[3] < 0 || h[6] < 0 || h[3] + points * 68 > static_cast<int64_t>(file.size()) || h[6] + corners * bytes > static_cast<int64_t>(file.size())) return nullptr;
+  std::vector<ModelBone> own;
+  ReadScmBones(file, &own);
+  std::vector<uint8_t> to(256, 0);
+  for (size_t i = 0; i < own.size() && i < 256; ++i)
+    for (size_t k = 0; k < m->bones.size() && k < 256; ++k)
+      if (m->bones[k].name == own[i].name) {
+        to[i] = static_cast<uint8_t>(k);
+        break;
+      }
+  const auto s = std::make_shared<UnitSurface>();
+  for (int64_t i = 0; i < points; ++i) {
+    ScmVertex v;
+    std::memcpy(&v, file.data() + h[3] + i * 68, sizeof v);
+    s->points.push_back({v.position[0], v.position[1], v.position[2]});
+    s->normals.push_back({v.normal[0], v.normal[1], v.normal[2]});
+    s->tangents.push_back({v.tangent[0], v.tangent[1], v.tangent[2]});
+    s->binormals.push_back({v.binormal[0], v.binormal[1], v.binormal[2]});
+    s->places.push_back({v.uv0[0], v.uv0[1], v.uv1[0], v.uv1[1]});
+    s->bones.push_back(to[v.bones[0]]);
+  }
+  for (int64_t i = 0; i < corners; ++i) {
+    uint32_t c = 0;
+    std::memcpy(&c, file.data() + h[6] + i * bytes, static_cast<size_t>(bytes));
+    s->corners.push_back(c < points ? c : 0);
+  }
+  return surface_ = s;
+}
+
 // Loads a model's levels from their file names. `merged`: the names come from the simulation's merged
 // blueprints (mods' changes are in them already; every texture has a name, there or not).
 void ModelCache::Build(Model* m, const std::string& what, const std::string& base, std::vector<LodSource> sources, bool original, bool merged,
@@ -1730,69 +2067,12 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
   }
   // a remastered unit's lamps: a list beside its meshes (docs/render-unit-lights.md); a wreck has none
   if (!original && stem.empty()) {
-    const std::string file = previewed ? preview + own + "_lights.bp" : "/mods/labvisuals/textures/" + base + "/" + base + "_lights.bp";
-    auto text = vfs_->Exists(file) ? vfs_->ReadFile(file) : std::nullopt;
-    BpValue list;
-    if (text && !ReadBlueprintFile(*text, &list)) fprintf(stderr, "render: %s: the list of lights cannot be read\n", file.c_str());
-    // [lightbones] (visuals, 2026-11-07: the Jericho's lamps on its new barrels) a lamp on a bone the remastered mesh has but
-    // the game's skeleton does not (a mount the remaster added): it rides the nearest of that bone's parents the skeleton
-    // has, where the lamp is; the mesh's own bones read once, when such a lamp is found
-    std::vector<ModelBone> ownBones;
-    bool ownRead = false;
-    for (const BpValue& entry : list.items) {
-      if (m->lights.size() >= 16) break;
-      auto three = [&](const char* name, Vec3 fallback) {
-        const BpValue& v = entry[name];
-        if (v.items.size() < 3) return fallback;
-        return Vec3{static_cast<float>(v.Item(0).NumberOr(0)), static_cast<float>(v.Item(1).NumberOr(0)), static_cast<float>(v.Item(2).NumberOr(0))};
-      };
-      ModelLight light;
-      const Vec3 at = three("Position", {0, 0, 0});  // in the mesh's own coordinates, at rest
-      light.place = at;
-      const std::string bone = Lower(entry["Bone"].StringOr(std::string()));
-      for (size_t b = 0; !bone.empty() && b < m->bones.size(); ++b)
-        if (Lower(m->bones[b].name) == bone) {
-          light.bone = static_cast<int>(b);
-          light.place = Rotate(Conjugate(m->bones[b].rotation), at - m->bones[b].position);
-          break;
-        }
-      if (!bone.empty() && light.bone < 0 && previewed && !sources.empty()) {  // ([lightbones])
-        if (!ownRead) {
-          ownRead = true;
-          if (std::optional<std::string> finest = textures_->ReadFile(sources[0].mesh)) ReadScmBones(*finest, &ownBones);
-        }
-        int own = -1;
-        for (size_t o = 0; o < ownBones.size(); ++o)
-          if (Lower(ownBones[o].name) == bone) {
-            own = static_cast<int>(o);
-            break;
-          }
-        for (int up = own >= 0 ? ownBones[own].parent : -1, guard = 0; up >= 0 && light.bone < 0 && guard < 256; up = ownBones[up].parent, ++guard) {
-          const std::string name = Lower(ownBones[up].name);
-          for (size_t b = 0; b < m->bones.size(); ++b)
-            if (Lower(m->bones[b].name) == name) {
-              light.bone = static_cast<int>(b);
-              light.place = Rotate(Conjugate(m->bones[b].rotation), at - m->bones[b].position);
-              break;
-            }
-        }
-      }
-      if (!bone.empty() && light.bone < 0) fprintf(stderr, "render: %s: no bone named %s (the light rides on the unit itself)\n", file.c_str(), bone.c_str());
-      light.color = three("Color", {1, 1, 1});
-      light.radius = static_cast<float>(entry["Radius"].NumberOr(1.5));
-      // ([unit lamps] lampScale: the viewer's --lamp-scale, to try a unit's lamps' strengths before they are written; 1)
-      light.strength = static_cast<float>(entry["Strength"].NumberOr(1)) * lampScale;
-      light.blink = static_cast<float>(entry["Blink"].NumberOr(0));
-      // a beam: Direction is the lamp's facing in the mesh's coordinates at rest, and turns with the bone
-      const Vec3 facing = three("Direction", {0, 0, 0});
-      light.cone = static_cast<float>(entry["Cone"].NumberOr(0));
-      if (Length(facing) < 0.01f || light.cone >= 179) light.cone = 0;
-      light.direction = light.bone >= 0 ? Rotate(Conjugate(m->bones[static_cast<size_t>(light.bone)].rotation), facing) : facing;
-      light.glow = static_cast<float>(entry["Glow"].NumberOr(0.15));
-      light.hull = Lower(entry["Kind"].StringOr(std::string())) == "hull";
-      light.head = Lower(entry["Kind"].StringOr(std::string())) == "head";  // [headcolour]
-      m->lights.push_back(light);
-    }
+    LightsFrom& from = lightsFrom_[m] = {};
+    from.file = previewed ? preview + own + "_lights.bp" : "/mods/labvisuals/textures/" + base + "/" + base + "_lights.bp";
+    if (previewed && !sources.empty()) from.mesh = sources[0].mesh;
+    if (!sources.empty()) from.finest = sources[0].mesh;
+    from.ours = previewed;
+    if (auto text = vfs_->Exists(from.file) ? vfs_->ReadFile(from.file) : std::nullopt) ReadLights(m, *text, from.file, from.mesh, &from.bones);
   }
   // a remastered unit's treads (its folder's <file>_treads.bp, Treads { Scrolling = true, Height = true }): whether they
   // scroll on the strips at the foot of its texture as the original's do, on every level (they share the texture), and
@@ -2072,6 +2352,7 @@ void ModelCache::Build(Model* m, const std::string& what, const std::string& bas
     lod.plainMaterial = lod.labPbr && !lod.specular;
     if (lod.plainMaterial) lod.specular = textures_->Black();
     if (unit && m->lods.empty() && !lod.plainMaterial) m->paintMaterial = specularFile;
+    if (!propLooks_.by.empty()) propLooks_.Of(what).Shader(lod.propLook), propLooks_.Of(what).AlsoShader(lod.propAlso);  // [proplooks]
     m->lods.push_back(std::move(lod));
   }
   // a model that sways does so at every level (or it would stand still from afar and jump when

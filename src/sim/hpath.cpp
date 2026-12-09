@@ -16,6 +16,7 @@
 #include "core/log.h"
 #include "core/trace.h"
 #include "core/speculate.h"
+#include "core/sim_heap.h"
 #include "core/workers.h"
 #include "sim/navigation.h"
 #include "sim/units.h"
@@ -573,15 +574,19 @@ bool HPathTables::PrepareSearches(int margin, bool all, WorkerPool* pool, int co
     const uint32_t d = m.dirtiedAt[L][i];
     return cool > 0 && d != 0 && prepBeat_ - (d - 1) < static_cast<uint32_t>(cool);
   };
+  // At most `most` 8-clusters a beat with the sweep: the first search of a footprint finds its whole map stale. (Eight M28
+  // on SETONS_R, an hour: five beats of 57 to 109 ms for it, about 16,000 clusters each; the searches' own boxes above
+  // are made in full.)
+  static const size_t most = getenv("MOHO64_PATH_AHEAD_MOST") ? static_cast<size_t>(std::max(1, std::atoi(getenv("MOHO64_PATH_AHEAD_MOST")))) : 1024;
   if (all)
     for (ClusterMap* m : searched) {
-      for (int cz = 0; cz < m->hc[2]; ++cz)
-        for (int cx = 0; cx < m->wc[2]; ++cx) {
+      for (int cz = 0; cz < m->hc[2] && pick_[1].size() < most; ++cz)
+        for (int cx = 0; cx < m->wc[2] && pick_[1].size() < most; ++cx) {
           const size_t i = static_cast<size_t>(cz) * m->wc[2] + cx;
           if (m->stale[2][i] && !cooling(*m, 2, i)) PickAhead(*m, 2, cx, cz);
         }
-      for (int cz = 0; cz < m->hc[1]; ++cz)
-        for (int cx = 0; cx < m->wc[1]; ++cx) {
+      for (int cz = 0; cz < m->hc[1] && pick_[1].size() < most; ++cz)
+        for (int cx = 0; cx < m->wc[1] && pick_[1].size() < most; ++cx) {
           const size_t i = static_cast<size_t>(cz) * m->wc[1] + cx;
           if (m->stale[1][i] && !cooling(*m, 1, i)) PickAhead(*m, 1, cx, cz);
         }
@@ -988,7 +993,8 @@ bool HPathTables::CanTraverse(const Search& s, const PathCell& n) const {
     // was due, and a lazy category cache it fills holds the value it computes; the search's unit, footprint and flags
     // are the call's own. (The original asks again each time and gets the same answer. A dry play's ask that throws
     // PathAheadStop keeps nothing.)
-    static thread_local CellIndex memo;
+    static thread_local simheap::Kept<CellIndex> memoKept;
+    CellIndex& memo = memoKept.Get();
     static thread_local uint64_t memoCall = ~0ull;
     if (memoCall != tl_workOnceCall) {
       memo.clear();
@@ -1599,8 +1605,7 @@ bool HPathTables::SearchNow(PathTraveler* t, int budget) {
   Search s;
   Begin(s, t);
   int r = WorkOnce(s, &budget);
-  if (r == 2) return false;
-  Finish(s, r == 1);
+  Finish(s, r == 1);  // (WorkImmediate 0x765e55: FinishQuery(r == 1), out of work units too: the best node's path)
   return r == 1;
 }
 

@@ -82,7 +82,7 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
          [--screenshot file.png] [--lua <file> [--lua-again]] [--list-bindings] [--log out.log] [--quiet]
          [--session-out <file>] [--session <file>] [--seed N] [--game-lua <file>] [--no-world]
          [--replay-out <prefix>]
-         [--no-sound] [--fullscreen] [--backdrop | --no-backdrop]
+         [--no-sound] [--sound-book <Takumi's sounds.json>] [--fullscreen] [--backdrop | --no-backdrop]
          [--day-weather | --day <hour>] [--day-length <seconds>] [--weather <kind>] [--no-weather]
          [--maps <folder>] [--remasters <folder>] [--own <folder>] [--shader-cache <folder>]
          [--retest <list.md>]
@@ -1225,6 +1225,11 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   Tests `tests/campaign.lua` (launch to the first objectives, then the
   operation's end as the simulation hands it: noted in the profile, the next briefing waiting) and
   `tests/briefing.lua` (the operation briefing's own Launch button).
+- Day, night and weather in the campaign (Chris, 2026-12-07; ours, a deviation from the original): a panel on the
+  briefing with a switch (off: the map's own light) and the skirmish lobby's lists, kept in the profile
+  (`ui/data/lua/campaignsky.lua`). The choices go into every campaign session's options
+  (`hook/lua/SinglePlayerLaunch.lua`), so a restart, a replay and a saved game keep them. On by default; the tutorial
+  gets them too. `tests/campaign_sky.lua`.
   Built with the renderer
   (request 27): the playable part drawn (outside it black in the original's look, dimmed in the modern
   one; the minimap shows the part), the cinematics' switches UI_NisRenderIcons, ren_SelectBoxes,
@@ -1609,15 +1614,15 @@ moho64ui --init <the game's init .lua> [--mods uids.txt] [--prefs <our preferenc
   gets exactly one frame before the game, so its scripts run in every test
   (`ui/tests/loading.lua`: WorldIsLoading from the launch call, SetupUI and StartGameUI in the front
   end's state the frame after, the pointer hidden by FAF's StartLoadingDialog).
-- 507 of the 531 engine functions are built (counted 2026-11-11 in a running game by the lab's
+- 508 of the 531 engine functions are built (counted 2026-11-11 in a running game by the lab's
   `suite/bindings_count.sh`, a job of the suite: a function that was built and is a stub again is red; it was 494 on
-  2026-10-16). The other 24 are logged stubs: `AITarget`, `AddBlinkyBox`, `CMauiMesh:SetMesh` / `SetOrientation`,
+  2026-10-16). The other 23 are logged stubs: `AITarget`, `AddBlinkyBox`, `CMauiMesh:SetMesh` / `SetOrientation`,
   the path debugger's two, `CPrefetchSet:Reset` / `Update`, `PrefetchSession`, four `CUIWorldMesh:GetInterpolated*`,
   `CUIWorldView:GetScreenPos`, `CreateUnitAtMouse`, `EngineStartFrontEndUI`, `EngineStartSplashScreens`,
-  `GetResourceSharing`, `InternalSaveGame`, `LaunchGPGNet`, `PointVector`, `RenderOverlayIntel`,
+  `GetResourceSharing`, `LaunchGPGNet`, `PointVector`, `RenderOverlayIntel`,
   `RenderOverlayMilitary`, `UserUnit:GetFootPrintSize`. Of these FAF's own interface scripts call only the prefetch
-  functions (a hint to load ahead: nothing is lost), the splash screen's and `InternalSaveGame` (saved games: not
-  built; Chris, 2026-11-09: by the replay route, after the factions); the lab's `suite/stub_report.py` lists the
+  functions (a hint to load ahead: nothing is lost), and the splash screen's. `InternalSaveGame` is built since
+  2026-12-07 (`docs/ui-saveload.md`; on for players; MOHO64UI_SAVES=0 switches it off); the lab's `suite/stub_report.py` lists the
   callers. (`--list-bindings` counts them; run it with `--session` so that the in-game ones and those the script
   core adds with a game's blueprints are registered.)
 

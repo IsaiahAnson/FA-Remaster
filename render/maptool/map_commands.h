@@ -1,0 +1,465 @@
+// The map tool's commands: the one list that everything goes through - a program or a language model over the channel
+// (map_channel.h), the window's keys, and later the panels. A command is a name and values in, a JSON object out.
+//
+// A command may take several frames (a map opening, pictures being made): commands are done one after another, in the order
+// they came, and each answers when it is done. Nothing here takes a path: maps, units and pictures are named.
+#pragma once
+#include <deque>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../camera.h"
+#include "../json.h"
+#include "../layer_looks.h"
+#include "../planet_light.h"
+#include "../world_picture.h"
+#include "core/vfs.h"
+#include "map_lights.h"
+#include "map_own.h"
+#include "map_play.h"
+#include "map_paint.h"
+#include "../prop_looks.h"
+#include "../unit_look.h"
+#include "map_props.h"
+#include "rock_maker.h"
+#include "map_units.h"
+#include "unit_paint.h"
+#include "map_sculpt.h"
+#include "map_textures.h"
+#include "sim/map_check.h"
+
+namespace maptool {
+
+using Answer = std::function<void(bool ok, const std::string& json)>;  // json: the result's object, or the error as a JSON string
+
+// One of a command's values.
+struct Value {
+  const char* name;
+  const char* type;  // number, text, yesno, views (a list of cameras), colour (three numbers), points (a list of pairs), names (a name or a list of names)
+  bool needed;
+  double low, high;  // a number's
+  const char* what;
+};
+// [outside] A command that another part of the tool adds (the interface's sounds): listed and its values checked as the others'.
+// run: at once, on the window's thread; `json` the result's object, or false and `why`. It is in no undo of the map's.
+struct OutsideCommand {
+  const char* name;
+  const char* what;
+  std::vector<Value> values;
+  std::function<bool(const render::JsonValue& values, std::string* json, std::string* why)> run;
+};
+
+std::string Quoted(const std::string& text);  // as a JSON string
+
+class MapCommands {
+ public:
+  // `work`: the tool's own folder; pictures are written to its "shots". Without a `vfs` it is good for List alone.
+  MapCommands(render::WorldPicture* picture, moho::Vfs* vfs, const std::string& work);
+
+  // The list as JSON (each command's name, what it does, its values): what `help` answers, and --commands prints.
+  std::string List() const;
+  // [outside] Adds commands; one whose name is taken is left out. --commands adds them too, with no game files and no work folder:
+  // adding must open and read nothing.
+  void Add(std::vector<OutsideCommand> commands);
+
+  // Puts a command in the queue. Its values are checked first: a wrong one is answered at once. `by`: who asks for it, "window"
+  // (a key, a panel) or "channel" (another program).
+  void Run(const std::string& name, const render::JsonValue& values, Answer answer, const char* by = "window");
+  // Once a frame, after the window's picture: goes on with the command at work and begins the next ones.
+  void Step(double tick);
+  bool Busy() const { return !queue_.empty(); }
+  bool Quit() const { return quit_; }
+
+  // The window's camera (the mouse and the keys change it too); held on the map by Settle.
+  render::Camera camera;
+  void Settle();
+  std::string texconv;  // [rocks] Microsoft's texconv.exe, for the textures of what is saved ("": the one beside the program, if any)
+  float lift = 0;  // [unitpaint] how far above the ground the place it looks at is, world units
+  float windowShape = 16.0f / 9.0f;  // the window's width by its height, for a unit put in its frame
+  // The map shown; empty while there is none.
+  std::string MapName() const { return there_ ? ground_.map : std::string(); }
+  // The graphics device was lost (WorldPicture::DeviceLost): made again, with the map as it was shown.
+  bool Recover(std::string* why);
+
+  // What the panels show, without asking by a command (all of it as of the last Step).
+  int UndoSteps() const { return static_cast<int>(undo_.size()); }
+  int RedoSteps() const { return static_cast<int>(redo_.size()); }
+  bool Unsaved() const { return ground_.unsaved; }
+  // The last command that changed something (also the light, what is shown, another map); number: how many did so far.
+  struct Last {
+    std::string command, by;
+    unsigned number = 0;
+  };
+  const Last& LastChange() const { return last_; }
+  const render::LayerLooks& LayerValues() const { return ground_.layers; }  // ("" as a material or blend: the map's own)
+  const render::PlanetLight& Planet() const { return ground_.planet; }
+  // [texedit] The ground layers at a place of the map, the one seen most first: how much of it is seen (the wide tint over all left out),
+  // and its texture's own colour there (the first below 0: not known), for layer_edit's pick.
+  struct LayerThere {
+    int layer;
+    float share;
+    float color[3];
+  };
+  std::vector<LayerThere> LayersAt(float x, float z);
+  const render::PropLooks& PropColours() const { return ground_.propLooks; }  // [proplooks]
+  const std::string& ShownAs() const { return ground_.shown; }              // ours, map, game
+  struct Light {
+    bool own = true;                // the map's own light: the rest is what was last asked for
+    float hour = 12, strength = 0.5f;
+    int weather = 1;                // of WorldPicture::WeatherKinds
+    bool afterRain = false;
+  };
+  // [unitpage] Every unit there is (what unit_list lists; read once, when first asked for); and the one unit_show shows ("": none).
+  const std::vector<UnitKind>& UnitsThere();
+  // [unitlook] What is tried on a unit (its id in lower case).
+  render::UnitLook UnitLookOf(const std::string& unit) const {
+    const auto at = unitLooks_.find(unit);
+    return at == unitLooks_.end() ? render::UnitLook() : at->second;
+  }
+  const std::string& UnitShown() const { return unitShown_; }
+  // [unitlights] Under a pixel of a picture of the window's camera: where that is on a unit that stands there (`position`, `bone`, `turn` and `tilt`
+  // are what lights_add takes; a light there faces away from the surface); and the number of a light drawn there (0: none).
+  struct HullPoint {
+    std::string unit, bone;
+    render::Vec3 position, at;  // in the list's terms; in the world
+    float turn = 0, tilt = 0;
+    render::Vec3 on, out;  // [unitpaint] on the model at rest, model units: the place, and outward there
+    int number = -1;       // the bone's, of Model::bones
+  };
+  bool HullAt(float px, float py, float width, float height, HullPoint* hit) const { return there_ && HullUnder(camera.PixelRay(px, py, width, height), "", hit); }
+  int LightAt(float px, float py, float width, float height, std::string* unit) const { return there_ ? LightUnder(camera, px, py, width, height, unit) : 0; }
+  // [unitpaint] The unit paint_open opened ("": none); a unit's paint (never null; every change puts a new one in its place: keep the pointer);
+  // whether it is shown, and has changes paint_save has not kept.
+  const std::string& PaintOpen() const { return paintOpen_; }
+  std::shared_ptr<const UnitPaint> PaintOf(const std::string& unit) const {
+    static const std::shared_ptr<const UnitPaint> none = std::make_shared<UnitPaint>();
+    const auto at = paints_.find(unit);
+    return at == paints_.end() ? none : at->second;
+  }
+  bool PaintShown() const { return !paintHidden_; }
+  bool PaintUnsaved(const std::string& unit) const {
+    const auto at = paintSaved_.find(unit);
+    return at == paintSaved_.end() ? !PaintOf(unit)->layers.empty() : !(*at->second == *PaintOf(unit));
+  }
+  // Under a pixel of a picture of the window's camera: the open unit's surface, its place on its texture (0..1), and the stroke there
+  // (`more`: that many world units round a stroke count as it; 0: none).
+  struct PaintSpot {
+    std::string unit, bone;
+    render::Vec3 at, on;  // in the world; on the model
+    float u = 0, v = 0;
+    uint32_t stroke = 0;
+  };
+  bool PaintAt(float px, float py, float width, float height, float more, PaintSpot* spot) { return there_ && !paintOpen_.empty() && PaintSpotOn(camera.PixelRay(px, py, width, height), more, spot); }
+  // Outlines in the world, lines to draw: of a stroke there is, and of one paint_add would make (`values`: paint_add's; `pixels`: of the
+  // window's view). Nothing is painted.
+  std::vector<std::vector<render::Vec3>> PaintLinesOf(uint32_t id) const;
+  std::vector<std::vector<render::Vec3>> PaintPreview(const render::JsonValue& values, const std::vector<std::pair<float, float>>& pixels, float width, float height) const;
+  // The open unit's texture as it is worn now, to draw as a picture (none: not there yet); `what`: PaintSheet::Color, Relief or Material.
+  render::gfx::Texture PaintedSheet(PaintSheet::Ink what = PaintSheet::Color) const {
+    const auto at = skins_.find(paintOpen_);
+    return at == skins_.end() ? render::gfx::Texture() : at->second->Worn(what);
+  }
+  // How a unit's bones are turned (unit_pose), by bone in lower case.
+  BoneTurns PoseOf(const std::string& unit) const {
+    const auto at = unitPoses_.find(unit);
+    return at == unitPoses_.end() ? BoneTurns() : at->second;
+  }
+  // [props] What can be placed on the map shown (what prop_list lists); all that we placed; the number of the one of ours under a pixel of a
+  // picture of the window's camera (0: none); its box's corners (bit 0 of a corner's number: its far x, bit 1: y, bit 2: z); and where the land
+  // is under that pixel, outside the map too.
+  const std::vector<PropKind>& PropsThere();
+  const render::OverlayProps& Props() const { return *ground_.props; }
+  uint32_t PropAt(float px, float py, float width, float height) const;
+  bool PropBox(uint32_t number, render::Vec3 corners[8]) const;
+  bool LandAt(float px, float py, float width, float height, render::Vec3* at) const;
+  // [effectspage] What weapon_list and effect_list list: a unit's weapons (but the ones it dies with), and the effects that can be played alone.
+  struct WeaponKind {
+    std::string label, name, shoots, at;  // shoots: its shot's id, or beam; at: land, water, air, underwater, shots (what it can hit, commas between)
+    float reach = 0, nearest = 0, turn = 0;  // turn: degrees to the unit's right where its middle points (a ship's rear turret 180)
+    bool order = false;                   // fired by an order (overcharge, a nuke)
+    bool nuke = false, lobs = false;      // lobs: up a high arc, or it can hardly look up (too near, its barrel cannot rise that far)
+    bool grabs = false;                   // (a tractor arm: it takes a unit)
+    bool plays = true;                    // (one that shoots down shots has nothing to fire at; helpers of the scripts fire nothing)
+  };
+  std::vector<WeaponKind> WeaponsOf(const std::string& unit);
+  struct EffectKind {
+    std::string name, kind;  // kind: group (the game's name for effects that go together), emitter, shot, entity (a nuke's and its like)
+    bool ours = false;
+  };
+  const std::vector<EffectKind>& EffectsThere();
+  // [ownmap] What stands on the map shown: of a map of our own all of it (Own), of another its points, locked. Never null while a map is shown.
+  // Every change puts a new one in its place: keep the pointer, not what it points to.
+  std::shared_ptr<const Stage> OnStage() const { return ground_.stage; }
+  bool Own() const { return ground_.own != nullptr; }
+  std::vector<std::string> OwnMaps() const;  // their names
+  // The standing unit under a pixel of a picture of the window's camera (0: none); its box's corners as PropBox's.
+  uint32_t StandAt(float px, float py, float width, float height) { return there_ ? StandUnder(camera.PixelRay(px, py, width, height)) : 0; }
+  bool StandBox(uint32_t number, render::Vec3 corners[8]);
+  // The engine's check of the map as it is now (sim/map_check.h), made on a thread: asked for every frame while it is shown, it follows
+  // the changes. Null until the first one of this map is done.
+  struct Checked {
+    moho::MapCheck found;
+    std::vector<std::pair<uint32_t, uint32_t>> badLinks;  // no way between the two points, by their numbers
+    unsigned number = 0;                                  // (another check: another number)
+  };
+  std::shared_ptr<const Checked> CheckNow();
+  // [deathtest] What plays (On: whether anything does), and what is tried on it (by part; of Player::Key: a death's the unit's id).
+  const Player& Play() const { return player_; }
+  EffectTries TriesOf(const std::string& unit) const {
+    const auto at = effectTries_.find(unit);
+    return at == effectTries_.end() ? EffectTries() : at->second;
+  }
+  // The tick to draw: `tick`, or while something plays that play's, which goes on by `seconds`.
+  double TickFor(float seconds, double tick);
+  Light LightNow() const { return {ownLight_, hour_, strength_, weather_, afterRain_}; }
+
+ private:
+  struct Change;
+  struct Job {
+    std::string name;
+    render::JsonValue values;
+    Answer answer;
+    std::string by;
+  };
+  struct Shot {
+    render::Camera camera;
+    std::string file;
+  };
+  // True: the command at the queue's front is done (and answered).
+  bool Begin(double tick);
+  bool GoOn(double tick);
+  void Done(const std::string& json);
+  void Failed(const std::string& why);
+  bool HaveMap() const { return there_; }
+  bool CameraFrom(const render::JsonValue& v, float shape, render::Camera* c, std::string* why) const;
+  bool FrameUnit(const render::JsonValue& v, float shape, render::Camera* c, std::string* why) const;
+  bool NextShot(double tick);
+  void WholeMap();
+  std::string View(const render::Camera& c) const;
+  std::string Info() const;
+  std::string Looks() const;
+  std::string Layers() const;
+  std::string OverlayFile(const char* name = "materials.json") const;  // of the open map, in the tool's "overlays"
+  // The changes saved for ground_'s map; its sculpture is made anew (`keep`: what is protected).
+  bool ReadOverlay(const std::string& keep, std::string* why);
+  // The ground as ground_ says: at once, or (`*again`) by opening the map again, where another material, the
+  // game's own ground or other decals are asked for. False: that failed.
+  bool ShowGround(bool* again);
+  render::LayerLooks Shown() const { return ground_.shown == "ours" ? ground_.layers : render::LayerLooks(); }
+  bool OpenMap(const std::string& path);
+  // The heights as ground_ says, and the protected ground's colour: on the map shown now (`fresh`: just opened, with the file's).
+  void ShowHeights(bool fresh);
+  bool ShowPatch(const Sculpture::Patch& patch);
+  void ShowPaint(const render::PaintRect& samples);
+  // A stroke's path: its points, or the ground under its pixels.
+  // `beyond`: the land outside the map counts too.
+  bool PathFrom(const render::JsonValue& v, std::vector<std::pair<float, float>>* points, std::string* why, bool beyond = false) const;
+  // False: `again` is asked for, and the last change was no such stroke of the one who asks now.
+  bool MayReplace(const render::JsonValue& v, std::string* why) const;
+  std::string Protection() const;
+  // Where a line of sight meets the ground (`far`: how far along it); false: nowhere, or (not `beyond`) outside the map.
+  bool Under(const render::Ray& ray, bool beyond, render::Vec3* at, float* far = nullptr) const;
+  bool DoProps(const std::string& name, const render::JsonValue& v);  // (true: it was one of the prop commands, and is done)
+  void ChangeProps(Change change);
+  bool LayUnit(const render::JsonValue& v, std::string* why, std::string* json);  // [unitlook] (unit_layer_set, unit_look_get)
+  bool DressUnit(const render::JsonValue& v, std::string* why, std::string* json);  // [unitmaterials] (unit_material_set)
+  bool SaveUnitLook(const render::JsonValue& v, std::string* why, std::string* json);  // (unit_look_save)
+  bool UnitOf(const render::JsonValue& v, std::string* unit, std::string* why);
+  void ChangeUnitLook(const std::string& unit, const render::UnitLook& look, bool again);
+  std::string UnitLookJson(const std::string& unit);
+  void ShowUnitLook(const std::string& unit, const render::UnitLook& look);
+  bool ColourProps(const render::JsonValue& v, std::string* why);  // [proplooks] (prop_color)
+  // [texedit] layer_edit's values into a layer's; layer_colors; material_save and material_remove. MaterialFolder: one's own materials.
+  TextureColours textures_;
+  bool EditTexture(const render::JsonValue& v, render::LayerLook* l, std::string* why);
+  bool LayerColours(const render::JsonValue& v, std::string* why, std::string* json);
+  bool KeepMaterial(const render::JsonValue& v, std::string* why, std::string* json);
+  bool IsMaterial(const std::string& name);
+  std::string MaterialFolder() const { return work_ + "/materials"; }
+  void ShowProps();
+  // [rocks] (map_rocks.cpp) The rock being made (null: none) stands as one more prop that is in no list; a player's own props.
+  struct RockTry;
+  std::shared_ptr<RockTry> rock_;
+  std::shared_ptr<const RockSurface> rockSurface_, rockGround_;  // (the last materials read: its stone, what lies at its foot)
+  std::shared_ptr<const RockValues> rockFrom_;      // its values before the drafts of the slider that moves now
+  bool DoRocks(const std::string& name, const render::JsonValue& v);  // (true: it was one of them, and is done)
+  bool MakeTried(const RockValues& values, bool draft, std::string* why);
+  void AddTried(render::OverlayProps* props);
+  void CloseRock(bool back);  // (`back`: the view as it was before)
+  void UndoRock(const std::shared_ptr<const RockValues>& values);
+  std::string RockJson() const;  // (without its last bracket)
+  bool RockSurfaceOf(const std::string& material, std::shared_ptr<const RockSurface>* kept, std::string* why);
+  bool IsRockMaterial(const std::string& name);
+  bool SaveRock(const std::string& name, const RockValues& values, std::string* why);
+  void RocksSaved(const std::vector<std::string>& names);
+  std::string PropFolder() const { return work_ + "/props"; }
+  static std::string OwnPropPath(const std::string& name);
+  std::vector<std::string> OwnProps() const;  // (their names)
+  void ServeProp(const std::string& name);
+  bool CopyOwnProps(const std::string& folder, std::string* why) const;
+  void FetchOwnProps(const std::string& folder);
+  std::string Prop(const render::OverlayProp& p) const;
+  bool ShowUnit(const render::JsonValue& v, std::string* why, std::string* json);  // [unitpage] (unit_show)
+  void UnitShownNoMore(bool back);  // (`back`: the units and the view as they were before)
+  // [unitlights] lights_reload, lights_show, lights_get (true: it was one of them, and is done); a unit's lights as they are, as the answer;
+  // the lights on trial of every unit that stands there put on again (a map just opened has the units' own).
+  bool DoLights(const std::string& name, const render::JsonValue& v);
+  std::string Lights(size_t figure) const;  // (its number in World::figures)
+  bool TrialText(const std::string& unit, std::string* text, std::string* why) const;
+  bool ShowLights(const std::string& unit, const std::string& text, std::string* why);  // ("": the unit's own file)
+  bool ChangeLights(const std::string& unit, const std::string& text, bool again, std::string* why);
+  bool EditLight(const render::JsonValue& v, const std::string& unit, LightEntry* light, std::string* why) const;
+  bool PoseUnit(const render::JsonValue& v, const std::string& unit, std::string* why, std::string* json);  // (unit_pose)
+  void PoseFigures();
+  const Hull* HullOf(size_t figure) const;  // (null: its mesh cannot be read)
+  bool HullUnder(const render::Ray& ray, const std::string& unit, HullPoint* hit) const;
+  int LightUnder(const render::Camera& c, float px, float py, float width, float height, std::string* unit) const;
+  // What of a light falls on the unit itself (a part of lights_get's answer), and what is wrong with its place.
+  std::string OnItself(size_t figure, size_t light, std::vector<std::string>* warnings) const;
+  void TryLightsAgain();
+  // [deathtest] death_play and the play_ commands (*over false: it is done once the play is wound to its moment).
+  bool DoPlay(const std::string& name, const render::JsonValue& v, bool* over);
+  bool StartWeapon(const render::JsonValue& v, std::string* why);  // [effectspage]
+  bool StartEffect(const render::JsonValue& v, std::string* why);
+  std::string PlayFile() const;
+  // [ownmap] map_new, map_set and the point_ and stand_ commands (true: it was one of them, and is done).
+  bool DoStage(const std::string& name, const render::JsonValue& v);
+  bool DoAreas(const std::string& name, const render::JsonValue& v);  // [areas]
+  bool MakeMap(const render::JsonValue& v, std::string* why);  // (map_new: written, not opened)
+  bool ReadOwn(const std::string& name, std::string* why);     // into ground_
+  bool SaveOwn(std::string* why);
+  void ServeOwn();  // the open map's file, for all that reads one
+  std::string OwnFolder() const { return work_ + "/maps"; }
+  std::string StandJson(const Stage::Unit& u) const;
+  bool Places(const render::JsonValue& v, std::vector<Spot>* places, std::string* why) const;  // points, pixels, or x and z; and their twins
+  void ChangeStage(const std::string& command, Stage stage, uint32_t of = 0, bool again = false);
+  void ShowStage();
+  void MarkPoints(bool show);  // the points and links drawn, for a picture
+  const UnitSeat& SeatOf(const std::string& unit);
+  void Seat(const Stage& s, const std::string& unit, float* x, float* z);  // onto the game's grid, or onto a resource
+  uint32_t StandUnder(const render::Ray& ray);
+  // [unitpaint] the paint_ commands (*over false: GoOn answers).
+  bool DoPaint(const std::string& name, const render::JsonValue& v, bool* over);
+  bool PaintPath(const render::Camera& from, const std::vector<std::pair<float, float>>& pixels, float width, float height, const std::string& unit, const std::string& kind, std::vector<PaintPoint>* path, std::string* why) const;
+  bool NewStroke(const render::JsonValue& v, const std::string& unit, UnitStroke* stroke, std::string* why) const;  // (its points left out)
+  bool PaintSpotOn(const render::Ray& ray, float more, PaintSpot* spot);
+  std::vector<std::vector<render::Vec3>> PaintLines(const std::string& unit, const UnitStroke& stroke) const;
+  std::string PaintJson(const std::string& unit);
+  std::string PaintFile(const std::string& unit, const char* what) const;
+  bool ReadPaint(const std::string& unit, std::string* why);
+  bool SavePaint(const std::string& unit, std::string* why, std::string* json);
+  void ChangePaint(const std::string& unit, UnitPaint paint, bool again);
+  void DrawPaint(render::gfx::Device& device);
+  std::map<std::string, std::shared_ptr<const UnitPaint>> paints_, paintSaved_;
+  std::map<std::string, std::unique_ptr<UnitSkin>> skins_;  // of those that stand there
+  std::string paintOpen_;
+  bool paintHidden_ = false;
+  int paintWait_ = 0;  // frames waited for its textures
+  std::map<std::string, UnitSeat> seats_;
+  bool TakeCheck();   // (false: none is being made, and none is needed)
+  std::string checkMap_;
+  std::shared_ptr<const moho::ScmapFile> served_;  // the file ground_.path gives now
+  unsigned changed_ = 1, checkOf_ = 0;  // counts what the check depends on; which count the last check is of
+  std::vector<std::pair<uint32_t, uint32_t>> checkLinks_;
+  std::future<moho::MapCheck> checking_;
+  std::shared_ptr<const Checked> check_;
+  std::vector<EffectKind> effectKinds_;
+  std::string playedLast_;
+  void StopPlay();
+  std::string PlayJson(bool parts) const;
+  bool ChangeEffects(const std::string& unit, const EffectTries& tries, bool again, std::string* why);
+  void ApplyLooks();
+
+  render::WorldPicture* picture_;
+  moho::Vfs* vfs_;
+  std::string work_;
+  std::vector<UnitKind> unitKinds_;
+  std::string unitShown_;      // [unitpage] and, while one is shown, the units that stood there before, and the view
+  bool unitBeside_ = false;
+  struct Before;
+  std::shared_ptr<Before> beforeUnit_;
+  std::map<std::string, std::string> lightTrials_;  // [unitlights] the lists tried in place of units' own
+  std::map<std::string, BoneTurns> unitPoses_;
+  Player player_;  // [deathtest]
+  std::map<std::string, EffectTries> effectTries_;  // (by unit, until the tool closes or play_save)
+  mutable std::string hullOf_;  // (the last one made: its unit and pose)
+  mutable std::shared_ptr<const Hull> hull_;
+  std::deque<Job> queue_;
+  std::vector<OutsideCommand> outside_;  // [outside]
+  const OutsideCommand* Outside(const std::string& name) const;
+  bool begun_ = false, quit_ = false;
+  std::vector<std::string> maps_;  // every .scmap there is, virtual paths
+  std::vector<Shot> shots_;        // of the view_shot at work
+  size_t shot_ = 0;
+  bool there_ = false;              // a map is shown
+  struct Ground {
+    std::string map, path;          // its name, its virtual path
+    render::LayerLooks layers;      // the map's layers as the tool has them
+    std::string shown = "ours";     // ours: the map with the changes; map: without them; game: the game's own ground
+    std::string decals;             // which of the map's own decals (World::Options::mapDecals; empty: as listed for the map)
+    render::PlanetLight planet;     // under our day's light
+    render::PropLooks propLooks;    // the props' changed colours
+    bool unsaved = false;
+    std::shared_ptr<Sculpture> sculpture;  // its heights' changes
+    std::shared_ptr<render::GroundPaint> paint;  // what is painted over its layers
+    std::shared_ptr<render::OverlayProps> props;  // what we placed on it
+    std::shared_ptr<const moho::ScmapFile> own;    // [ownmap] a map of our own: its file as it was opened, its props in `props`
+    std::shared_ptr<const Stage> stage;
+  };
+  // What undo takes back: a stroke (of heights, paint or props), the layers' values, or the planet's.
+  struct Change {
+    std::string command;
+    render::LayerLooks before, after;
+    Sculpture::Patch patch;
+    render::PlanetLight planetBefore, planetAfter;
+    PaintPatch paint;
+    PropPatch props = {};
+    render::PropLooks looksBefore = {}, looksAfter = {};
+    std::string unit = {};  // [unitlook]
+    render::UnitLook unitBefore = {}, unitAfter = {};
+    EffectTries effectsBefore = {}, effectsAfter = {};  // [deathtest] (unit_effects)
+    std::string lightsBefore = {}, lightsAfter = {};  // [unitlights] (unit_lights; "": its own file's)
+    std::shared_ptr<const Stage> stageBefore = {}, stageAfter = {};  // [ownmap]
+    std::shared_ptr<const moho::ScmapFile> ownBefore = {}, ownAfter = {};  // (map_set's water)
+    std::shared_ptr<const UnitPaint> unitPaintBefore = {}, unitPaintAfter = {};  // [unitpaint]
+    std::shared_ptr<const RockValues> rockBefore = {}, rockAfter = {};  // [rocks]
+    uint32_t stageOf = 0;                                            // (the unit or point it moved)
+    std::string by = {};
+    size_t Bytes() const { return patch.Bytes() + paint.Bytes() + props.Bytes() + (stageAfter ? stageAfter->Bytes() : 0) + (unitPaintAfter ? unitPaintAfter->Bytes() : 0); }
+  };
+  void Remember(Change change);
+  std::deque<Change> undo_, redo_;
+  // The last stroke, while nothing else was changed since: what `again` takes back.
+  struct LastStroke {
+    bool there = false, changed = false;  // changed: undo_'s last is it (a stroke that did nothing is not in undo_)
+    std::string by, command;              // sculpt, paint, prop_scatter, prop_erase
+    float height = 0;                     // what flatten went to
+  } stroke_;
+  Last last_;
+  std::map<std::string, render::UnitLook> unitLooks_;  // [unitlook] (by unit, until the tool closes; never saved)
+  std::vector<PropKind> propKinds_;                   // of the map propsOf_
+  std::string propsOf_;
+  bool propsOurs_ = false;                            // the map shown has our props
+  bool paintOurs_ = false;                            // the map shown has our paint
+  bool heightsOurs_ = false, showProtected_ = false;  // the map shown has our heights; the protected ground is red
+  Ground ground_, before_;          // as it is or is being opened; as it was, for when that fails
+  int settle_ = 0;                  // frames still to draw before a map just opened counts as shown (its light settles)
+  bool again_ = false;              // the map being opened is the one shown: the view and the units stay
+  std::vector<std::string> materials_;
+  int shotWidth_ = 0, shotHeight_ = 0;
+  bool shotPoints_ = false;         // [ownmap]
+  double shotSeconds_ = 0;
+  bool afterRain_ = false;
+  std::string shotMap_;             // the map the shots are of
+  bool ownLight_ = true;
+  float hour_ = 12, strength_ = 0.5f;
+  int weather_ = 1;
+  bool atmosphere_ = true, softShadows_ = true, rayTracing_ = true, weatherEffects_ = true, groundDetail_ = true;
+};
+
+}  // namespace maptool

@@ -1,0 +1,116 @@
+# The map tool (moho64map)
+
+A program of its own that opens a Supreme Commander: Forged Alliance map, shows it live in a window, and does what it is told: by mouse and
+keys, by a script, or by a language model over MCP. The game does not run, and the game's files are only read.
+
+Build: `py render/build.py --map-tool` makes `build-render/moho64map.exe` (`dxcompiler.dll` must lie beside it).
+
+## Starting it
+
+    moho64map.exe --work <a folder of its own> [--fa <the game's folder>] [--map X1CA_001]
+
+| Option | What |
+|---|---|
+| `--work` | the tool's folder: pictures (`shots`), compiled shaders, `session.json` |
+| `--fa`, `--init` | the game's folder, or an init file that names what is mounted |
+| `--maps`, `--remasters` | more folders with maps; with remastered ground and models (each may be given several times) |
+| `--preview` | `<id>=<folder>`: a unit's model on trial (the folder with `<id>_lod0.scm`), taken before the remasters' own; may be given several times |
+| `--unit-library` | a folder with metals for units (`materials`) and the units' part and wear maps (`units/<ID>`) |
+| `--terrain-overlay` | ground materials on trial: a folder with a remap.json, taken before the remasters' own |
+| `--texconv` | Microsoft's texconv.exe (found by itself when it lies beside the program), which packs the textures of rock_save; without it they are saved unpacked, four to eight times as large |
+| `--map`, `--size`, `--behind` | a map to open; the window's size (1600x900); a window that does not come to the front |
+| `--commands`, `--version` | print the list of commands; the build |
+
+The first start compiles some 300 shaders (half a minute); later ones take a few seconds.
+The program has no console: what it prints goes where its starter sends it, else into `<work>/log.txt`. One program a work folder: a second start
+shows the first one's window and ends (3). While nothing happens it draws 30 pictures a second in front, 10 behind another window, none when put away.
+
+Window: drag with the right button to turn and tilt, with the middle button (or WASD / arrows) to move, wheel to zoom to the pointer, Q / E to
+turn, Home for the whole map.
+
+## For a language model (MCP)
+
+`map_mcp.py` is an MCP server over stdin and stdout (Python's own library only). Its entry in a client's list of servers:
+
+    {"mcpServers": {"map-tool": {"command": "py", "args": ["-I", "<...>/map_mcp.py", "<...>/moho64map.exe", "--work", "<folder>"]}}}
+
+Changing the ground: `layer_set` (tint, brightness, contrast, saturation, repeat, relief, roughness, another of our materials), `overlay_save`
+keeps it in `<work>/overlays/<map>/materials.json`, and `overlay_show` switches between ours, the map without the changes and the game's own
+ground.
+
+Editing a ground texture: `layer_colors` lists its main colours (`ground_at` gives the texture's own colour under a pixel). `layer_edit` gives one of them another colour (`pick`, `reach`, `to`, `strength`,
+`brightness`: the grass, not the stones in it), turns all of them (`hue`), or lays a second material of ours into it (`mix`, `share`, `where`: patches, hollows, tops). The texture's file stays as it is:
+the copy is made on the card when a value changes, and no frame costs more. `material_save` keeps a layer with all its changes as a material of your own, a small recipe in `<work>/materials`;
+`material_list` shows it under `mine`, `layer_set` takes it on any map, and the map's overlay carries the whole recipe itself.
+
+Shaping the ground: `sculpt` is one stroke of a brush along a path (raise, lower, smooth, flatten, noise, ridges, restore), given in world
+units or as pixels of the last picture. With `again` a stroke takes the place of your last one, as one step of undo. `undo` and `redo` go through
+strokes, paint and layer changes alike. `protect_set` says which ground no height brush touches and shows it in red. The changes are differences kept in `<work>/overlays/<map>/heights.bin`; the map's file is never written.
+
+Painting the ground: `paint` lays one of the map's layers along a path: `radius`, `hardness`, `share`, a torn edge (`ragged`), only on steep ground
+(`steep_only`), or the map's own paint again (`restore`). The grass follows. Kept in `<work>/overlays/<map>/paint.bin`, with nothing of the map's own masks.
+
+Placing props: `prop_list` names what there is (the game's, ours, the map's own), `prop_scatter` sets many along a path on the map or the land outside it,
+`prop_place` one. `prop_at`, `prop_change` and `prop_remove` are for a single one, `prop_erase` for all under a stroke (`which` all: the map's own too, which are
+then not drawn). Units walk through placed props and nobody reclaims them, so trees and rocks stay off walked ground unless `keep` says otherwise. Kept in
+`<work>/overlays/<map>/props.bin`.
+
+Rocks of your own: `rock_open` stands one on the ground (boulder, slab, spire, cliff, outcrop, group, pebbles, scree, columns or crystal), `rock_set` changes it while you look (seed, width, height, roughness, cracks, flat, material, moss, snow, soil with the ground's material at its foot, glow; `draft` while a slider moves, the
+last one without it), `rock_save` keeps it in `<work>/props/<name>/` with four levels of detail, `rock_more` makes a set of the same sort. `prop_list` has them (from yours), and all `prop_` commands take them. A map that uses one gets a
+copy of its files when it is saved: `env/takumi_props/<name>/` in a map of our own, `takumi_props/<name>/` in an overlay. Only our own materials: nothing of the game's files is in a rock. Units walk through them, as through every rock of the game.
+
+Colouring props and plants: `prop_color` gives all trees, bushes, rocks or the ground's own grass and flowers, or single kinds, another colour (`color`, `strength`, `brightness`); of a plant
+only what is green changes, unless `part` is all. `also` and `also_share`: some of them, one here and one there, in a second colour (null: in their own). Kept in `materials.json`.
+
+A map of your own: `map_new` makes one (256 to 2048 cells, six kinds of ground, water or none, 1 to 16 players) and opens it. On it all ground may be shaped, and sculpted land is real: the game walks on it.
+`point_add`, `point_set`, `point_remove` and `point_link` are for start places, mass, hydrocarbon and the AI's markers with their paths; `stand_add`, `stand_set`, `stand_remove` and `stand_at` for units and
+buildings of any faction, civilian ones too, whole or as wrecks, of a player, neutral or hostile. `mirror` sets the twins for the other players. `point_fill` puts more mass on the map by itself, alike for all players, or the AI markers with their paths; `map_set` changes the water's height. `area_set` and `spot_set` make named
+areas and spots for a mission's script (`area_list`, `area_remove`, `spot_remove`). `map_check` looks it over as the game sees it, and `view_shot`
+with `points` draws the points and paths. `overlay_save` writes it to `<work>/maps/<name>` as a map the game plays; the game's own props placed on it really stand there. Other maps' points can be looked at, not changed.
+
+A planet's own weather, each from 0 to 1 and free to mix: `planet_set` with `ash`, `crystal_dust`, `aurora`, `mist`, `steam`, `dry_lightning`, `smoke`.
+Its water colour (`water`) and what a game's changing weather draws from (`climate`: temperate, cold, dry) go with it.
+`view_shot` with `seconds` takes its picture at that moment of the water and weather: pictures 0.04 apart make a film.
+
+The light: `light_set` shows an hour and a weather of our day, `planet_set` fits that day to the map's planet (the sun's, sky's, night's and
+clouds' colours, brightness, how high the sun climbs). Kept in `materials.json` too.
+
+One unit to look at: `unit_list` names them, `unit_show` stands one alone on level ground with the view on it (`beside`: the game's own model too) and gives its
+true size; without a unit it puts everything back.
+
+Painting on a unit: `paint_open` opens one, `paint_add` puts on a panel line (a real groove), a row of bolts, a vent or a row of them, a brush stroke or a filled shape with sharp corners (colour, the army's colour, roughness, metal; a fill also sunk or raised), over the
+texture's seams and, with `mirror`, on the other side too. All of it lies in layers over the old paint (`paint_layer`, `paint_set`, `paint_remove`, undo); `paint_show` is before and after.
+Strokes are kept as points on the model, so they stay in place when the unit's textures are laid out afresh (paint_open and paint_save then make the pictures anew). The unit's files are only read. `paint_save` writes to `<work>/units/<ID>/`:
+- `<ID>_paint.json`: layers and strokes (bone, place, normal of each point in model units, the model at rest; sizes in world units; mirror).
+- `<ID>_paint_color.png`: the colour as on the screen; alpha how much of it.
+- `<ID>_paint_relief.png`: slope as a normal map has it, red along the texture's u, green along its v (128 none); blue the height (128 none, 127 steps are a hundredth of the unit's size); alpha how much of the old relief goes.
+- `<ID>_paint_material.png`: red roughness, green metal, alpha how much of those two; blue the army's colour (128 as it was, 255 all, 0 none).
+
+Trying things on it: `unit_layer_set` lays dirt, dust, snow, wet, rust or scorch over any unit or structure (`strength`, `size`, `where`: up, recesses, edges, ground, all; `color`),
+`unit_look_get` says what it wears. Nothing of it is written anywhere; undo takes it back.
+`unit_material_set` gives the whole unit or one `part` (unit_look_get lists them) a metal of `material_list` with `for` unit, a `color`, more or less shine (`roughness`), `metal`, `relief`,
+worn edges (`wear`) and grime (`dirt`). The army's colour keeps its colour, lamps stay. A unit without a part map takes it as a whole. `unit_look_save` writes it as a recipe, `<work>/looks/<ID>.json`.
+
+A unit's lights: `unit_show` or `unit_place` a unit, `light_set` hour 23, then `lights_get` gives each light's turn, tilt and opening in degrees, its reach and where it lands,
+and `lights_show` draws them (dot, arrow, cone, ring on the ground), all or one alone. `lights_reload` reads the unit's `<id>_lights.bp`
+(docs/render-unit-lights.md) again; with `trial` it takes `<work>/lights/<id>_lights.bp` instead, for any unit, and the unit's own file stays as it is.
+Changing them, on any unit: `lights_add` puts one where a pixel of the last picture shows the hull, facing outward; `lights_set` moves, turns and colours one (`along` a barrel's bone: straight with it);
+`lights_mirror`, `lights_remove`, `lights_copy` from another unit; undo takes each back. `lights_get` warns of a lamp inside the hull, in the air, shining on its own unit or never reaching the ground.
+`unit_pose` turns the turrets and barrels, and the lights go along. `lights_save` writes the list as a trial.
+
+`weapon_list` and `weapon_play` let the unit shown fire one of its weapons by its own script, at the ground or at a unit standing there (an aircraft, a submarine for what hits only those); `effect_list` and
+`effect_play` play one effect, shot or explosion alone. The play_ commands below steer and change all of them alike; beams and trails are parts too.
+`death_play` lets the unit shown die where it stands, by its own script, without a game: alive for a second, then the explosion, the pieces and the wreck (an aircraft comes down at the spot, a ship sinks,
+a commander goes up with its own great blast). `play_set` holds it, slows it, and winds it to any moment, back too; `view_shot` shows that moment. `play_get` lists the parts with their names,
+`play_part` switches one off, shows it alone, or changes its size, time, strength or colour; undo takes it back. `play_save` writes what was tried to `<work>/effects/<id>_death.json`. The files of the effects and the map stay as they are.
+
+It starts the program when the first command comes, and pictures come back as pictures. One command from a shell:
+
+    py -I map_mcp.py moho64map.exe --work <folder> --call view_shot "{\"pitch\": 40}"
+
+## How it is made
+
+Everything goes through one table of commands (`map_commands.cpp`): `help` lists them with their values, and a wrong value is answered with what
+would be right. The channel (`map_channel.cpp`) listens on 127.0.0.1 only, at a port the system picks, and wants the key that each start writes
+into `session.json`. There are no scripts and no paths among the commands: maps, units and pictures are named. Another part of the tool adds its
+own by `MapCommands::Add` (the Sound page's).

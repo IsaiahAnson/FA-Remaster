@@ -33,6 +33,10 @@
 #include "debris.h"
 #include "motion.h"
 #include "movement_dust.h"
+#include "planet_air.h"
+#include "planet_light.h"
+#include "ground_lift.h"
+#include "ground_props.h"
 #include "ambient_occlusion.h"
 #include "shafts.h"
 #include "tracks.h"
@@ -135,6 +139,10 @@ class World {
   // decals, props and looping effects, the sky and every setting. The host then gives the new game's frames from its start.
   // Between frames (not between a Begin and its Render). Nothing without a map.
   void RestartGame();
+  // [deathtest] (the map tool) What a play of effects left is taken away and the clock set back to 0: the emitters, explosions,
+  // pieces, wrecks and marks on the ground. The map itself, its props and its heights stay as they are. Between frames.
+  void ForgetPlay();
+  float tryShot = 1;  // [effectspage] (the map tool's player) the shots' models, times their size
   // How the blueprints look as the simulation has them (a running game hands this over once it has
   // started): models and strategic icons then take their names from it instead of from .bp files.
   void SetLooks(const std::vector<BlueprintLook>& looks);
@@ -167,6 +175,16 @@ class World {
   // [hulls] A ship (its place at the water's level itself, not a hover unit above it) sits a little down in the sea, as deep as
   // a hull of its beam draws (RideWaves' own comment); `rode`: the bob it rode, `sunk`: how far it was sunk (null: not told).
   bool RideWaves(const Model* model, Vec3* position, Quat* orientation, Ocean::Bob* rode = nullptr, float* sunk = nullptr) const;
+  // [rideseen] (the cost map of 2026-12-04: the waves summed under every floating unit of a full late game were about
+  // 5 ms of a frame, most of them under ships no view shows) Only what floats in or near one of the last frame's views
+  // rides the waves: within its own size and kRideMargin of a view's bounds, so that a hull at the picture's edge, its
+  // shadow and its mirror image stay as they were. The first frame, and after a camera's jump the frame of the jump, go
+  // by the frame before's views (a ship that comes into the picture by a jump rides from the next frame on).
+  // rideUnseen: every floating unit rides, as before (the viewer's --ride-unseen).
+  bool rideUnseen = false;
+  static constexpr float kRideMargin = 40.0f;
+  bool RideSeen(Vec3 position, float size) const;
+  std::vector<View> rideViews_;  // the last frame's views (world_picture.cpp, beside the particles' frameViews)
   // [hulls] A ship RideWaves sank into the lifted sea, listed for where the waves meet its hull (Ocean::AddHull: the water's
   // white wash round it and the hull under the surface hidden; hull_wash.h): `id` the same from frame to frame (its speed is
   // worked out from where it was), its model, its place and turn in the game (not the drawn ones), the bob it rode.
@@ -250,6 +268,32 @@ class World {
   // How the simulation changed the ground's heights (SimFrames::TakeGroundChanges): drawn so at once.
   // Within a frame (the ground's height texture is written).
   void ChangeGround(const std::vector<FrameGroundChange>& changes);
+  // [sculpt] (the map tool's) The map's height samples x0..x1, z0..z1 (both ends in it, inside the map), row by row; the map's own
+  // props and the figures there go up and down with the ground. At any time: the card gets them at the next frame's beginning.
+  void SetHeights(int x0, int z0, int x1, int z1, const std::vector<uint16_t>& heights);
+  // [paint] (the map tool) The ground's layers with this paint over the map's own masks, changed within `samples` of it.
+  void SetPaint(const GroundPaint& paint, const PaintRect& samples);
+  // [props] Our own props on the map and outside it, and which of the map's own are not drawn (ground_props.h): what changed since the
+  // last call is changed. Those outside wait until the land there is read (a map without any has none of them).
+  void SetOverlayProps(const OverlayProps& props);
+  // [rocks] A prop whose files are others now (the map tool): its model made again, and those of it that stand.
+  void RenewProp(const std::string& blueprint);
+  PropLooks propLooksGiven;  // [texedit] (what SetPropLooks was given last)
+  void SetPropLooks(const PropLooks& looks);  // [proplooks] (prop_looks.h)
+  // The land's height at a place, under the water too: the map's, or that of the land outside it (off both: the map's edge).
+  float LandHeight(float x, float z) const;
+  // Our prop nearest along a line of sight, 0: none (`far`: how far along it the ground is); and its box's eight corners.
+  uint32_t OverlayPropAt(const Ray& ray, float far) const;
+  bool OverlayPropBox(uint32_t number, Vec3 corners[8]) const;
+  const Mat4* OverlayPropPlace(uint32_t number) const;  // [ownmap] (its model's own scale in it)
+  // The map's own props that are drawn (its render-only ones and those outside it too) in a rectangle: what each is and where.
+  struct MapPropPlace {
+    const std::string* blueprint;
+    float x, z;
+  };
+  std::vector<MapPropPlace> MapPropsIn(float x0, float z0, float x1, float z1) const;
+  // Is there land at a place: the map's, or the land outside it?
+  bool LandThere(float x, float z) const;
   // The hits, impacts and health changes the simulation had since the last call (SimFrames::TakeCombat: render
   // REQUESTS 36), for the looks that answer them (marks on units, ripples, blast waves). A host gives them every
   // frame it takes them, before AddFrame, even when there are none (they also say whether the simulation keeps
@@ -350,6 +394,10 @@ class World {
   // original shows nothing for radar stealth): the player's own and allied units hidden from radar (their stealth on, or in an
   // allied stealth field) drawn as ever, in a faint shimmering veil, so the player sees which are. Players' options.
   bool cloakLook = true, stealthLook = true;
+  // [violetveil] (Chris, 2026-12-06, shown the original's Cybran stealth effect, violet energy threads on the commanders, under our
+  // cyan veil: "Yes, violet") a Cybran unit's stealth veil is that violet crackle, on every Cybran unit hidden from radar. false:
+  // the pale cyan veil on all, as before (viewer --veil-cyan).
+  bool violetVeil = true;
   struct StealthField {  // [stealthlook] (a radar stealth field of the player's side, this frame)
     float x, z, radius;
   };
@@ -384,6 +432,59 @@ class World {
     float sizeX = 1, sizeZ = 1;
   };
   std::vector<UserDecal> userDecals;
+  // [maptool] Units standing on the map with no game, for their size beside the ground (the map tool): a photo shows them,
+  // as it does not what the interface places. Empty in a game.
+  struct Figure {
+    std::string unit;  // its blueprint id
+    Vec3 position;
+    float heading = 0;  // radians about the upright axis
+    Vec3 color{0.13f, 0.38f, 0.88f};
+    bool original = false;  // the game's own model, where there is a remastered one
+    bool hidden = false;    // [deathtest] (one like it is played in its place)
+    std::vector<FrameBone> pose;  // [unitlights] every bone of its model, or none: at rest
+    bool wreck = false;           // [ownmap]
+  };
+  // [ownmap] What stands on a map of our own from its start (the map tool), and lines and pictures on the ground that a photo shows too.
+  std::vector<Figure> standing;
+  bool standingHidden = false;
+  std::function<void(gfx::Device& device)> beforePasses;  // [unitpaint] (the map tool's) called in each frame before its passes; none in a game
+  std::vector<Line> photoLines;
+  std::vector<UserDecal> photoDecals;
+  int StandingAt(const Ray& ray, float far);  // the first along the ray, by its box, nearer than `far` (-1: none)
+  bool StandingBox(size_t which, Vec3 corners[8]);
+  // [unitlights] A figure's lights, as it is posed, in the world: what the map tool draws over them and answers with.
+  struct FigureLight {
+    Vec3 at, along;          // `along`: of length 1; 0: it shines to all sides
+    float cone = 0;          // its whole opening, degrees (0: to all sides)
+    float reach = 0;         // world units, as it is lit
+    float over = 0;          // how high it is over the ground or the water under it
+    float lands = -1;        // along its middle, where that meets the ground; -1: not within 400 units
+    float nearEdge = -1, farEdge = -1;  // the same for its lowest and its highest edge
+    Vec3 place, facing;                 // at rest, in the list's own terms (Position and Direction, a direction of length 1)
+    float turn = 0, tilt = 0;           // at rest, degrees, seen from the unit: 0 straight ahead, + to its right; 0 level, + up
+  };
+  std::vector<FigureLight> FigureLights(const Figure& f);
+  struct LightMarks {
+    bool show = false;
+    std::string unit;    // only this kind's ("": every figure's)
+    int light = -1;      // only this one of its lights, by its place in the list (-1: all)
+    bool alone = false;  // and the others dark
+  } lightMarks;
+  // [lift] Our changes of the map, read as it opens from the folder "overlay" beside its .scmap (heights.bin, materials.json, paint.bin) or,
+  // where `overlayFrom` names one, from that folder on the disk. The simulation knows nothing of them: ground_lift.h. A host
+  // gives every frame and every list of effect events of the simulation's through Raise before anything else reads it
+  // (AddPropEvents, ChangeGround and AddCombat do it themselves).
+  bool mapOverlay = true;
+  std::string overlayFrom;
+  std::string OwnProp(const std::string& blueprint) const;
+  std::string ownPropsBeside;  // [rocks] (the open map's folder, where its overlay was read from it; "": not)
+  GroundLift lift;
+  void Raise(Frame* frame);
+  void Raise(std::vector<FrameEffectEvent>* events) const;
+  bool planetWeather = true;  // [planetair] its ash, crystal dust and aurora (a player's switch; false: none of them)
+  PlanetLight planet;  // [planet] the light of the planet the map is on, under our sky (planet_light.h)
+  std::string mapDecalsWanted;  // (the map tool's: Options::mapDecals for a map opened by BeginMap; set before it opens)
+  std::vector<Figure> figures;
   // Meshes the interface's script places in the world (placed.h): rally points, cursor marks,
   // the mark where an order lands.
   std::vector<PlacedMesh> placed;
@@ -1278,6 +1379,7 @@ class World {
   bool FramesGenerated() const { return framegenNow_; }  // this frame has a picture made before it
   Sky skyDraw;  // the computed sky behind everything
   Precipitation falling;  // rain and snow
+  PlanetAir planetAir;    // [planetair] ash, crystal dust
   GroundCover grass;      // ground cover near the camera (groundCover)
   Wildlife wildlifeDraw;  // birds and fireflies (wildlife)
   SightShade sight;       // what the army the picture is for does not see, darkened (sight.Set)
@@ -1374,10 +1476,52 @@ class World {
   // [restart] (RestartGame) the map's heights and props as Open left them, the number of the last of the map's own decals
   // then (Decals::LastAdded) and how many deposits' marks there were; the heights put back, drawn so by the next Begin
   std::vector<uint16_t> heightsAtOpen_;
+  std::vector<uint16_t> heightsFile_;  // [lift] (the map file's own, which its stored normals are of; empty: as heightsAtOpen_)
+  const std::vector<uint16_t>* FileHeights() const {
+    const std::vector<uint16_t>& h = heightsFile_.empty() ? heightsAtOpen_ : heightsFile_;
+    return h.size() == map.heights.size() ? &h : nullptr;
+  }
+  void OpenOverlay(const std::string& mapPath);
+  void LevelUnder(uint32_t id, const Model* model, Vec3 position, const Quat& orientation);
+  std::unordered_map<uint32_t, Vec3> levelled_;  // (the buildings whose ground is level, by entity id: where each stood)
+  struct Stance {
+    bool known = false, leans = false;
+    float half = 1;
+  };
+  std::vector<Stance> stances_;  // (by the frames' blueprint number)
   std::vector<PlacedProp> propsAtOpen_;
   uint32_t decalsAtOpen_ = 0;
   size_t depositsAtOpen_ = 0;
   bool heightsRestored_ = false;
+  struct HeightRect {
+    int x0, z0, x1, z1;
+  };
+  std::vector<HeightRect> heightsSet_;  // [sculpt] (SetHeights: not on the card yet)
+  // [props] What SetOverlayProps was given; each of ours that stands (its slot in props_, or outside the map in surroundProps_; the
+  // slots let go of); the map's own that are not drawn, by their numbers in props_ and surroundProps_; the places of the map's own
+  // (made the first time one is taken away); the squares of the land outside ours stand in (numbers of surroundCells_).
+  struct OverlayStanding {
+    OverlayProp prop;
+    const Model* model;
+    bool outside;
+    uint32_t slot;
+  };
+  OverlayProps overlayProps_;
+  std::unordered_map<uint32_t, OverlayStanding> overlayStanding_;
+  std::vector<uint32_t> overlaySlots_[2];
+  std::unordered_set<uint32_t> propsHidden_, surroundHidden_;
+  std::unordered_multimap<uint64_t, uint32_t> propsByPlace_;
+  std::unordered_map<uint64_t, uint32_t> overlayCellOf_;
+  bool overlayOutsideWaits_ = false;
+  std::vector<std::string> surroundKinds_;  // (the blueprints of the scenery outside; each piece's, by its place in surroundProps_)
+  std::vector<uint32_t> surroundKind_;
+  bool OutsideReady() const { return mapSurround && surround.Usable() && surroundSceneryTried_; }
+  void PlaceOverlayProps();
+  void HideMapProps();
+  Mat4 OverlayPropWorld(const OverlayProp& prop, const Model& model) const;
+  void SurroundChanged(uint32_t slot);
+  PaintedMasks painted_;                // [paint] (SetPaint's; paintSet_: what of it is not on the card yet)
+  PaintRect paintSet_;
   std::unordered_map<uint32_t, PlacedProp> madeProps_;  // made during the game (wreckage), by entity id
   // [debrispile] the made props drawn as their piles (PlacedProp::pile), by entity id: their units' kinds; whether the piles
   // are drawn this frame (the debris on, the modern look: else their models); each told to the debris or drawn (ListPiles)
@@ -1485,6 +1629,7 @@ class World {
   std::vector<uint32_t> rockShotsStopped_, rockShotsBefore_;
   void MakeRocks();
   static void Sphere(const Model* model, const Mat4& world, Vec3* centre, float* radius);
+  static bool MeetsBox(const Ray& ray, const Model& model, const Mat4& world, float* far);  // [ownmap] (nearer than *far: then that is where)
   bool UnderWater(Vec3 centre, float radius) const;
   // the last hits on each unit's personal shield (at most eight, the newest last): where, on the model at
   // rest (world units), and when
@@ -1496,6 +1641,8 @@ class World {
   std::unordered_map<uint32_t, double> warpSince_;  // [warpin] (each unit warping in: the clock when its phase mesh was first seen on it)
   std::vector<Vec4> shellHits_;  // (one unit's for its shell, made anew for each)
   const Model* PropModel(const std::string& blueprint, const std::string& mesh);
+  const Model* FigureModel(const Figure& f);  // [ownmap]
+  Mat4 FigurePlace(const Figure& f, const Model& model);
   void ApplyPropEvent(const FramePropEvent& event);
   std::vector<const StrategicIcons::Kind*> iconKinds_;  // by FrameUnit::blueprint; null: not looked up yet
   // The models of the frame's blueprints by their number in Frame::blueprints, looked up by name once
@@ -1506,6 +1653,12 @@ class World {
     bool known = false;
   };
   std::vector<KnownModel> unitModels_, shotModels_, entityModels_;
+  // [meshnames] What the name of a mesh a script set on a unit says (FrameUnit::mesh, a place in the frame's
+  // blueprints), read once a name instead of twice a unit each frame (a copy of the name in lower case each time: FAF
+  // sets a mesh on most units): 1 read, 2 a shield's ("shield" in it), 4 a cloak's (it ends "_cloak"). Emptied with
+  // the models above.
+  std::vector<uint8_t> meshNames_;
+  uint8_t MeshName(const Frame& frame, uint32_t mesh);
   // (the ground cover's lists, kept from frame to frame: what stands on the ground - x, z, radius each - and how far each
   // is from what the camera looks at)
   std::vector<float> coverDiscs_, coverNearest_;
@@ -1544,6 +1697,8 @@ class World {
   float weatherTime_ = -1;  // when wet and snowLying were last moved on
   float tracksCovering_ = 0;  // this frame: how much of the trodden snow new snowfall covers again
   float lampsOn_ = 0;       // 0 by day .. 1 when it is dark
+  int lampAlone_ = -1;      // [unitlights] (a figure's: only this one of its lights is lit, and does not blink)
+  void DrawFigureLights(const Figure& f);
   // where each unit was at the frame before and how fast it went (for the wakes): by entity id
   struct Moving {
     Vec3 place;
@@ -1647,6 +1802,8 @@ class World {
   int pauseMark_ = -2;  // the game's pause picture among the symbols (-2: not asked for yet)
   int debugLampsTold_ = 0;
   float groundMiddle_ = 0;  // halfway between the map's lowest and highest ground
+  float planetMist_ = 0, planetSteam_ = 0;  // [planetair] this frame's, drawn where they lie (PlanetAir::DrawVapour)
+  Climate ClimateNow() const;  // the host's; where that is temperate, the map's planet's, or an autumn map's
   float mistFloor_ = 0, mistDepth_ = 3;  // where the mist lies: its floor's height, and over what height it thins to 1/e
   double clock_ = 0;
   // the temporal upscaler (temporalUpscale): this frame's, whether the frame before had it, its shaders
@@ -1791,8 +1948,11 @@ class World {
     // the third to surroundSceneryFrom; each lot's group with the model renderer)
     std::vector<uint32_t> props[3];
     uint32_t group[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
+    bool changed[3] = {true, true, true};  // [props] (its group is filled anew)
   };
   static constexpr float kSurroundCell = 64;
+  static size_t SurroundLot(uint32_t slot) { return (slot * 2654435761u >> 13) % 3; }  // (scattered, the same every time)
+  void ListSurroundProp(uint32_t slot, std::unordered_map<uint64_t, uint32_t>* cellOf);  // (into its square, by its place)
   std::vector<PlacedProp> surroundProps_;
   std::vector<SurroundCell> surroundCells_;
   bool surroundSceneryTried_ = false;
@@ -1853,6 +2013,7 @@ class World {
     uint32_t tick = 0;
     std::vector<BlueprintLook> looks;
     std::vector<uint16_t> heights;
+    GroundLift::Kept lift;  // [lift]
     struct Prop {
       FramePropEvent event;   // (what the simulation last said of it; one made in the game: as its making, at its own beat)
       bool glowKnown = true;  // ([fogglow] a wreck's)

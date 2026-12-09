@@ -88,6 +88,21 @@ class NetGameLink {
   virtual void TestSwitch(const std::string& what, uint32_t beat, const std::string& arg) = 0;
 };
 
+// The units' views the beats' thread took right after a beat (the host's GameSession: UnitViews with the focus army's
+// recon, on that thread, ~1.9 ms a beat of the frames' thread at 3,000 units late in replay 42, measured 2026-12-04), for
+// that beat's sync. `fresh` is true only while the host gives that beat's sync (GameSession::FinishBeat: the simulation
+// has not changed since, and the next beat has not begun); RefreshUserUnits takes them then, once, and swaps each view
+// with the interface's old one of the same unit, so the engine's next fill reuses those views' strings and lists. Any
+// other sync (a beat run here, a jump of the timeline, the first beat, the setup's sync, a second sync given at once)
+// asks the simulation itself, as before.
+struct ReadyUnitViews {
+  std::vector<UnitView> views;
+  const Sim* sim = nullptr;  // the simulation they were taken from
+  uint32_t tick = 0;         // its tick then (after the beat)
+  int reconArmy = 0;         // each view's `recon` is for this army (1-based; 0: none, an observer's)
+  bool fresh = false;
+};
+
 class UserState {
  public:
   struct Config {
@@ -119,6 +134,12 @@ class UserState {
     std::string userDir;
     std::function<bool(lua_State* L, const std::string& file, std::string* why)> launchReplay;
     std::function<std::string()> currentReplay;
+    // Saved games (GameSession::AskSave, AskLoad). Unset: this program saves and loads none.
+    std::function<bool(const std::string& file, std::string sync, std::string state, std::function<void(bool, const std::string&)> done,
+                       std::string* why)>
+        saveGame;
+    std::function<bool(lua_State* L, const std::string& file, std::string* code, std::string* why)> loadSavedGame;
+    std::function<std::string()> saveBlocked;  // why the running game cannot be saved (empty: it can)
     // The replay proof as it stands (the host's GameSession::ReplayProofNow: the game's fingerprint written beside its
     // replay, or a replay compared with it), pushed as moho64ui_ReplayProof("state")'s table (replay_timeline.cpp).
     // Unset: that function returns nil.
@@ -166,15 +187,16 @@ class UserState {
     Sim* liveSim = nullptr;
     // Waits until no beat runs on the beats' thread (the host's; unset: they never do).
     std::function<void()> waitForBeat;
+    // The units' views taken on the beats' thread for the beat whose sync is being given (the host's; nullptr: none;
+    // ReadyUnitViews above).
+    ReadyUnitViews* readyViews = nullptr;
     // The ground's height at a place of the map from the host's copy taken after each beat (asked
     // every frame: it does not wait for a beat); unset: none.
     std::function<float(float x, float z)> groundHeight;
+    std::function<float(float x, float z)> surfaceHeight;  // (the same, or the water's surface where that is higher: the cameras')
     // Whether a beat runs on its own thread now (the host's; unset: never). What asks the
     // simulation every frame for something that can be a beat old answers from before it then.
     std::function<bool()> beatRunning;
-    // The units' views of the beat just through, taken once by the host (GameSession::BeatViews), when they are `sim`'s
-    // at its tick now; nullptr (or unset): RefreshUserUnits takes them itself.
-    std::function<const std::vector<UnitView>*(const Sim& sim)> beatViews;
     // How many beats' syncs are still to come before the one an order written now goes with (the host's
     // GameSession::SyncsOwed; unset: none).
     std::function<int()> syncsOwed;
@@ -319,8 +341,7 @@ class UserState {
   // `heads` 1 or 2 (a frame made already stays: GetNumRootFrames does not change within a state).
   void SetSecondHead(int heads, int width, int height);
   // A session's state made on the loading thread (main.cpp: with the simulation, before the load is through) gets
-  // the session's links when it is handed over: `links`' waitForBeat, groundHeight, beatRunning, beatViews, gameTime,
-  // commandSource, ownArmy, world, pace and timeline, and its head size (the window may have been resized meanwhile).
+  // the session's links when it is handed over: `links`' waitForBeat, readyViews, groundHeight, beatRunning, gameTime,  // commandSource, ownArmy, world, pace and timeline, and its head size (the window may have been resized meanwhile).
   // Until then it has only the simulation itself (liveSim, for its bindings), which it may look at on that thread.
   void LinkSession(const Config& links);
   // Scripts compiled ahead (ours, only about time): each named file is made into its chunk now, as the engine's
@@ -464,6 +485,10 @@ int TakeSessionRequest();
 // The host starts the running game over between two frames, as RestartSession() asks (the replay timeline's jump
 // back: replay_timeline.h).
 void RequestSessionRestart();
+// The host leaves the running game for the saved game chosen (TakeSessionRequest gives 4: GameSession::AskLoad).
+void RequestSessionSaved();
+// A loaded game's interface gets back what its scripts kept (special_files.cpp; ui/data/lua/savedgame.lua Restore).
+void RestoreSavedInterface(lua_State* L, const std::string& state);
 // The host leaves the running game for its replay between two frames (TakeSessionRequest gives 3; the score
 // screen's "watch this moment": GameSession::AskWatchMoment keeps which replay and where).
 void RequestSessionWatch();
@@ -705,11 +730,12 @@ struct LookSettings {
   bool wrecksOnceSeen = false;
   // Allies' Pause Marks (ours, Chris 2026-11-13: "I don't think I should be able to see what allies pause", then, told
   // that the original marks them too, "yeah lets make it an option"): the pause mark on allies' paused or switched-off
-  // units as on one's own (true, the default: the original's icon pass marks every unit of an allied army, 0x85bd99
-  // IArmy::IsAlly) or on the focus army's own units only. The renderer's WorldPicture::SetAlliesPauseMarks (his answer
-  // to ui request 54, render e4a967c1; the mark itself now sits on the unit's icon place as the original's). Console
+  // units as on one's own (true: the original's icon pass marks every unit of an allied army, 0x85bd99 IArmy::IsAlly)
+  // or on the focus army's own units only (false, the default since Chris's test of 2026-12-03: "For allie pause marks
+  // that should default off with on as an option"). The renderer's WorldPicture::SetAlliesPauseMarks (his answer to ui
+  // request 54, render e4a967c1; the mark itself now sits on the unit's icon place as the original's). Console
   // remaster_allies_pause_marks 0|1.
-  bool alliesPauseMarks = true;
+  bool alliesPauseMarks = false;
   // Wreck Poses (the renderer's request of 2026-11-17, render 7b30aa05, with the engine's batch 173; by Chris's rule
   // that a look is a player's option): a unit's wreck keeps the pose its unit died in, as in the original (true, the
   // default: a tank's turret stays turned, a walker lies as it fell), or every wreck in its resting pose (false, as
@@ -814,6 +840,9 @@ struct LookSettings {
   // original's menu). Consoles remaster_menu_background flight|dusk|still, remaster_menu_sound off|distant.
   int menuBackground = 0;
   bool menuBattleSound = false;
+  // The Sound tab's Sounds (docs/ui-options-layout.md): true, the remastered ones where there is one (sound/remastered.h);
+  // false, the default until Chris has tuned them, the original's. Console remaster_sounds original|remastered.
+  bool remasteredSounds = false;
   // cam_DefaultMiniLOD (the minimap's mesh level; FAF's minimap.lua and multifunction.lua set it from the profile's
   // "Disable meshes", disableMinimapMesh, ticked by default: ConExecute("cam_DefaultMiniLOD 0"), else "... 1.8"): not 0,
   // the minimap stamps the script's meshes (pings, beacons) under its icons (the renderer's SetMinimapMeshes, render
@@ -838,6 +867,14 @@ struct LookSettings {
   // Whether the graphics card can ray trace (WorldPicture::RayTracingSupported, asked after a picture opened,
   // the menu's or a game's): -1 not known yet, 0 no, 1 yes.
   int rayTracingSupported = -1;
+  // The scene's samples a pixel of the game's picture now drawn (render::gSceneSamples, taken when its world was made
+  // and fixed while it lives; set by GameSession's picture with every scene it is given; 0 before any), and whether
+  // FSR 3 and Frame Generation are given to it (the player's choice, or kept on until the next map: GameSession's
+  // SetScene). FSR 3 and Frame Generation are drawn only at one sample, and the samples change only when a map opens,
+  // so a switch of either that needs other samples waits for the next map (the Options' rows say so:
+  // moho64ui_TemporalWaits).
+  int pictureSamples = 0;
+  bool pictureTemporal = false, pictureFrames = false;
   // The game's own graphics settings (its Video tab; Chris, 2026-10-15: they drive the renderer's
   // switches and mean what they say): graphics_Fidelity 0..2 (Low: no ambient occlusion, plain
   // ground), shadow_Fidelity 0..3 (Off: none; Low, Medium: the sun's; High: the lamps' too),

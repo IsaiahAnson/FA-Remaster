@@ -53,6 +53,7 @@ namespace sound {
 class SoundSystem;
 }
 class ReplayTimelineSource;
+struct ReadyUnitViews;
 class Backdrop;
 class CardBackdrop;
 class MenuFlight;
@@ -113,6 +114,22 @@ class GameSession {
   // the table FAF's SinglePlayerLaunch.lua makes, at stack index `info` (the engine's
   // SessionFromSinglePlayerInfo). False with the reason.
   bool LaunchSinglePlayer(lua_State* L, int info, std::string* why);
+  // Saved games (docs/ui-saveload.md; the engine's sim/saved_game.h). On unless MOHO64UI_SAVES=0: a game, not
+  // a replay, then lies in the engine's block of memory.
+  static bool SavesOn();
+  std::string SaveBlocked() const;  // why the running game cannot be saved, for the player; empty: it can
+  // InternalSaveGame: the running game goes into `file` once the beat begun next is through (so the orders given before
+  // are in it), written on the beats' thread while the window goes on showing its picture; then done(worked, error).
+  // `sync`, `state`: what the interface's scripts keep (ui/data/lua/savedgame.lua), as bytes.
+  bool AskSave(const std::string& file, std::string sync, std::string state, std::function<void(bool, const std::string&)> done,
+               std::string* why);
+  // LoadSavedGame: the file is checked first (false with the dialog's code and a text). With no game running it is
+  // launched; else the running game ends between two frames (TakeSessionRequest gives 4) and the host calls LaunchSaved.
+  bool AskLoad(lua_State* L, const std::string& file, std::string* code, std::string* why);
+  bool LaunchSaved(lua_State* L, std::string* why);
+  // The loaded game's `state`, once, for its interface's scripts; whether the game running was loaded.
+  std::string TakeSavedState();
+  bool loadedGame() const { return loaded_ != nullptr; }
   // End the running session: the simulation and its picture go. (The state of the game's
   // interface must be gone before: it looks into both.)
   void End();
@@ -203,7 +220,8 @@ class GameSession {
   // line of text. A second game of the same run (a restart) writes `<prefix>.2.stream` and so
   // on. With the launch table (the host's --session file, or what the lobby's launch wrote:
   // `<prefix>.session.lua` unless --session-out names another place) and the seed, the engine's
-  // own program can play the stream back. Empty: nothing is written.
+  // own program can play the stream back. Empty: nothing is written. A campaign's operation has no launch table: its
+  // record is a replay file too, `<prefix>.SCFAReplay`, named in the seed file as `replay <path>`.
   // `replayTable` (the launch table's file) and `replayMaps` (the map folders beside the
   // game's own, --maps) are named in the seed file too, as lines `session <path>` and
   // `maps <folder>`, so that whoever plays the record back need not guess them.
@@ -567,6 +585,7 @@ class GameSession {
   // The army the player's command source belongs to, 0-based; -1 in a replay (its viewer has none).
   int OwnArmy() const;
   float TerrainHeight(float x, float z) const;
+  float SurfaceHeight(float x, float z) const;  // (the water's surface where the map has water and it is higher)
   // Run the beats that are due after `seconds` more of real time (ten beats a second).
   void Advance(double seconds);
   // For measurements (--fast-forward): the beats run as fast as they go, up to 50 a frame, until
@@ -587,8 +606,9 @@ class GameSession {
   int simThreads = 0;
   bool BeatRunning() const;
   // The units' views the window's picture took of the beat just through (render::WorldPicture::BeatViews), when they are
-  // `sim`'s at its tick now; else nullptr (no picture, another simulation, or no beat of this tick copied yet).
-  const std::vector<UnitView>* BeatViews(const Sim& sim) const;
+  // `sim`'s at its tick now; else nullptr (no picture, another simulation, or no beat of this tick copied yet). Ours, for
+  // the beat's sounds (DecideBeatSounds); the interface's units take the author's views of the beat (readyViews).
+  const std::vector<UnitView>* PictureViews(const Sim& sim) const;
   // The beats begun whose syncs the interface's scripts have not had yet: one on its thread, or through there but not
   // finished (FinishBeat: also after a script waited for it, WaitForWorker), and the syncs taken but not given. An
   // order written now goes with the beat after them (the interface's copy of the queues: ui::NoteIssued).
@@ -603,6 +623,9 @@ class GameSession {
   // Only wait for it (UserState::LiveSim): its sounds and sync come in the next Advance, so no
   // script runs inside a script that asked.
   void WaitForWorker();
+  // The units' views taken on the beats' thread for the beat whose sync is being given (user/user_state.h
+  // ReadyUnitViews; the game's state's link, UserState::Config::readyViews).
+  ReadyUnitViews* readyViews();
 
   uint32_t tick() const;
   double PictureTick() const;  // the moment the picture shows (ClockTick, or PictureFollow's when the beats are behind)
@@ -663,12 +686,19 @@ class GameSession {
   uint32_t beatFrom_ = 0;      // the tick the running beat started from
   std::chrono::steady_clock::time_point beatBegunAt_{}, beatFinishedAt_{};  // (MOHO64UI_HELD_LOG)
   double workerSimSeconds_ = 0, workerPictureSeconds_ = 0, workerFingerprintSeconds_ = 0, workerSoundSeconds_ = 0;  // (written there; read here after it)
+  double workerViewsSeconds_ = 0;
+  // The units' views for the interface, taken on the beats' thread after the beat (StartBeatOnThread) and handed over
+  // at FinishBeat (ReadyUnitViews): the buffer that thread fills and the one handed over, swapped there.
+  struct BeatViews;
+  std::unique_ptr<BeatViews> beatViews_;
   // How early (in game seconds) a beat starts on its thread: about as long as the last one took,
   // so the next beat is there when the picture's moment reaches it (the picture never waits).
   double lead_ = 0;
   std::vector<uint16_t> heights_;  // the ground's heights as of the last beat (TerrainHeight)
   int heightsW_ = 0, heightsH_ = 0;
   float heightsScale_ = 0;
+  bool heightsWater_ = false;  // the map has water, at heightsWaterY_ (SurfaceHeight)
+  float heightsWaterY_ = 0;
   uint64_t heightsChanges_ = ~0ull;
   void CopyHeights();
   std::vector<int> allies_;  // the focus army's allies as of the last beat (the picture's)
@@ -869,12 +899,24 @@ class GameSession {
   uint32_t seed_ = 0;
   double due_ = 0;  // seconds of beats not run yet
   std::FILE* stream_ = nullptr;  // the game's record (replayOut), open while a game runs
+  std::FILE* recordReplay_ = nullptr;  // the same as a replay file, for a game with no launch table (noTable_)
+  bool noTable_ = false;         // the game launched last is a campaign's operation (LaunchSinglePlayer)
   int recorded_ = 0;             // games recorded in this run
   int lastIndex_ = 0;            // the number the last of them took (RecordIndex)
   std::string recordBase_;       // the running game's record without its extensions (<replayOut>[.n]; empty: none)
   std::string lastTable_;        // the table file of the game recorded last
   bool tableAgain_ = false;      // the game starting is a restart (Relaunch): its table is the last one
   void Record(const std::string& bytes);
+  // Saved games: every order and beat of the game so far (its record, for the save), the beats begun, a save asked for or
+  // being written, a load checked and due, and the game loading or running that was loaded.
+  std::string orders_;
+  uint64_t beatsBegun_ = 0;
+  struct Saving;
+  std::shared_ptr<Saving> save_;
+  bool ServeSave();
+  struct SavedGameInfo;
+  std::unique_ptr<SavedGameInfo> loadDue_, loaded_;
+  bool LoadSaved();
   // The recorded game's fingerprint beside its record (<replayOut>.fp: the engine's sim/fingerprint.h, one line per
   // beat, paused ones included, beat 0 after Start), so that a playback can name the first beat it leaves the
   // game at (tools/twocopies.py --compare). Only for a live game with --replay-out, or a replay played back with

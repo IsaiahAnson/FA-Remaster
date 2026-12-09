@@ -444,7 +444,7 @@ float4 WetBeach(float2 pixel, float3 bed, float grain, inout uint coverage) {
   float D = a2 / (3.14159 * dd * dd);
   float F = 0.02 + 0.98 * pow(1 - saturate(dot(H, -toPixel)), 5);
   float spec = min(D * F * saturate(dot(n, sunDirection)) / (4 * max(dot(n, -toPixel), 0.05)), 20);
-  c += ThroughAirTo(ToLinear(sunColor) * (lightMultiplier * modern.x) * (spec * 0.7 * film * (1 - groundWet) * shadow), bed) - air;
+  c += ThroughAirTo(SunOnWater() * (spec * 0.7 * film * (1 - groundWet) * shadow), bed) - air;
   return float4(c, 1);
 }
 #endif
@@ -755,7 +755,7 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
 
   // the light on the water
   float shadow = SunShadow(i.world, float3(0, 1, 0)) * CloudShadow(i.world);
-  float3 sunLight = ToLinear(sunColor) * (lightMultiplier * modern.x);
+  float3 sunLight = SunOnWater();
   float3 skyLight = skyZenith.w > 0.5 ? SkyAmbient(float3(0, 1, 0)) : sunLight * 0.3;
   float3 light = skyLight + sunLight * (saturate(sunDirection.y) * 0.6 * shadow);
 #if RIPPLES
@@ -930,6 +930,7 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     own = lerp(own, lerp(float3(0.027, 0.672, 0.604), float3(0.001, 0.019, 0.058), 0.97), standing);
   }
 #endif
+  own *= 1 + planetWater.rgb;  // [planet]
   float3 color = lerp(under * kept, own * (bodyLight + lamps) * 0.6, hidden);  // ([relief] bodyLight)
 
   // foam: at the shore and round what stands in the water. Thick at the waterline and thinning to
@@ -1083,14 +1084,14 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     float face = saturate(dot(N.xz, -lookWay) * 6);
     float glow = oceanLook.y * toward * toward * toward * up * up * face * saturate(1 - -toPixel.y * 2) * saturate(1.2 - sunDirection.y * 1.5) *
                  saturate(sunDirection.y * 6) * shadow;
-    color += float3(0.027, 0.672, 0.604) * sunLight * (glow * 0.35 * (1 - foam));
+    color += float3(0.027, 0.672, 0.604) * (1 + planetWater.rgb) * sunLight * (glow * 0.35 * (1 - foam));
   }
 #endif
   // the mirror: the sky, and what the picture shows that way
   float3 R = reflect(toPixel, N);
   R.y = max(R.y, 0.02);
   R = normalize(R);
-  float3 mirror = skyZenith.w > 0.5 ? ComputedSky(R) : ToLinear(sky.Sample(samplerLinear, R).rgb) * (lightMultiplier * modern.x * 0.5);
+  float3 mirror = skyZenith.w > 0.5 ? ComputedSky(R) * PlanetMirror() : ToLinear(sky.Sample(samplerLinear, R).rgb) * (lightMultiplier * modern.x * 0.5);
 #if RAYS
   [branch] if (rayEffects.x > 0.5) {
     // by ray tracing (ray_scene.h): what the mirrored ray meets (not the water itself: mask 1), lit as the rays light
@@ -1420,7 +1421,9 @@ float4 PS(VOut i, out uint coverage : SV_Coverage) : SV_Target {
     glintSlope -= glintBack;
     glintSpread = ocean.spread / (glintTilt * glintTilt) + glintWide;
   }
-  color += sunLight * (OceanGlint(-toPixel, sunDirection, glintSlope, glintSpread) * oceanLook3.y * shadow * (1 - foam));
+  float glint = OceanGlint(-toPixel, sunDirection, glintSlope, glintSpread) * oceanLook3.y;
+  [flatten] if (planetWater.w > 0) glint *= planetWater.w / (planetWater.w + glint);  // [planet] (PlanetLight::glare)
+  color += sunLight * (glint * shadow * (1 - foam));
 #else
   [branch] if (shore.x > 0.5 && grain > kGlintFrom) {  // (closer in exactly as before)
     // (the swell's long trains, which a pixel far off still shows, counted among the slopes it takes in there: their even

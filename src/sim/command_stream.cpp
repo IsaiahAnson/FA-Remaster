@@ -1,6 +1,7 @@
 // The replay command stream: decoding (CDecoder 0x6e40f0..) and applying each message to the sim (the Sim's
 // command sink, 0x748650..0x74b100). Spec: engine-ref command_stream.md.
 #include "sim/command_stream.h"
+#include "core/sim_heap.h"
 
 #include "core/fpenv.h"
 
@@ -274,18 +275,19 @@ void CommandStream::CountIds(const Sim& sim, const std::vector<uint32_t>& ids) {
 }
 
 bool CommandStream::ApplyUntilAdvance(Sim& sim) {
+  const simheap::InGame inGame(&sim);
   SimFpScope fp;  // (the orders run sim code: core/fpenv.h)
-  while (p_ + 3 <= d_.size()) {
-    int type = static_cast<uint8_t>(d_[p_]);
-    size_t len = static_cast<uint8_t>(d_[p_ + 1]) | (static_cast<size_t>(static_cast<uint8_t>(d_[p_ + 2])) << 8);
+  while (p_ + 3 <= d_->size()) {
+    int type = static_cast<uint8_t>((*d_)[p_]);
+    size_t len = static_cast<uint8_t>((*d_)[p_ + 1]) | (static_cast<size_t>(static_cast<uint8_t>((*d_)[p_ + 2])) << 8);
     if (len < 3) len = 3;
-    if (p_ + len > d_.size()) {
+    if (p_ + len > d_->size()) {
       Logf(LogLevel::Error, "command stream: message at byte %zu runs past the end", p_);
       error_ = true;
-      p_ = d_.size();
+      p_ = d_->size();
       return false;
     }
-    std::string payload = d_.substr(p_ + 3, len - 3);
+    std::string payload = d_->substr(p_ + 3, len - 3);
     p_ += len;
     ++messages_;
     if (type == 0) {

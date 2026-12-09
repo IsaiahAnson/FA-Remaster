@@ -53,6 +53,12 @@
 #include "ltable.h"
 #include "ltm.h"
 
+/* (saved games, lmem.c: the collector's own lists lie where the state does) */
+#define malloc(n)	luaM_outrealloc(NULL, n)
+#define calloc(n, s)	luaM_outcalloc(n, s)
+#define realloc(p, n)	luaM_outrealloc(p, n)
+#define free(p)	luaM_outfree(p)
+
 
 #define WHITE0		(1<<0)
 #define WHITE1		(1<<1)
@@ -190,12 +196,22 @@ static void weakpush (GCInc *inc, GCObject *o) {
 ** B1 12000 beats: 1.6 G slots, ~85% of the marking, for ~9 M stores). After a traversal every child of the table is
 ** marked (not white) until the cycle's flip, so its white children can only be in slots written since; the stores
 ** are logged here (slot numbers, from luaC_logslot), and the re-traversal looks at those slots only, in the full
-** scan's order (the array part from the top, then the hash part from the top), the same per-slot rules, the same
-** units charged (so the same budget and the same cycle). Logged only while marking, from the first store into the
-** black table on (its barrier). Not logged, so scanned in full as before: a table whose last traversal was a weak
-** one; a table weak now; a table whose slots moved (resize) or whose log grew past a quarter of its slots. The log
-** is C memory (outside Lua's byte count), keyed by the table's address, and is dropped at the re-traversal, which
-** always comes in the same cycle (grayagain, at the latest at the atomic step). */
+** scan's order (the array part from the top, then the hash part from the top), the same per-slot rules. It is charged
+** for the slots it looks at. (Until 2026-12-07 it was charged as a full scan: in a long game of eight M28 the tables
+** written every beat then used up every beat's budget, a cycle's marking took thousands of beats, and the garbage
+** grew to 33 M objects with 1.3 M alive.) Logged only while marking, from the first store into the
+** black table on (its barrier). Not logged, so scanned in full as before: a table whose slots moved (resize) or
+** whose log grew past a quarter of its slots; a table whose weak mode is no longer the one its last traversal had.
+** The log is C memory (outside Lua's byte count), keyed by the table's address, and is dropped at the re-traversal,
+** which always comes in the same cycle (grayagain, at the latest at the atomic step).
+** Weak tables too (2026-12-05): a weak traversal marks less per slot (no keys of a weak-keyed table, no values of a
+** weak-valued one), and what it did mark stays marked until the flip like any other child, so the log's scan with
+** the same per-slot rules gives the full scan's marks in its order. Why it matters: Lua 5.0's `sizes' table
+** (lauxlib.c getsizes: every table table.insert / table.remove / table.setn ever touched, weak keys, numbers as
+** values) is written every beat by a script AI and was re-scanned in full every beat of a cycle's marking. Chris's
+** 40-minute game of 2026-12-04 (nine M28 armies): that one table, 2,097,152 slots, 12,132 full scans, 11.4 G of the
+** 11.6 G slots all re-traversals looked at, 88% of the collector's time; with the log 4 full scans, the same units,
+** calls, sweeps and game. */
 typedef struct WLog {
   Table *t;
   int *idx;  /* >= 0: array slot; < 0: hash node -(j + 1) */
@@ -204,6 +220,7 @@ typedef struct WLog {
   Node *node;
   TObject *array;
   int full;
+  lu_byte mode;  /* KEYWEAK | VALUEWEAK as the table's last traversal had them (the log's scan marks by the same) */
 } WLog;
 
 static size_t wl_hash (GCInc *inc, Table *t) {
@@ -285,8 +302,8 @@ void luaC_inclogslot (lua_State *L, struct Table *t, const TObject *slot) {
     if (e == NULL || e->full) return;
   }
   else if (isblack(valtogco(t))) {  /* the first store since its traversal (its barrier follows) */
-    if (t->marked & (KEYWEAK | VALUEWEAK)) return;  /* (a weak traversal: scanned in full again) */
     e = wl_insert(inc, t);
+    e->mode = cast(lu_byte, t->marked & (KEYWEAK | VALUEWEAK));  /* (a black table: the bits are its traversal's) */
     e->asize = t->sizearray;
     e->lsize = t->lsizenode;
     e->node = t->node;
@@ -325,20 +342,21 @@ static int wl_cmp (const void *a, const void *b) {  /* the full scan's order: ar
 }
 
 /* (verify: the white children a scan would mark first, in order, without marking; full = every slot, else the log) */
-static size_t wl_dry (Table *h, const int *idx, unsigned int n, int full, GCObject **out, size_t cap) {
+static size_t wl_dry (Table *h, const int *idx, unsigned int n, int full, int mode, GCObject **out, size_t cap) {
   size_t k = 0, c;
   int i;
+  const int wk = (mode & KEYWEAK) != 0, wv = (mode & VALUEWEAK) != 0;
 #define DRY(o) { if (iscollectable(o) && iswhite(gcvalue(o))) { GCObject *x_ = gcvalue(o); \
     for (c = 0; c < k && out[c] != x_; c++) {} if (c == k && k < cap) out[k++] = x_; } }
   if (full) {
-    for (i = h->sizearray; i--;) DRY(&h->array[i]);
-    for (i = sizenode(h); i--;) { Node *nd = gnode(h, i); if (!ttisnil(gval(nd))) { DRY(gkey(nd)); DRY(gval(nd)); } }
+    if (!wv) for (i = h->sizearray; i--;) DRY(&h->array[i]);
+    for (i = sizenode(h); i--;) { Node *nd = gnode(h, i); if (!ttisnil(gval(nd))) { if (!wk) DRY(gkey(nd)); if (!wv) DRY(gval(nd)); } }
   }
   else {
     unsigned int m;
     for (m = 0; m < n; m++) {
-      if (idx[m] >= 0) DRY(&h->array[idx[m]])
-      else { Node *nd = gnode(h, -idx[m] - 1); if (!ttisnil(gval(nd))) { DRY(gkey(nd)); DRY(gval(nd)); } }
+      if (idx[m] >= 0) { if (!wv) DRY(&h->array[idx[m]]) }
+      else { Node *nd = gnode(h, -idx[m] - 1); if (!ttisnil(gval(nd))) { if (!wk) DRY(gkey(nd)); if (!wv) DRY(gval(nd)); } }
     }
   }
 #undef DRY
@@ -346,7 +364,7 @@ static size_t wl_dry (Table *h, const int *idx, unsigned int n, int full, GCObje
 }
 
 /* traversetable's scan from the log (the caller checked it applies); its children marked as the full scan would */
-static void wl_scan (global_State *g, Table *h, WLog *e) {
+static lu_mem wl_scan (global_State *g, Table *h, WLog *e) {
   GCInc *inc = g->inc;
   unsigned int m, n = 0;
   if (e->n) {
@@ -358,8 +376,8 @@ static void wl_scan (global_State *g, Table *h, WLog *e) {
     size_t cap = 4096, a, b;
     GCObject **x = (GCObject **)malloc(2 * cap * sizeof(GCObject *));
     if (x == NULL) abort();
-    a = wl_dry(h, NULL, 0, 1, x, cap);
-    b = wl_dry(h, e->idx, n, 0, x + cap, cap);
+    a = wl_dry(h, NULL, 0, 1, e->mode, x, cap);
+    b = wl_dry(h, e->idx, n, 0, e->mode, x + cap, cap);
     if (a != b || memcmp(x, x + cap, a * sizeof(GCObject *)) != 0) {
       fprintf(stderr, "moho64 gc verifylog: table (serial %u, %d + %d slots, %u logged): the full scan finds %lu white "
               "children, the log %lu, or another order (cycle %lu)\n", (unsigned)h->serial, h->sizearray, sizenode(h),
@@ -371,20 +389,24 @@ static void wl_scan (global_State *g, Table *h, WLog *e) {
     inc->vlogchildren += a;
     free(x);
   }
-  for (m = 0; m < n; m++) {
-    int x = e->idx[m];
-    if (x >= 0) markobj(g, &h->array[x])
-    else {
-      Node *nd = gnode(h, -x - 1);
-      if (!ttisnil(gval(nd))) {
-        markobj(g, gkey(nd));
-        markobj(g, gval(nd));
+  {  /* (the full scan's rules per slot: a weak-valued table's values and a weak-keyed table's keys are not marked) */
+    const int wk = (e->mode & KEYWEAK) != 0, wv = (e->mode & VALUEWEAK) != 0;
+    for (m = 0; m < n; m++) {
+      int x = e->idx[m];
+      if (x >= 0) { if (!wv) markobj(g, &h->array[x]) }
+      else {
+        Node *nd = gnode(h, -x - 1);
+        if (!ttisnil(gval(nd))) {
+          if (!wk) markobj(g, gkey(nd));
+          if (!wv) markobj(g, gval(nd));
+        }
       }
     }
   }
   inc->logscans++;
   inc->logslots += n;
   inc->logskipped += (lu_mem)(h->sizearray + sizenode(h));
+  return n;
 }
 
 static void wl_report (GCInc *inc) {
@@ -430,12 +452,14 @@ static lu_mem traversetable (global_State *g, Table *h) {
     }
   }
   if (e) {
-    if (!weakkey && !weakvalue) {  /* only the written slots: the same marks in the same order */
-      wl_scan(g, h, e);
+    /* only the written slots: the same marks in the same order. The table's mode must be the one its last traversal
+    ** had (the log's): then what that traversal marked is what this one would mark, but for the written slots. */
+    if (((weakkey ? KEYWEAK : 0) | (weakvalue ? VALUEWEAK : 0)) == e->mode) {
+      lu_mem n = wl_scan(g, h, e);
       wl_remove(inc, e);
       gray2black(valtogco(h));
-      inc->visits += (lu_mem)(h->sizearray + sizenode(h));
-      return 1 + (lu_mem)(h->sizearray + sizenode(h)) / 16;
+      inc->visits += n;
+      return 1 + n / 16;
     }
     wl_remove(inc, e);
     inc->logfull++;
@@ -1253,6 +1277,9 @@ static lu_mem singlestep (lua_State *L, global_State *g, lu_mem budget, int poin
         GCObject **p = &g->strt.hash[inc->sweepstr];
         lu_mem before = inc->nobjects;
         lu_mem n = 0;
+        /* (the buckets ahead: a head is fetched 8 before its turn, its slot 32 before) */
+        if (inc->sweepstr + 32 < g->strt.size) PREFETCH(&g->strt.hash[inc->sweepstr + 32]);
+        if (inc->sweepstr + 8 < g->strt.size && g->strt.hash[inc->sweepstr + 8]) PREFETCH(g->strt.hash[inc->sweepstr + 8]);
         while (sweeplist(L, p, (lu_mem)-1, &n) != NULL) {}
         g->strt.nuse -= cast(ls_nstr, before - inc->nobjects);
         done += 1 + n;
@@ -1354,9 +1381,9 @@ LUA_API int lua_gpg_setgcmode (lua_State *L, int mode) {
   ** 5 / 10 / 20 / 50 ms 716 / 42 / 2 / 0 vs 1357 / 55 / 0 / 0, longest beat 28.6 vs 19.9 ms, no step past `hard' in
   ** either. The price: peak working set 2290 vs 1954 MB (+340 MB). */
   inc->pause = envint("MOHO64_GC_PAUSE", 300);
-  inc->stepmul = envint("MOHO64_GC_STEPMUL", 1000);  /* (B1 at 9000: 200 left the heap at 699 MB, 1000 at 325 MB) */
+  inc->stepmul = envint("MOHO64_GC_STEPMUL", 500);  /* (1000 until 2026-12-07: needed while re-traversals ate the budget) */
   inc->minstep = envint("MOHO64_GC_MINSTEP", 2000);
-  inc->maxstep = envint("MOHO64_GC_MAXSTEP", 60000);  /* (B1: a marking unit ~0.13 us, a sweep unit ~0.08 us) */
+  inc->maxstep = envint("MOHO64_GC_MAXSTEP", 30000);  /* (B1: a marking unit ~0.13 us, a sweep unit ~0.08 us; was 60000) */
   inc->hard = envint("MOHO64_GC_HARD", 600);  /* (twice the pause, as 400 was to 200) */
   inc->ceiling = (lu_mem)envint("MOHO64_GC_CEILING", 64 << 20);
   /* the heavy replay, whole (46,498 beats): identical with 75 and hurry, objects at most 50.7 M (66.1 M without), no

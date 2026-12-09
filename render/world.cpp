@@ -12,9 +12,11 @@
 #include <cctype>  // [glitches]
 #include <cmath>
 #include <cstdio>
+#include <fstream>  // [lift]
 #include <limits>  // [nightlight]
 
 #include "core/vfs.h"
+#include "sim/map_overlay.h"  // [lift]
 #include "effect_files.h"
 #include "remasters.h"
 #include "ground.h"
@@ -75,6 +77,7 @@ World::World(gfx::Device* device, const moho::Vfs* vfs)
       framegen(device),
       skyDraw(device),
       falling(device),
+      planetAir(device),
       grass(device),
       wildlifeDraw(device),
       sight(device),
@@ -147,6 +150,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
   effects.SetBlasts(&blasts);
   effects.isProp = [this](uint32_t id) { return IsProp(id); };  // [scars] (a flash made on a prop is no explosion)
   // [fogbeam] (what hangs on a thing in no list: shown by what the army sees of its place now)
+  effects.nearView = [this](Vec3 p, float size) { return RideSeen(p, size); };  // [fxstill] (within 40 of a view of the last frame)
   effects.seenAt = [this](Vec3 p) {
     return !haveMap_ || !sight.On() || sight.SeenAt(p.x / static_cast<float>(map.width), p.z / static_cast<float>(map.height));
   };
@@ -214,6 +218,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
           fprintf(stderr, "render: %s: %s (not drawn)\n", decorPath.c_str(), why.c_str());
       }
     }
+    OpenOverlay(mapPath);  // [lift]
     step("map file");
     terrain.mapPath = mapPath;  // (by which the remastered ground's remap.json is looked up)
     terrain.season = season;    // [seasons] (its materials, cover and mud read for it; its props below)
@@ -222,6 +227,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
       *error = "terrain: " + why;
       return false;
     }
+    if (!propLooksGiven.by.empty()) SetPropLooks(propLooksGiven);  // [texedit] (the season's props are known now)
     if (options.lodPixels > 0) terrain.quadPixels = options.lodPixels;
     distantLand.Forget(map, mapPath);  // (beyondland: read from this map as opened; the land far off made when it is wanted)
     if (surroundAhead_.valid()) surroundAhead_.get();  // [surahead] (the map before's, never taken: let go of first)
@@ -317,6 +323,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
     // the map's own decals: albedo ones (pictures over the ground's colour) and normal ones (its sculpting)
     decals.hotMetal = false;  // (hot metal: the map's own scorches are no fresh marks; Begin sets it again)
     const std::string mapDecals = !options.mapDecals.empty() ? options.mapDecals
+                                  : !mapDecalsWanted.empty() ? mapDecalsWanted  // [maptool]
                                   : !terrain.MapDecalsGiven().empty() ? terrain.MapDecalsGiven() : std::string("normals");
     if (mapDecals != "off") {
       int laid = 0;
@@ -342,6 +349,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
     for (const auto& cube : map.environmentCubemaps)
       if (cube.first == "<default>") environment_ = textures.Get(cube.second);
     step("water, decals, mist");
+    planetAir.SetMap(map);  // [planetair]
     // the map's props (trees, rocks, wrecks): where each stands does not change
     // ([seasons] each drawn by the season's blueprint where the season lists one: SeasonLook::Prop; the simulation keeps
     // the map's own)
@@ -382,6 +390,7 @@ bool World::Open(const std::string& mapPath, const Options& options, std::string
       props_.push_back({model, world});
     }
     if (lifted > 0) printf("render: %d of the map's props stored below the ground, drawn on it as the game lifts them (Prop.lua)\n", lifted);
+    PlaceOverlayProps();  // [props] (after the map's own, as its render-only ones)
     step("props' models made");
     {  // [stream] the map's streams (stream_water.h): the props whose levels are a stream's water or its white water
       streams.Forget();
@@ -532,6 +541,9 @@ void World::RestartGame() {
     map.heights = heightsAtOpen_;
     heightsRestored_ = true;
   }
+  lift.Reset();  // [lift]
+  levelled_.clear();
+  stances_.clear();
   raysGround_ = false;
   // the props: the map's as opened, each listed in its square again (each square's group kept, filled anew); nothing made
   // in the game (wreckage), nothing taken away under a structure; the snow's raster of them made again when it is wanted
@@ -587,6 +599,7 @@ void World::RestartGame() {
   // what was looked up by the blueprints' places in the frames (SetLooks empties six; the new game's first looks come later)
   iconKinds_.clear();
   unitModels_.clear();
+  meshNames_.clear();  // [meshnames]
   shotModels_.clear();
   entityModels_.clear();
   entityMeshes_.clear();
@@ -652,6 +665,51 @@ void World::RestartGame() {
   dyingDrawn = 0;
 }
 
+// [deathtest] (world.h)
+void World::ForgetPlay() {
+  if (!haveMap_) return;
+  for (auto& made : madeProps_) UnlistProp(&made.second, made.first, true);
+  for (auto kept = propsKept_.begin(); kept != propsKept_.end();) kept = kept->second.mapIndex < 0 ? propsKept_.erase(kept) : std::next(kept);
+  madeProps_.clear();
+  pileProps_.clear();
+  propEvents_.clear();
+  heldProps_.clear();
+  wreckPoses_.clear();
+  recentProps_.clear();
+  recentPruned_ = 0;
+  hotProps_.clear();
+  hotOn_ = hotBefore_ = false;
+  for (PropCell& cell : propCells_) cell.changed = true;  // (the rocks, each back in its group)
+  rocks.Forget();
+  rockHitsNow_.clear();
+  rockShotsStopped_.clear();
+  rockShotsBefore_.clear();
+  moving_.clear();
+  hullsSeen_.clear();
+  deaths_.clear();
+  deathsTold_.clear();
+  lampLevels_.clear();
+  lampClock_ = -1;
+  clock_ = 0;
+  time_ = 0;
+  weatherTime_ = -1;
+  debris.Clear();
+  heat.Off(&particles);
+  machinery.Forget();
+  effects.Clear();
+  particles.Clear();
+  ribbons.Clear();
+  decals.ForgetGame(decalsAtOpen_, depositsAtOpen_);
+  lights.Forget();
+  blasts.Clear();
+  volumes.Clear();
+  dust.Clear();
+  wear.Forget();
+  tracks.Forget();
+  trackField.SetMap(static_cast<float>(map.width), static_cast<float>(map.height));
+  plantLife.SetMap(static_cast<float>(map.width), static_cast<float>(map.height));
+}
+
 // [devicelost] (world.h)
 void World::Keep(Kept* out, uint32_t tick) const {
   *out = Kept{};
@@ -661,6 +719,7 @@ void World::Keep(Kept* out, uint32_t tick) const {
   out->looks = looksKept_;
   // (the ground only where the game changed it: else the map's own, which the world made anew has)
   if (heightsAtOpen_.size() == map.heights.size() && map.heights != heightsAtOpen_) out->heights = map.heights;
+  out->lift = lift.Keep();
   out->props.reserve(propsKept_.size());
   for (const auto& [key, event] : propsKept_) {
     Kept::Prop p;
@@ -715,6 +774,7 @@ void World::Give(const Kept& kept) {
     heightsRestored_ = true;
     raysGround_ = false;
   }
+  lift.Give(kept.lift);
   // the scenery: each prop as the simulation last had it, laid at once (not at its beat: those are long past); a wreck
   // keeps the beat it was made at, by which it cools
   for (const Kept::Prop& p : kept.props) {
@@ -760,10 +820,25 @@ void World::Give(const Kept& kept) {
   selectionMarks = kept.selectionMarks;
 }
 
+uint8_t World::MeshName(const Frame& frame, uint32_t mesh) {  // [meshnames]
+  if (!mesh || mesh >= frame.blueprints->size()) return 0;
+  if (mesh >= meshNames_.size()) meshNames_.resize(frame.blueprints->size(), 0);
+  uint8_t& known = meshNames_[mesh];
+  if (!known) {
+    std::string set = (*frame.blueprints)[mesh];
+    for (char& c : set) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    known = 1;
+    if (set.find("shield") != std::string::npos) known |= 2;
+    if (set.size() > 6 && set.compare(set.size() - 6, 6, "_cloak") == 0) known |= 4;
+  }
+  return known;
+}
+
 void World::SetLooks(const std::vector<BlueprintLook>& looks) {
   if (&looks != &looksKept_) looksKept_.insert(looksKept_.end(), looks.begin(), looks.end());  // [devicelost] (Keep)
   iconKinds_.clear();  // (what was looked up before may look different now)
   unitModels_.clear();
+  meshNames_.clear();  // [meshnames]
   shotModels_.clear();
   entityModels_.clear();
   entityMeshes_.clear();
@@ -962,9 +1037,20 @@ void World::ListHull(uint32_t id, const Model* model, Vec3 position, const Quat&
   }
 }
 
+// [rideseen] (world.h) In or near one of the last frame's views; with no view kept yet (the first frame): yes.
+bool World::RideSeen(Vec3 position, float size) const {
+  if (rideViews_.empty()) return true;
+  const float r = size + kRideMargin;
+  const Vec3 lo{position.x - r, position.y - r, position.z - r}, hi{position.x + r, position.y + r, position.z + r};
+  for (const View& v : rideViews_)
+    if (v.BoxVisible(lo, hi)) return true;
+  return false;
+}
+
 bool World::RideWaves(const Model* model, Vec3* position, Quat* orientation, Ocean::Bob* rode, float* sunk) const {
   if (!model || !model->ok || !water.ocean.Riding() || !haveMap_ || std::fabs(position->y - map.water.elevation) >= 0.5f) return false;
   const Vec3 size = (model->boundsMax - model->boundsMin) * model->scale;
+  if (!rideUnseen && !RideSeen(*position, std::max({size.x, size.z, 0.5f}))) return false;  // [rideseen]
   Ocean::Bob bob;
   if (!water.ocean.BobAt(position->x, position->z, std::max({size.x, size.z, 0.5f}), &bob) || (bob.rise == 0 && bob.slopeX == 0 && bob.slopeZ == 0)) return false;
   // [hulls] (a ship, at the water's level itself: a little down in the sea)
@@ -1007,6 +1093,143 @@ bool World::IsStructure(uint32_t blueprint, const std::string& id) {
     }
   }
   return kind == 1;
+}
+
+namespace {
+// (a figure's unit by the third letter of its id, the game's own way of naming structures: "ueb0101")
+bool FigureStructure(const std::string& unit) { return unit.size() > 2 && (unit[2] == 'b' || unit[2] == 'B'); }
+
+// The edge of a cone about `along`: one of its lines, `round` (radians) from the one that points highest, by way of the right.
+Vec3 ConeEdge(Vec3 along, float half, float round) {
+  Vec3 side = Cross(along, Vec3{0, 1, 0});
+  side = Length(side) < 1e-3f ? Vec3{1, 0, 0} : Normalize(side);
+  const Vec3 up = Cross(side, along);
+  return along * std::cos(half) + (up * std::cos(round) + side * std::sin(round)) * std::sin(half);
+}
+}  // namespace
+
+// [unitlights] Along a line from a light: how far the ground or the water is (-1: not within `most`).
+static float LandsAt(const World& world, Vec3 from, Vec3 along, float most) {
+  float before = 0;
+  auto over = [&](float t) {
+    const Vec3 p = from + along * t;
+    return p.y - world.GroundHeight(Clamp(p.x, 0, static_cast<float>(world.map.width)), Clamp(p.z, 0, static_cast<float>(world.map.height)));
+  };
+  if (over(0) <= 0) return 0;
+  for (float t = 0.05f; before < most; before = t, t += std::max(0.05f, t * 0.02f)) {
+    if (over(t) > 0) continue;
+    float a = before, b = t;
+    for (int i = 0; i < 12; ++i) (over((a + b) * 0.5f) > 0 ? a : b) = (a + b) * 0.5f;
+    return b;
+  }
+  return -1;
+}
+
+std::vector<World::FigureLight> World::FigureLights(const Figure& f) {
+  std::vector<FigureLight> all;
+  const Model* model = models.Unit(f.unit, f.original);
+  if (!model->ok) return all;
+  const Quat turn{0, std::sin(f.heading * 0.5f), 0, std::cos(f.heading * 0.5f)};
+  for (const ModelLight& light : model->lights) {
+    FigureLight l;
+    ModelBone rest{};
+    rest.rotation = Quat{0, 0, 0, 1};
+    if (light.bone >= 0) rest = model->bones[static_cast<size_t>(light.bone)];
+    l.place = rest.position + Rotate(rest.rotation, light.place);
+    Vec3 bonePlace = rest.position * model->scale;
+    Quat boneTurn = rest.rotation;
+    if (light.bone >= 0 && static_cast<size_t>(light.bone) < f.pose.size()) {
+      const FrameBone& b = f.pose[static_cast<size_t>(light.bone)];
+      bonePlace = {b.position[0], b.position[1], b.position[2]};
+      boneTurn = {b.orientation[0], b.orientation[1], b.orientation[2], b.orientation[3]};
+    }
+    l.at = f.position + Rotate(turn, bonePlace + Rotate(boneTurn, light.place * model->scale));
+    l.over = l.at.y - GroundHeight(l.at.x, l.at.z);
+    l.reach = light.radius * model->scale;
+    if (light.hull) {  // (as AddLamps lights it)
+      l.reach *= hullReach;
+      if (FigureStructure(f.unit) && hullBuildings && hullShare && hullBuildingMost > 0) l.reach = std::min(l.reach, hullBuildingMost);
+    }
+    if (light.cone > 0) {
+      const Vec3 facing = l.facing = Normalize(Rotate(rest.rotation, light.direction));  // (seen from the unit: z ahead, -x to its right)
+      l.cone = std::max(light.cone, 1.0f);
+      l.turn = std::atan2(-facing.x, facing.z) * 57.29578f;
+      l.tilt = std::asin(Clamp(facing.y, -1, 1)) * 57.29578f;
+      l.along = Rotate(turn, Normalize(Rotate(boneTurn, light.direction)));
+      const float half = l.cone * 0.5f / 57.29578f;
+      l.lands = LandsAt(*this, l.at, l.along, 400);
+      l.nearEdge = LandsAt(*this, l.at, ConeEdge(l.along, half, 3.14159265f), 400);
+      l.farEdge = LandsAt(*this, l.at, ConeEdge(l.along, half, 0), 400);
+    }
+    all.push_back(l);
+  }
+  return all;
+}
+
+// [unitlights] Over a figure's lights: a dot where each is, an arrow along its middle, its cone's outline and the ring it makes on
+// the ground (full light inside the inner ring); where it does not reach the ground, the ring hangs at the end of its reach. Drawn
+// through the unit. One of eight colours each, by its place in the list (lights_get names them: MapCommands::Lights).
+void World::DrawFigureLights(const Figure& f) {
+  static const Vec3 colours[8] = {{1, 0.25f, 0.2f}, {1, 0.6f, 0.1f}, {1, 0.95f, 0.2f}, {0.3f, 1, 0.3f}, {0.2f, 0.95f, 1}, {0.35f, 0.5f, 1}, {0.85f, 0.4f, 1}, {1, 1, 1}};
+  const Model* model = models.Unit(f.unit, f.original);
+  const std::vector<FigureLight> all = FigureLights(f);
+  const float night = look == Look::Modern ? std::clamp(lights.night, 0.0f, 1.0f) : 1.0f;  // (as the interface's lines)
+  const float pull = Length(model->boundsMax - model->boundsMin) * model->scale + 0.5f;
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (lightMarks.light >= 0 && static_cast<size_t>(lightMarks.light) != i) continue;
+    const FigureLight& l = all[i];
+    // (a beam none of whose edges meets the ground within its reach: paler, so that its cone and rings do not hide the unit)
+    const bool inAir = l.cone > 0 && !(l.nearEdge >= 0 && l.nearEdge <= l.reach) && lightMarks.light < 0;
+    const Vec3 full = colours[i % 8] * (night * 255);
+    Vec3 c = full;
+    auto packed = [](Vec3 v) { return 0xff000000u | static_cast<uint32_t>(v.z) << 16 | static_cast<uint32_t>(v.y) << 8 | static_cast<uint32_t>(v.x); };
+    auto line = [&](Vec3 a, Vec3 b, float pixels) {
+      const float near = std::min(pull, std::min(Length(a - view.eye), Length(b - view.eye)) * 0.49f);  // (WideLine pulls no farther than half way)
+      draw.WideLine(a, b, packed(c * 0.15f), pixels + 2, near * 0.98f);
+      draw.WideLine(a, b, packed(c), pixels, near);
+    };
+    const float dot = Length(l.at - view.eye) * std::tan(camera.fovY * 0.5f) * 0.008f;
+    line(l.at - Vec3{0, dot, 0}, l.at + Vec3{0, dot, 0}, 9);
+    auto ground = [&](Vec3 p) {
+      p.y = std::max(p.y, GroundHeight(Clamp(p.x, 0, static_cast<float>(map.width)), Clamp(p.z, 0, static_cast<float>(map.height))) + 0.03f);
+      return p;
+    };
+    if (l.cone <= 0) {  // (to all sides: where the ball of its reach cuts the ground; over the ground, the ball's middle)
+      const float down = std::max(l.over, 0.0f);
+      const bool lands = down < l.reach;
+      const float r = lands ? std::sqrt(l.reach * l.reach - down * down) : l.reach;
+      Vec3 before;
+      for (int k = 0; k <= 64; ++k) {
+        const float a = static_cast<float>(k) / 64 * 6.2831853f;
+        Vec3 p{l.at.x + std::cos(a) * r, lands ? -1e9f : l.at.y, l.at.z + std::sin(a) * r};
+        p = ground(p);
+        if (k) line(before, p, 1.5f);
+        before = p;
+      }
+      continue;
+    }
+    const bool middleLands = l.lands >= 0 && l.lands <= l.reach;
+    const Vec3 tip = l.at + l.along * (middleLands ? l.lands : l.reach);
+    line(l.at, tip, 3);
+    Vec3 side = Cross(l.along, Normalize(view.eye - tip));
+    side = Length(side) < 1e-3f ? Vec3{0, 1, 0} : Normalize(side);
+    const float head = std::min(dot * 4, Length(tip - l.at) * 0.4f);
+    line(tip, tip - l.along * head + side * (head * 0.45f), 3);
+    line(tip, tip - l.along * head - side * (head * 0.45f), 3);
+    if (inAir) c = full * 0.4f;
+    for (const float share : {1.0f, 0.7f}) {  // (lights.h, AddBeam: full to seven tenths of the way out)
+      const float half = l.cone * 0.5f / 57.29578f * share;
+      Vec3 before;
+      for (int k = 0; k <= 48; ++k) {
+        const Vec3 along = ConeEdge(l.along, half, static_cast<float>(k) / 48 * 6.2831853f);
+        const float lands = LandsAt(*this, l.at, along, l.reach);
+        const Vec3 p = ground(l.at + along * (lands >= 0 ? std::min(lands, l.reach) : l.reach));
+        if (k && !(inAir && share < 1)) line(before, p, share == 1 && !inAir ? 2.5f : 1.0f);
+        if (share == 1 && k < 48 && k % (inAir ? 12 : 6) == 0) line(l.at, p, 1.0f);
+        before = p;
+      }
+    }
+  }
 }
 
 void World::AddLamps(const Model* model, Vec3 position, const Quat& orientation, const Pose* pose, const Vec3* armyColor, uint32_t id,
@@ -1075,6 +1298,7 @@ void World::AddLamps(const Model* model, Vec3 position, const Quat& orientation,
         }
       if (hidden) continue;
     }
+    if (lampAlone_ >= 0 && &light - model->lights.data() != lampAlone_) continue;  // [unitlights]
     const size_t index = lit++;
     if (steadyLamps ? mostLit - static_cast<float>(index) <= 0 : index >= most) break;
     const float byMost = steadyLamps ? std::min(mostLit - static_cast<float>(index), 1.0f) : 1.0f;
@@ -1129,7 +1353,7 @@ void World::AddLamps(const Model* model, Vec3 position, const Quat& orientation,
     }
     float on = lampsOn_ * light.strength * 0.5f;  // (1 in the list: a strong lamp to an eye opened for the night)
     if (model->machinery && id) on *= machinery.LampScale(id, static_cast<size_t>(&light - model->lights.data()));  // [machinery] (its pulse)
-    if (light.blink > 0) {  // (each lamp on its own beat, by where it is)
+    if (light.blink > 0 && lampAlone_ < 0) {  // (each lamp on its own beat, by where it is)
       const float beat = time_ / light.blink + position.x * 0.37f + position.z * 0.53f;
       if (beat - std::floor(beat) > 0.5f) on *= 0.12f;
     }
@@ -1474,7 +1698,7 @@ std::vector<SnowProp> World::SnowPropList(int* trees) const {
 // spells bring snow (the cold one's; an autumn map's temperate weather draws from the autumn climate, as AdvanceWeather).
 bool World::SnowAhead() const {
   if (snow > 0 || snowLying > 0) return true;
-  const Climate climateNow = seasonOpen_ == Season::Autumn && climate == Climate::Temperate ? Climate::Autumn : climate;
+  const Climate climateNow = ClimateNow();
   return weatherAuto && ClimateSnows(climateNow);
 }
 
@@ -1539,6 +1763,13 @@ bool World::AreaMakesVolume(const FrameHit& hit) const {
   return shot.find("torpedo") == std::string::npos && shot.find("depthcharge") == std::string::npos;
 }
 
+Climate World::ClimateNow() const {
+  if (climate != Climate::Temperate) return climate;
+  if (planet.climate == "cold") return Climate::Cold;
+  if (planet.climate == "dry") return Climate::Dry;
+  return seasonOpen_ == Season::Autumn && planet.climate.empty() ? Climate::Autumn : climate;
+}
+
 float World::GroundHeight(float x, float z) const {
   if (!haveMap_) return 0;
   const float y = map.Height(x, z);
@@ -1555,7 +1786,7 @@ static float SetIn(float falling) { return std::clamp(falling * 8, 0.0f, 1.0f); 
 float World::AdvanceWeather(float time, double clock) {
   if (weatherAuto) {
     // [seasons] an autumn map's weather draws from the autumn climate where the host leaves it temperate
-    const Climate climateNow = seasonOpen_ == Season::Autumn && climate == Climate::Temperate ? Climate::Autumn : climate;
+    const Climate climateNow = ClimateNow();
     const WeatherNow now = WeatherAt(weatherSeed, clock, climateNow, weatherSpell);
     cloudCover = now.clouds;
     rain = now.rain;
@@ -1644,8 +1875,22 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
   if (heightsRestored_) {  // [restart] (RestartGame: the ground's heights as the map was opened, drawn so; within a frame)
     heightsRestored_ = false;
     // ([terraform] with the file's heights: the stored normals back to the file's, or after a lost device changed anew)
-    terrain.HeightsChanged(0, 0, map.width, map.height, heightsAtOpen_.size() == map.heights.size() ? &heightsAtOpen_ : nullptr);
+    terrain.HeightsChanged(0, 0, map.width, map.height, FileHeights());
     lights.GroundChanged(0, 0, static_cast<float>(map.width), static_cast<float>(map.height));  // [lightshade]
+  }
+  if (!heightsSet_.empty()) {  // [sculpt]
+    for (const HeightRect& d : heightsSet_) {
+      terrain.HeightsChanged(d.x0, d.z0, d.x1, d.z1, FileHeights());
+      lights.GroundChanged(static_cast<float>(d.x0), static_cast<float>(d.z0), static_cast<float>(d.x1), static_cast<float>(d.z1));
+    }
+    heightsSet_.clear();
+    grass.SetHeights(map.heights, map.width, map.height, map.heightScale, map.water.present ? map.water.elevation : -1e9f);
+    raysGround_ = false;  // (the ray scene's ground made again)
+  }
+  if (!paintSet_.Empty()) {  // [paint]
+    terrain.MasksChanged(painted_, paintSet_);
+    coverA_ = coverB_ = {};  // (where the plants grow: asked for again)
+    paintSet_ = {};
   }
   // (the scene at a share of the screen's size when FSR brings it up; what is measured on the
   // screen - icons, bars, the points the interface asks about - at the screen's own)
@@ -1804,6 +2049,7 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     TakeSurroundAhead();
     surroundTried_ = true;
   }
+  c.planetWater[3] = planet.glare;  // [planet] (in the map's own light too)
   terrain.beyondReach = 0;
   terrain.beyondCopies = true;
   if (haveMap_ && worldBeyond && look == Look::Modern) {
@@ -1830,6 +2076,7 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     const bool sculpted = mapSurround && surround.Usable();
     // (its scenery read the first time it is wanted; where its single trees stand, for the ground's forest)
     if (sculpted && surroundScenery && !surroundSceneryTried_) ReadSurroundScenery();
+    if (overlayOutsideWaits_ && OutsideReady()) PlaceOverlayProps();  // [props]
     const bool sceneryNow = sculpted && surroundScenery && !surroundCells_.empty();
     surround.treesFrom = sceneryNow ? surroundTrees_[0] : 0.0f;
     surround.treesTo = sceneryNow ? surroundTrees_[1] : 0.0f;
@@ -1914,19 +2161,20 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
   // (photomode) a moment of the picture's own: this frame's hour and weather, the game's own moved on and kept aside
   if (moment.on && look == Look::Modern) PutMomentIn(time, clock);
   // [seasons] an autumn map's weather draws from the autumn climate where the host leaves it temperate (AdvanceWeather)
-  const Climate climateNow = seasonOpen_ == Season::Autumn && climate == Climate::Temperate ? Climate::Autumn : climate;
+  const Climate climateNow = ClimateNow();
   if (timeOfDay >= 0 && look == Look::Modern) {
     // the weather: what it is by itself, its clouds, and what it has done to surfaces by now
     float flash = 0;
     uint32_t stroke = 0;
     const float dt = momentShown_ ? 0.0f : AdvanceWeather(time, clock);  // (photomode: with a moment, PutMomentIn moved it on)
-    flash = LightningAt(weatherSeed, clock, rain, &stroke);
+    // ([planetair] a planet's lightning without rain: as a storm's of that strength, a stroke every 22 s to a minute and a half)
+    flash = LightningAt(weatherSeed, clock, planetWeather && planet.dryLightning > 0 ? std::max(rain, 0.7f + 0.3f * planet.dryLightning) : rain, &stroke);
     // (the tracks in it: falling snow covers them again in about a minute and a half of heavy fall)
     tracksCovering_ = snow > 0 ? dt * snow / 90 : 0;
     decals.snowLying = snowLying;
     decals.snowing = snow;
     const float cover = std::max({cloudCover, SetIn(rain) * (0.8f + 0.2f * rain), SetIn(snow) * (0.75f + 0.2f * snow), fog * 0.6f});  // ([onset])
-    skyLight = SkyAt(timeOfDay, cover, skyTables && look == Look::Modern);
+    skyLight = planet.Sky(timeOfDay, cover, skyTables && look == Look::Modern, planetWeather);
     // [stormcells] (Chris, 2026-11-06: "lets do separate tall towers") a storm's sky dark of itself, slate grey, the sun's
     // glow round it dimmed: with the 3D clouds' cells standing apart, what shows between them is a storm's sky, not a fair one
     if (stormCells && volumetricClouds) {
@@ -1969,41 +2217,57 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
       Vec3 foot = placing.target + Vec3{(WeatherDraw(weatherSeed, stroke, 71) - 0.5f) * 2 * reach, 0, (WeatherDraw(weatherSeed, stroke, 73) - 0.5f) * 2 * reach};
       foot.y = haveMap_ ? GroundHeight(foot.x, foot.z) : placing.target.y;
       const Vec3 light = Vec3{0.8f, 0.86f, 1.0f} * (flash * 22 / skyLight.exposure);
-      const float top = foot.y + 150, wide = std::max(0.3f, placing.distance * 0.009f);
-      Vec3 from{foot.x + (WeatherDraw(weatherSeed, stroke, 79) - 0.5f) * 40, top, foot.z + (WeatherDraw(weatherSeed, stroke, 83) - 0.5f) * 40};
+      const float top = foot.y + 150;
+      const Vec3 from{foot.x + (WeatherDraw(weatherSeed, stroke, 79) - 0.5f) * 40, top, foot.z + (WeatherDraw(weatherSeed, stroke, 83) - 0.5f) * 40};
       // (the volumetric clouds lit from within where the bolt leaves them, a little up in the layer)
       clouds.boltAt = Vec3{from.x, clouds.Underside(camera.Eye().y) + clouds.Thick() * 0.3f, from.z};  // (cloudzoom: where the march has the layer)
       clouds.boltReach = clouds.Thick() * 0.9f;
       clouds.boltLight = Vec3{0.8f, 0.86f, 1.0f} * (flash * 8 / skyLight.exposure);
-      const int pieces = 18;
-      for (int k = 1; k <= pieces; ++k) {
-        const float t = static_cast<float>(k) / pieces;
-        const uint32_t n = static_cast<uint32_t>(k);
-        Vec3 to = from + (foot - from) * (1.0f / static_cast<float>(pieces - k + 1));
-        if (k < pieces) {  // (a zigzag, smaller toward the ground)
-          const float far = 22 * (0.35f + 0.65f * (1 - t));
-          to.x += (WeatherDraw(weatherSeed, stroke, 100 + n) - 0.5f) * far;
-          to.z += (WeatherDraw(weatherSeed, stroke, 200 + n) - 0.5f) * far;
-        }
-        shafts.AddBolt(from, to, wide, light);
-        shafts.AddBolt(from, to, wide * 5, light * 0.08f);  // (its glow in the wet air)
-        if (k < pieces - 3 && WeatherDraw(weatherSeed, stroke, 300 + n) < 0.3f) {
-          // a branch: three thinner, dimmer pieces off to one side and downward, ending in the air
-          Vec3 at = to;
-          float turn = WeatherDraw(weatherSeed, stroke, 400 + n) * 6.2832f;
-          for (uint32_t b = 0; b < 3; ++b) {
-            const float step = (top - foot.y) / pieces * 0.7f;
-            turn += (WeatherDraw(weatherSeed, stroke, 800 + n * 4 + b) - 0.5f) * 2.2f;  // (it wanders too)
-            const Vec3 next = at + Vec3{std::cos(turn) * step * (0.9f + WeatherDraw(weatherSeed, stroke, 500 + n * 4 + b)),
-                                        -step * (0.5f + 0.8f * WeatherDraw(weatherSeed, stroke, 600 + n * 4 + b)),
-                                        std::sin(turn) * step * (0.9f + WeatherDraw(weatherSeed, stroke, 700 + n * 4 + b))};
-            shafts.AddBolt(at, next, wide * (0.6f - 0.13f * static_cast<float>(b)), light * (0.45f - 0.12f * static_cast<float>(b)));
-            at = next;
+      // [finebolt] a fine one, broken into ever smaller steps, its branches thinning out and fading: a planet's dry lightning
+      // and a storm's (Chris, 2026-12-07: "Yes, storms too")
+      {
+        uint32_t draw = 1000;
+        auto some = [&] { return WeatherDraw(weatherSeed, stroke, ++draw) - 0.5f; };
+        // (a way from a to b, broken at its middle `times` times over; drawn from `width` to `tip` of it, its light to `end`)
+        // (`fade`: the share of it over which it comes out of the haze, thin and faint at first)
+        auto come = [](float s, float fade) {
+          const float t = fade > 0 ? std::clamp(s / fade, 0.0f, 1.0f) : 1.0f;
+          return t * t * (3 - 2 * t);
+        };
+        auto way = [&](Vec3 a, Vec3 b, int times, float bend, float width, float tip, float bright, float end, float fade = 0) {
+          std::vector<Vec3> at{a, b};
+          for (int t = 0; t < times; ++t) {
+            std::vector<Vec3> finer;
+            for (size_t i = 0; i + 1 < at.size(); ++i) {
+              const float far = Length(at[i + 1] - at[i]) * bend;
+              finer.push_back(at[i]);
+              finer.push_back((at[i] + at[i + 1]) * 0.5f + Vec3{some() * far, some() * far * 0.5f, some() * far});
+            }
+            finer.push_back(b);
+            at = std::move(finer);
           }
+          for (size_t i = 0; i + 1 < at.size(); ++i) {
+            const float s = static_cast<float>(i) / static_cast<float>(at.size() - 1);
+            const float in = come(s, fade);
+            shafts.AddBolt(at[i], at[i + 1], width * (1 + (tip - 1) * s) * (0.35f + 0.65f * in), light * (bright * (1 + (end - 1) * s) * in));
+          }
+          return at;
+        };
+        const float thin = std::max(0.1f, placing.distance * 0.0024f), tall = top - foot.y;
+        const std::vector<Vec3> main = way(from, foot, 7, 0.45f, thin * 0.67f, 0.8f, 1, 0.9f, 0.3f);
+        // (its glow in the air, more in wet air: in stretches as long as it is wide, so that it keeps to the trunk from close up too)
+        const size_t stretch = static_cast<size_t>(std::clamp(thin * 11, 1.0f, 8.0f));
+        for (size_t i = 0; i + 1 < main.size(); i += stretch)
+          shafts.AddBolt(main[i], main[std::min(i + stretch, main.size() - 1)], thin * 6, light * (0.05f * (1 + 0.8f * rain) * come(static_cast<float>(i + stretch / 2) / static_cast<float>(main.size()), 0.45f)));
+        for (size_t i = 30; i + 12 < main.size(); i += 6 + static_cast<size_t>((some() + 0.5f) * 14)) {
+          const float turn = some() * 6.2832f, long_ = std::min(tall * (0.10f + 0.22f * (some() + 0.5f)), (main[i].y - foot.y) * 0.8f);  // (its ends stay over the ground)
+          const Vec3 tip = main[i] + Vec3{std::cos(turn) * long_ * 0.8f, -long_ * 0.8f, std::sin(turn) * long_ * 0.8f};
+          const std::vector<Vec3> branch = way(main[i], tip, 5, 0.42f, thin * 0.6f, 0.4f, 0.4f, 0.05f);
+          const float off = turn + some() * 2.4f;
+          way(branch[14], branch[14] + Vec3{std::cos(off) * long_ * 0.35f, -long_ * 0.3f, std::sin(off) * long_ * 0.35f}, 4, 0.42f, thin * 0.4f, 0.4f, 0.2f, 0.03f);
         }
-        from = to;
       }
-      lights.Add(foot + Vec3{0, 3, 0}, 45, Vec3{0.8f, 0.86f, 1.0f} * (flash * 6 / skyLight.exposure));
+      lights.Add(foot + Vec3{0, 3, 0}, 60.0f, Vec3{0.8f, 0.86f, 1.0f} * (flash * 6 / skyLight.exposure));
     }
     // (volume explosions) a nuke's flash lights the sky and everything under it for a moment, as lightning does, and
     // the clouds over it from within (to an eye opened for the night less than lightning: lit as by lightning's measure,
@@ -2047,12 +2311,17 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
                                    : std::min(fog, 0.25f) + 0.15f * std::max(fog - 0.25f, 0.0f);
     c.weather[2] = 0.0035f * fogAll + 0.0007f * rain + 0.0010f * snow;
     c.weather[3] = 0.55f + 0.3f * fogAll;
+    if (planetWeather && planet.smoke + planet.ash > 0) {  // [planetair] (a thin haze with the ash)
+      c.weather[2] += 0.0008f * planet.smoke + 0.0004f * planet.ash;
+    }
+    for (int i = 0; i < 3; ++i) c.planetWater[i] = planet.water[i] - 1;  // [planet] (as made: 0)
     distantLand.thickAir = c.weather[2];  // (beyondland: the weather's own, before a cinematic camera's least)
     // (cinecam) a cinematic camera low over the land sees far toward the horizon: some of the air's haze then, even
     // in clear weather, so that the distance lies back as it does outdoors
     if (camera.cinematic) c.weather[2] = std::max(c.weather[2], cinematicHaze * hazeAmount);  // ([hazeamt])
     // the mist on low ground
     mistNow = mist;
+    planetMist_ = planetSteam_ = 0;
     if (mistNow < 0) {
       auto rise = [](float from, float to, float h) {
         const float t = std::clamp((h - from) / (to - from), 0.0f, 1.0f);
@@ -2066,6 +2335,11 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
       // ([seasons] more in autumn)
       // ([hazeamt] the hour's and the wet ground's by the player's amount; the fog's is the weather's)
       mistNow = byHour * (climateNow == Climate::Dry ? 0.25f : climateNow == Climate::Autumn ? 1.3f : 1.0f) * hazeAmount + 0.5f * (lowFog ? std::min(fog, 0.25f) : fog) + 0.4f * wet * (1 - SetIn(rain)) * hazeAmount;  // ([onset]; [weather] the low fog's below)
+      if (planetWeather) {  // [planetair] (a little of it in the air all over; the most of it drawn where it lies, planet_air.h)
+        mistNow += 0.4f * planet.mist * byHour;
+        planetMist_ = planet.mist * std::min(byHour * 2, 1.0f) * (1 - 0.7f * SetIn(rain));
+        planetSteam_ = planet.steam * std::clamp(wet * 1.6f - 0.3f, 0.0f, 1.0f) * (1 - SetIn(rain)) * (1 - SetIn(snow));
+      }
       mistNow = std::clamp(mistNow * (1 - 0.5f * rain), 0.0f, 1.0f) * (1 - SetIn(snow));
     } else if (hazeAmount != 1) {
       mistNow = std::min(mistNow * hazeAmount, std::max(mistNow, 1.0f));  // ([hazeamt] a set amount of mist too)
@@ -2512,10 +2786,12 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
       const float reach[3] = {surroundSceneryTo, 0.5f * (surroundSceneryFrom + surroundSceneryTo), surroundSceneryFrom};
       for (int k = 0; k < 3; ++k) {
         if (cell.props[k].empty() || (surroundSceneryTo > surroundSceneryFrom && away > reach[k])) continue;
-        if (cell.group[k] == 0xffffffffu) {
-          cell.group[k] = meshes.AddGroup();
-          for (uint32_t i : cell.props[k]) meshes.AddToGroup(cell.group[k], surroundProps_[i].model, surroundProps_[i].world);
-        }
+        if (cell.group[k] == 0xffffffffu) cell.group[k] = meshes.AddGroup();
+        else if (cell.changed[k]) meshes.ClearGroup(cell.group[k]);
+        if (cell.changed[k])
+          for (uint32_t i : cell.props[k])
+            if (!surroundHidden_.count(i)) meshes.AddToGroup(cell.group[k], surroundProps_[i].model, surroundProps_[i].world);
+        cell.changed[k] = false;
         meshes.ListGroupApart(cell.group[k]);
         surroundPropsListed += static_cast<int>(cell.props[k].size());
       }
@@ -2554,6 +2830,31 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     meshes.Add(model, Mat4::FromTRS(g.position, turn, model->scale * 1.01f), {0.6f, 0.6f, 0.6f}, 1, nullptr, &g.tint);
     if (ghostLook == 1) meshes.SeeThroughGhost();  // [glitches]
   }
+  for (const Figure& f : figures) {  // [maptool]
+    if (f.hidden) continue;  // [deathtest]
+    const Model* model = models.Unit(f.unit, f.original);
+    if (!model->ok) continue;
+    const Quat turn{0, std::sin(f.heading * 0.5f), 0, std::cos(f.heading * 0.5f)};
+    Pose pose;
+    pose.now = pose.next = f.pose.data();
+    pose.nowCount = pose.nextCount = f.pose.size();
+    const bool posed = !f.pose.empty() && f.pose.size() == model->bones.size();
+    meshes.Add(model, Mat4::FromTRS(f.position, turn, model->scale), f.color, 1, posed ? &pose : nullptr);
+    // [unitlights] its lights at night as in a game, and what lights_show draws over them
+    const bool marked = lightMarks.unit.empty() || lightMarks.unit == f.unit;
+    lampAlone_ = marked && lightMarks.alone ? lightMarks.light : -1;
+    AddLamps(model, f.position, turn, posed ? &pose : nullptr, &f.color, 0, FigureStructure(f.unit));
+    lampAlone_ = -1;
+    if (marked && lightMarks.show) DrawFigureLights(f);
+  }
+  if (!standingHidden)  // [ownmap]
+    for (const Figure& f : standing) {
+      const Model* model = FigureModel(f);
+      if (!model || !model->ok) continue;
+      const Quat turn{0, std::sin(f.heading * 0.5f), 0, std::cos(f.heading * 0.5f)};
+      meshes.Add(model, FigurePlace(f, *model), f.color);
+      if (!f.wreck) AddLamps(model, f.position, turn, nullptr, &f.color, 0, FigureStructure(f.unit));
+    }
   // what the script places that is an ordinary model (the others are drawn after the water, placed.h)
   for (const PlacedMesh& p : placed) {
     if (p.hidden || PlacedMeshes::Flat(p.shader)) continue;
@@ -2568,6 +2869,7 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     meshes.Add(model, at, p.color);
   }
   // the interface's pictures on the ground, for this frame
+  if (!photoDecals.empty()) userDecals.insert(userDecals.end(), photoDecals.begin(), photoDecals.end());  // [ownmap] (taken off again below)
   for (const UserDecal& d : userDecals) {
     if (d.texture.empty() || d.sizeX <= 0 || d.sizeZ <= 0) continue;
     const gfx::Texture t = textures.Get(d.texture, gfx::Texture{});
@@ -2575,6 +2877,7 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     const float y = haveMap_ ? GroundHeight(Clamp(d.x, 0, static_cast<float>(map.width)), Clamp(d.z, 0, static_cast<float>(map.height))) : 0;
     decals.AddMark(t, {d.x, y, d.z}, d.sizeX, d.sizeZ, 0);
   }
+  userDecals.resize(userDecals.size() - photoDecals.size());
   // (0xAARRGGBB to the debug drawing's 0xAABBGGRR)
   // ([ghostnight] the interface's guide lines and rings are of one strength, plain by day; in the night's picture, which
   // is shown many times brighter, a ghost's outline burned with a wide halo: the night's dimming of glowing things, as
@@ -2594,6 +2897,7 @@ void World::Begin(const Camera& cam, int width, int height, float time, double c
     } else if (l.width > 1.25f) draw.WideLine(l.a + lift, l.b + lift, swapped(l.color), l.width);
     else draw.Line(l.a + lift, l.b + lift, swapped(l.color));
   }
+  for (const Line& l : photoLines) draw.WideLine(l.a, l.b, swapped(l.color), l.width, 1.5f);  // [ownmap]
   for (const Ring& r : rings) {
     // along the ground, in as many pieces as its size asks for
     const int pieces = std::clamp(static_cast<int>(r.radius * 2), 24, 160);
@@ -2629,7 +2933,7 @@ int World::PropCellAt(const Mat4& world) const {
 // Puts a prop that has a model into its square's list (`key`: its index in props_, or a made one's
 // entity id), and takes one out again.
 void World::ListProp(PlacedProp* prop, uint32_t key, bool made) {
-  prop->cell = prop->model ? PropCellAt(prop->world) : -1;
+  prop->cell = prop->model && (made || !propsHidden_.count(key)) ? PropCellAt(prop->world) : -1;  // ([props] not one our overlay takes away)
   if (prop->cell < 0) return;
   PropCell& cell = propCells_[static_cast<size_t>(prop->cell)];
   cell.changed = true;
@@ -2671,6 +2975,12 @@ void World::ReadSurroundScenery() {
   const float w = static_cast<float>(map.width), h = static_cast<float>(map.height);
   std::unordered_map<std::string, const Model*> kindModels;
   std::unordered_map<uint64_t, uint32_t> cellOf;  // (a square's number among surroundCells_, by its column and row)
+  std::unordered_map<std::string, uint32_t> kindNumbers;  // [props]
+  auto kindNumber = [&](const std::string& blueprint) {
+    const auto [it, fresh] = kindNumbers.emplace(blueprint, static_cast<uint32_t>(surroundKinds_.size()));
+    if (fresh) surroundKinds_.push_back(blueprint);
+    return it->second;
+  };
   int inside = 0, unread = 0, trees = 0;
   std::vector<int> treesIn;  // [surshadow] (checks: the trees in each square, MOHO64_DEBUG_SURROUND_TREES)
   float farthestTree = 0;
@@ -2691,28 +3001,15 @@ void World::ReadSurroundScenery() {
                                    {p.axisX.y * s.x, p.axisY.y * s.y, p.axisZ.y * s.z, y},
                                    {p.axisX.z * s.x, p.axisY.z * s.y, p.axisZ.z * s.z, p.position.z},
                                    {0, 0, 0, 1}}}};
-    const int cx = static_cast<int>(std::floor(p.position.x / kSurroundCell)), cz = static_cast<int>(std::floor(p.position.z / kSurroundCell));
-    const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32 | static_cast<uint32_t>(cz);
-    auto found = cellOf.find(key);
-    if (found == cellOf.end()) {
-      found = cellOf.emplace(key, static_cast<uint32_t>(surroundCells_.size())).first;
-      surroundCells_.push_back({{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}, {}, {0xffffffffu, 0xffffffffu, 0xffffffffu}});
-    }
-    SurroundCell& cell = surroundCells_[found->second];
-    Vec3 centre;
-    float radius;
-    Sphere(model, placed.world, &centre, &radius);
-    cell.lo = {std::min(cell.lo.x, centre.x - radius), std::min(cell.lo.y, centre.y - radius), std::min(cell.lo.z, centre.z - radius)};
-    cell.hi = {std::max(cell.hi.x, centre.x + radius), std::max(cell.hi.y, centre.y + radius), std::max(cell.hi.z, centre.z + radius)};
-    // (which lot: by its number, scattered, the same every time)
-    cell.props[(static_cast<uint32_t>(surroundProps_.size()) * 2654435761u >> 13) % 3].push_back(static_cast<uint32_t>(surroundProps_.size()));
     surroundProps_.push_back(placed);
+    surroundKind_.push_back(kindNumber(p.blueprint));
+    ListSurroundProp(static_cast<uint32_t>(surroundProps_.size() - 1), &cellOf);
     // (a tree, as the map's are told: it sways and stands a world unit high or more)
     const float tall = (model->boundsMax.y - model->boundsMin.y) * Length(Vec3{placed.world.m[0][1], placed.world.m[1][1], placed.world.m[2][1]});
     if (!model->lods.empty() && model->lods[0].sway > 0 && tall >= 1.0f) {
       ++trees;
       if (treesIn.size() < surroundCells_.size()) treesIn.resize(surroundCells_.size(), 0);  // [surshadow] (checks)
-      ++treesIn[found->second];
+      ++treesIn[static_cast<size_t>(surroundProps_.back().cell)];
       const float dx = std::max({-p.position.x, p.position.x - w, 0.0f}), dz = std::max({-p.position.z, p.position.z - h, 0.0f});
       farthestTree = std::max(farthestTree, std::sqrt(dx * dx + dz * dz));
     }
@@ -2741,6 +3038,28 @@ void World::ReadSurroundScenery() {
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
 }
 
+void World::ListSurroundProp(uint32_t slot, std::unordered_map<uint64_t, uint32_t>* cellOf) {
+  PlacedProp& placed = surroundProps_[slot];
+  const int cx = static_cast<int>(std::floor(placed.world.m[0][3] / kSurroundCell)), cz = static_cast<int>(std::floor(placed.world.m[2][3] / kSurroundCell));
+  const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32 | static_cast<uint32_t>(cz);
+  auto found = cellOf->find(key);
+  if (found == cellOf->end()) {
+    found = cellOf->emplace(key, static_cast<uint32_t>(surroundCells_.size())).first;
+    surroundCells_.emplace_back();
+    surroundCells_.back().lo = {1e30f, 1e30f, 1e30f};
+    surroundCells_.back().hi = {-1e30f, -1e30f, -1e30f};
+  }
+  SurroundCell& cell = surroundCells_[found->second];
+  Vec3 centre;
+  float radius;
+  Sphere(placed.model, placed.world, &centre, &radius);
+  cell.lo = {std::min(cell.lo.x, centre.x - radius), std::min(cell.lo.y, centre.y - radius), std::min(cell.lo.z, centre.z - radius)};
+  cell.hi = {std::max(cell.hi.x, centre.x + radius), std::max(cell.hi.y, centre.y + radius), std::max(cell.hi.z, centre.z + radius)};
+  cell.props[SurroundLot(slot)].push_back(slot);
+  cell.changed[SurroundLot(slot)] = true;
+  placed.cell = static_cast<int>(found->second);
+}
+
 // [surahead] The surround read ahead is taken (waited for, where its thread is not done): from here the surround is the
 // frame's own again. Says how long the reading took beside the load and how long this waited.
 void World::TakeSurroundAhead() {
@@ -2760,6 +3079,8 @@ void World::ForgetSurroundScenery() {
       if (group != 0xffffffffu) meshes.ClearGroup(group);
   surroundCells_.clear();
   surroundProps_.clear();
+  surroundKinds_.clear();
+  surroundKind_.clear();
   surroundSceneryTried_ = false;
   surroundTrees_[0] = surroundTrees_[1] = 0;
 }
@@ -2920,7 +3241,7 @@ void World::ChangeGround(const std::vector<FrameGroundChange>& changes) {
       for (int x = x0; x <= x1; ++x) {
         const float h = c.heights[static_cast<size_t>(z - c.z0) * static_cast<size_t>(across) + static_cast<size_t>(x - c.x0)];
         map.heights[static_cast<size_t>(z) * static_cast<size_t>(map.width + 1) + static_cast<size_t>(x)] =
-            static_cast<uint16_t>(std::clamp(h / map.heightScale, 0.0f, 65535.0f));
+            static_cast<uint16_t>(std::clamp(lift.On() ? h / map.heightScale + static_cast<float>(lift.Raw(x, z)) : h / map.heightScale, 0.0f, 65535.0f));
       }
     bool joined = false;
     for (Rect& d : dirty)
@@ -2934,10 +3255,305 @@ void World::ChangeGround(const std::vector<FrameGroundChange>& changes) {
   }
   for (const Rect& d : dirty) {
     // ([terraform] with the file's heights: the ground's stored normals follow the change, terrain.h's normalsFollow)
-    terrain.HeightsChanged(d.x0, d.z0, d.x1, d.z1, heightsAtOpen_.size() == map.heights.size() ? &heightsAtOpen_ : nullptr);
+    terrain.HeightsChanged(d.x0, d.z0, d.x1, d.z1, FileHeights());
     // [lightshade] (the ground tables kept of lights that reach there are of the ground as it was)
     lights.GroundChanged(static_cast<float>(d.x0), static_cast<float>(d.z0), static_cast<float>(d.x1), static_cast<float>(d.z1));
   }
+}
+
+void World::SetHeights(int x0, int z0, int x1, int z1, const std::vector<uint16_t>& heights) {  // [sculpt]
+  const size_t across = static_cast<size_t>(x1 - x0 + 1);
+  if (!haveMap_ || x0 < 0 || z0 < 0 || x1 > map.width || z1 > map.height || x0 > x1 || z0 > z1 || heights.size() != across * static_cast<size_t>(z1 - z0 + 1)) return;
+  // what stands there, with how high the ground under it was
+  auto there = [&](float x, float z) { return x > static_cast<float>(x0 - 1) && z > static_cast<float>(z0 - 1) && x < static_cast<float>(x1 + 1) && z < static_cast<float>(z1 + 1); };
+  auto ground = [&](float x, float z) { return map.Height(Clamp(x, 0, static_cast<float>(map.width)), Clamp(z, 0, static_cast<float>(map.height))); };
+  std::vector<std::pair<size_t, float>> standing;
+  for (size_t i = 0; i < props_.size(); ++i)
+    if (props_[i].model && there(props_[i].world.m[0][3], props_[i].world.m[2][3])) standing.emplace_back(i, ground(props_[i].world.m[0][3], props_[i].world.m[2][3]));
+  for (Figure& f : figures)
+    if (there(f.position.x, f.position.z)) f.position.y -= ground(f.position.x, f.position.z);
+  for (int z = z0; z <= z1; ++z)
+    std::copy_n(heights.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(z - z0) * across), across,
+                map.heights.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(z) * static_cast<size_t>(map.width + 1) + static_cast<size_t>(x0)));
+  for (const auto& [i, was] : standing) {
+    PlacedProp& p = props_[i];
+    const float moved = ground(p.world.m[0][3], p.world.m[2][3]) - was;
+    if (moved == 0) continue;
+    p.world.m[1][3] += moved;
+    if (p.cell >= 0) propCells_[static_cast<size_t>(p.cell)].changed = true;
+  }
+  for (const auto& [number, s] : overlayStanding_) {  // ([props] ours lean with the ground as it is now)
+    if (s.outside || !there(s.prop.x, s.prop.z)) continue;
+    props_[s.slot].world = OverlayPropWorld(s.prop, *s.model);
+    if (props_[s.slot].cell >= 0) propCells_[static_cast<size_t>(props_[s.slot].cell)].changed = true;
+  }
+  for (Figure& f : figures)
+    if (there(f.position.x, f.position.z)) f.position.y += ground(f.position.x, f.position.z);
+  heightsSet_.push_back({x0, z0, x1, z1});
+}
+
+void World::SetPaint(const GroundPaint& paint, const PaintRect& samples) {  // [paint]
+  if (!haveMap_) return;
+  if (!painted_.Open()) {
+    if (paint.Empty()) return;
+    painted_.Begin(map, paint);
+    paintSet_ = {0, 0, painted_.width - 1, painted_.height - 1};
+    painted_.Lay(paint, paint.All());
+    return;
+  }
+  paintSet_.Take(painted_.Lay(paint, samples));
+}
+
+// [props] (ground_props.h)
+void World::SetOverlayProps(const OverlayProps& props) {
+  if (!haveMap_) return;
+  overlayProps_ = props;
+  PlaceOverlayProps();
+}
+
+void World::RenewProp(const std::string& blueprint) {  // [rocks]
+  const Model* model = models.Made(blueprint);
+  if (!model) return;
+  OverlayProps all = overlayProps_;
+  std::erase_if(overlayProps_.placed, [&](const OverlayProp& p) { return overlayProps_.kinds[p.kind] == blueprint; });
+  if (haveMap_) PlaceOverlayProps();
+  rays.Forget(*model);
+  models.Renew(blueprint);
+  meshes.ModelsRenewed();
+  overlayProps_ = std::move(all);
+  if (haveMap_) PlaceOverlayProps();
+}
+
+// [rocks] A player's own prop in the game: the open map's copy of it.
+std::string World::OwnProp(const std::string& blueprint) const {
+  if (ownPropsBeside.empty() || !blueprint.starts_with(kOwnProps)) return blueprint;
+  const std::string name = blueprint.substr(sizeof kOwnProps - 1);
+  for (const char* folder : {"env/takumi_props/", "overlay/takumi_props/"})
+    if (vfs_->Exists(ownPropsBeside + folder + name)) return ownPropsBeside + folder + name;
+  return blueprint;
+}
+
+bool World::LandThere(float x, float z) const {
+  const float out = std::max({-x, -z, x - static_cast<float>(map.width), z - static_cast<float>(map.height)});
+  return out <= 0 || (mapSurround && surround.Usable() && out < surround.Reach());
+}
+
+std::vector<World::MapPropPlace> World::MapPropsIn(float x0, float z0, float x1, float z1) const {
+  std::vector<MapPropPlace> found;
+  for (size_t i = 0; i < map.props.size() && i < props_.size(); ++i) {
+    const Vec3& at = map.props[i].position;
+    if (at.x >= x0 && at.z >= z0 && at.x <= x1 && at.z <= z1 && props_[i].model && !propsHidden_.count(static_cast<uint32_t>(i))) found.push_back({&map.props[i].blueprint, at.x, at.z});
+  }
+  if (x0 >= 0 && z0 >= 0 && x1 <= static_cast<float>(map.width) && z1 <= static_cast<float>(map.height)) return found;
+  for (size_t i = 0; i < surroundKind_.size(); ++i) {  // (ours come after them)
+    const float x = surroundProps_[i].world.m[0][3], z = surroundProps_[i].world.m[2][3];
+    if (x >= x0 && z >= z0 && x <= x1 && z <= z1 && !surroundHidden_.count(static_cast<uint32_t>(i))) found.push_back({&surroundKinds_[surroundKind_[i]], x, z});
+  }
+  return found;
+}
+
+float World::LandHeight(float x, float z) const {
+  const float w = static_cast<float>(map.width), h = static_cast<float>(map.height);
+  const float out = std::max({-x, -z, x - w, z - h});
+  if (out > 0 && mapSurround && surround.Usable() && out < surround.Reach()) return surround.HeightAt(x, z);
+  return map.Height(Clamp(x, 0, w), Clamp(z, 0, h));
+}
+
+// Where one of ours stands: on the ground there, turned, leant with the slope by its tilt.
+Mat4 World::OverlayPropWorld(const OverlayProp& p, const Model& model) const {
+  const Vec3 slope = Normalize(Vec3{LandHeight(p.x - 1, p.z) - LandHeight(p.x + 1, p.z), 2, LandHeight(p.x, p.z - 1) - LandHeight(p.x, p.z + 1)});
+  const Vec3 up = Normalize(Vec3{0, 1, 0} * (1 - p.tilt) + slope * p.tilt);
+  const Vec3 side = Normalize(Cross(up, Vec3{std::sin(p.heading), 0, std::cos(p.heading)})), ahead = Cross(side, up);
+  const float s = p.size * model.scale;
+  const float y = LandHeight(p.x, p.z) - p.sink * (model.boundsMax.y - std::min(model.boundsMin.y, 0.0f)) * s;
+  return {{{side.x * s, up.x * s, ahead.x * s, p.x}, {side.y * s, up.y * s, ahead.y * s, y}, {side.z * s, up.z * s, ahead.z * s, p.z}, {0, 0, 0, 1}}};
+}
+
+void World::SurroundChanged(uint32_t slot) {
+  const int cell = surroundProps_[slot].cell;
+  if (cell >= 0) surroundCells_[static_cast<size_t>(cell)].changed[SurroundLot(slot)] = true;
+}
+
+void World::SetPropLooks(const PropLooks& looks) {
+  if (&looks != &propLooksGiven) propLooksGiven = looks;
+  PropLooks all = looks;  // [texedit] (a prop's own colour also for what the season draws in its place)
+  for (const auto& [name, look] : looks.by)
+    if (name[0] == '/') {
+      std::string drawn = terrain.SeasonOf().Prop(OwnProp(name + "_prop.bp"));
+      for (char& c : drawn) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (drawn.ends_with("_prop.bp")) all.by.try_emplace(drawn.substr(0, drawn.size() - 8), look);
+    }
+  rays.Recolour(models.SetPropLooks(all));
+  const auto cover = looks.by.find("grass");
+  (cover == looks.by.end() ? PropLook() : cover->second).Shader(grass.coverLook);
+}
+
+void World::PlaceOverlayProps() {
+  overlayOutsideWaits_ = false;
+  HideMapProps();
+  if (overlayProps_.placed.empty() && overlayStanding_.empty()) return;
+  std::vector<std::string> blueprints;
+  for (const std::string& k : overlayProps_.kinds) blueprints.push_back(terrain.SeasonOf().Prop(k));
+  if (overlayStanding_.empty()) models.PrefetchBlueprints(blueprints);
+  std::vector<const Model*> kinds(blueprints.size(), nullptr);  // (looked up when the first of its kind stands)
+  auto kind = [&](uint32_t k) {
+    if (!kinds[k]) kinds[k] = models.Blueprint(blueprints[k]);
+    return kinds[k];
+  };
+  // (gone, or changed: taken away)
+  for (auto it = overlayStanding_.begin(); it != overlayStanding_.end();) {
+    const OverlayStanding& s = it->second;
+    const OverlayProp* p = overlayProps_.Find(it->first);
+    if (p && *p == s.prop && kind(p->kind) == s.model) {
+      ++it;
+      continue;
+    }
+    if (s.outside) {
+      SurroundChanged(s.slot);
+      std::erase(surroundCells_[static_cast<size_t>(surroundProps_[s.slot].cell)].props[SurroundLot(s.slot)], s.slot);
+      surroundProps_[s.slot] = {nullptr, Mat4::Identity()};
+    } else {
+      UnlistProp(&props_[s.slot], s.slot, false);
+      props_[s.slot] = {nullptr, Mat4::Identity()};
+    }
+    overlaySlots_[s.outside].push_back(s.slot);
+    it = overlayStanding_.erase(it);
+  }
+  for (const OverlayProp& p : overlayProps_.placed) {
+    if (overlayStanding_.count(p.number)) continue;
+    const bool outside = p.x < 0 || p.z < 0 || p.x > static_cast<float>(map.width) || p.z > static_cast<float>(map.height);
+    if (outside && !OutsideReady()) {
+      overlayOutsideWaits_ = true;
+      continue;
+    }
+    const Model* model = kind(p.kind);
+    if (!model->ok) continue;
+    std::vector<PlacedProp>& list = outside ? surroundProps_ : props_;
+    std::vector<uint32_t>& slots = overlaySlots_[outside];
+    if (slots.empty()) {
+      slots.push_back(static_cast<uint32_t>(list.size()));
+      list.emplace_back();
+    }
+    const uint32_t slot = slots.back();
+    slots.pop_back();
+    list[slot] = {model, OverlayPropWorld(p, *model)};
+    if (outside) ListSurroundProp(slot, &overlayCellOf_);
+    else ListProp(&props_[slot], slot, false);
+    overlayStanding_.emplace(p.number, OverlayStanding{p, model, outside, slot});
+  }
+  textures.DropFetched();
+}
+
+// The map's own that our overlay takes away: not listed in their squares (ListProp), whatever the simulation does with them.
+void World::HideMapProps() {
+  if (overlayProps_.gone.empty() && propsHidden_.empty() && surroundHidden_.empty()) return;
+  auto place = [](float x, float z) {
+    uint32_t bits[2];
+    std::memcpy(&bits[0], &x, 4);
+    std::memcpy(&bits[1], &z, 4);
+    return static_cast<uint64_t>(bits[0]) << 32 | bits[1];
+  };
+  if (propsByPlace_.empty())
+    for (size_t i = 0; i < map.props.size(); ++i) propsByPlace_.emplace(place(map.props[i].position.x, map.props[i].position.z), static_cast<uint32_t>(i));
+  std::unordered_set<uint32_t> hidden, outside;
+  std::unordered_set<uint64_t> places;
+  for (const OverlayProps::Gone& g : overlayProps_.gone) {
+    const auto [from, to] = propsByPlace_.equal_range(place(g.x, g.z));
+    for (auto it = from; it != to; ++it)
+      if (moho::Vfs::Normalize(map.props[it->second].blueprint) == overlayProps_.kinds[g.kind]) hidden.insert(it->second);
+    if (from == to) places.insert(place(g.x, g.z));
+  }
+  if (!places.empty() && !OutsideReady()) overlayOutsideWaits_ = true;
+  if (!places.empty())  // (the land outside: by their places alone)
+    for (size_t i = 0; i < surroundKind_.size(); ++i)
+      if (places.count(place(surroundProps_[i].world.m[0][3], surroundProps_[i].world.m[2][3]))) outside.insert(static_cast<uint32_t>(i));
+  for (const uint32_t i : hidden)
+    if (!propsHidden_.count(i) && i < props_.size()) UnlistProp(&props_[i], i, false);
+  propsHidden_.swap(hidden);
+  for (const uint32_t i : hidden)
+    if (!propsHidden_.count(i) && i < props_.size()) ListProp(&props_[i], i, false);
+  surroundHidden_.swap(outside);
+  for (const auto* set : {&surroundHidden_, &outside})
+    for (const uint32_t i : *set)
+      if (surroundHidden_.count(i) != outside.count(i)) SurroundChanged(i);
+}
+
+// Does a ray meet a model's box, nearer than *far? Then *far is where.
+bool World::MeetsBox(const Ray& ray, const Model& model, const Mat4& world, float* far) {
+  Vec3 centre;
+  float radius;
+  Sphere(&model, world, &centre, &radius);
+  const Vec3 to = centre - ray.origin;
+  const float along = Dot(to, ray.direction);
+  if (along < -radius || along > *far + radius || Dot(to, to) - along * along > radius * radius) return false;
+  // (its box, in the model's own space)
+  const Mat4 back = Inverse(world);
+  auto into = [&back](Vec3 v, float w) {
+    return Vec3{back.m[0][0] * v.x + back.m[0][1] * v.y + back.m[0][2] * v.z + back.m[0][3] * w, back.m[1][0] * v.x + back.m[1][1] * v.y + back.m[1][2] * v.z + back.m[1][3] * w,
+                back.m[2][0] * v.x + back.m[2][1] * v.y + back.m[2][2] * v.z + back.m[2][3] * w};
+  };
+  const Vec3 o = into(ray.origin, 1), d = into(ray.direction, 0);
+  float in = 0, out = *far + 2 * radius;
+  for (const float* axis : {&o.x, &o.y, &o.z}) {
+    const ptrdiff_t k = axis - &o.x;
+    const float step = std::abs((&d.x)[k]) < 1e-9f ? 1e-9f : (&d.x)[k];
+    const float a = ((&model.boundsMin.x)[k] - *axis) / step, b = ((&model.boundsMax.x)[k] - *axis) / step;
+    in = std::max(in, std::min(a, b));
+    out = std::min(out, std::max(a, b));
+  }
+  if (in > out || in >= *far + 0.5f) return false;
+  *far = in;
+  return true;
+}
+static void BoxCorners(const Model& model, const Mat4& m, Vec3 corners[8]) {
+  for (int i = 0; i < 8; ++i) {
+    const Vec3 p{i & 1 ? model.boundsMax.x : model.boundsMin.x, i & 2 ? model.boundsMax.y : model.boundsMin.y, i & 4 ? model.boundsMax.z : model.boundsMin.z};
+    corners[i] = {m.m[0][0] * p.x + m.m[0][1] * p.y + m.m[0][2] * p.z + m.m[0][3], m.m[1][0] * p.x + m.m[1][1] * p.y + m.m[1][2] * p.z + m.m[1][3],
+                  m.m[2][0] * p.x + m.m[2][1] * p.y + m.m[2][2] * p.z + m.m[2][3]};
+  }
+}
+
+uint32_t World::OverlayPropAt(const Ray& ray, float far) const {
+  uint32_t best = 0;
+  for (const auto& [number, s] : overlayStanding_)
+    if (MeetsBox(ray, *s.model, (s.outside ? surroundProps_ : props_)[s.slot].world, &far)) best = number;
+  return best;
+}
+
+bool World::OverlayPropBox(uint32_t number, Vec3 corners[8]) const {
+  const auto it = overlayStanding_.find(number);
+  if (it == overlayStanding_.end()) return false;
+  BoxCorners(*it->second.model, (it->second.outside ? surroundProps_ : props_)[it->second.slot].world, corners);
+  return true;
+}
+
+// [ownmap]
+const Mat4* World::OverlayPropPlace(uint32_t number) const {
+  const auto it = overlayStanding_.find(number);
+  return it == overlayStanding_.end() ? nullptr : &(it->second.outside ? surroundProps_ : props_)[it->second.slot].world;
+}
+const Model* World::FigureModel(const Figure& f) {
+  if (!f.wreck) return models.Unit(f.unit, f.original);
+  const Model* own = models.RemasteredWreck(f.unit);  // (as PropModel's)
+  return own ? own : models.Wreck(models.Unit(f.unit), false);
+}
+Mat4 World::FigurePlace(const Figure& f, const Model& model) {
+  const Model* unit = f.wreck ? models.Unit(f.unit) : nullptr;  // (a wreck's model has no size of its own: its prop gives it the unit's)
+  return Mat4::FromTRS(f.position, Quat{0, std::sin(f.heading * 0.5f), 0, std::cos(f.heading * 0.5f)}, unit ? unit->scale : model.scale);
+}
+int World::StandingAt(const Ray& ray, float far) {
+  int best = -1;
+  for (size_t i = 0; i < standing.size(); ++i) {
+    const Model* model = FigureModel(standing[i]);
+    if (model && model->ok && MeetsBox(ray, *model, FigurePlace(standing[i], *model), &far)) best = static_cast<int>(i);
+  }
+  return best;
+}
+bool World::StandingBox(size_t which, Vec3 corners[8]) {
+  const Model* model = which < standing.size() ? FigureModel(standing[which]) : nullptr;
+  if (!model || !model->ok) return false;
+  BoxCorners(*model, FigurePlace(standing[which], *model), corners);
+  return true;
 }
 
 void World::AddCombat(FrameCombat&& combat) {
@@ -2953,6 +3569,10 @@ void World::AddCombat(FrameCombat&& combat) {
     p.hits.clear();
     p.impacts.clear();
     p.health.clear();
+  }
+  if (lift.On()) {  // [lift]
+    for (FrameHit& h : combat.hits) lift.Raise(h.position);
+    for (FrameImpact& i : combat.impacts) lift.Raise(i.position);
   }
   for (FrameHit& h : combat.hits) {
     if (h.killing && h.targetKind == 0) debris.Killed(h.target, h);  // [debrisstyle] (which death its baked set plays)
@@ -2985,6 +3605,177 @@ void World::TakeDueCombat(double shown) {
 
 void World::AddPropEvents(const std::vector<FramePropEvent>& events) {
   for (const FramePropEvent& e : events) propEvents_.push_back(e);
+  if (!lift.On()) return;
+  // [lift] (with the ground exactly, as the map's own stand; what is made in the game, a wreck, leans with it too)
+  for (size_t i = propEvents_.size() - events.size(); i < propEvents_.size(); ++i) {
+    FramePropEvent& e = propEvents_[i];
+    if (e.mapIndex >= 0) {
+      e.position[1] += lift.Ground(e.position[0], e.position[2]);
+      continue;
+    }
+    for (auto [place, turn] : {std::pair{e.position, e.orientation}, std::pair{e.posePosition, e.poseOrientation}}) {
+      float up = 0;
+      const Quat q = lift.Lean(place[0], place[2], 1, {turn[0], turn[1], turn[2], turn[3]}, &up);
+      place[1] += up;
+      turn[0] = q.x, turn[1] = q.y, turn[2] = q.z, turn[3] = q.w;
+    }
+  }
+}
+
+// [lift] (world.h, mapOverlay)
+void World::OpenOverlay(const std::string& mapPath) {
+  heightsFile_.clear();
+  lift = GroundLift();
+  levelled_.clear();
+  painted_ = PaintedMasks();  // [paint]
+  paintSet_ = {};
+  overlayProps_ = OverlayProps();  // [props]
+  overlayStanding_.clear();
+  for (auto& slots : overlaySlots_) slots.clear();
+  propsHidden_.clear();
+  surroundHidden_.clear();
+  propsByPlace_.clear();
+  overlayCellOf_.clear();
+  ownPropsBeside.clear();
+  if (!mapOverlay || mapPath.empty()) return;
+  if (overlayFrom.empty()) ownPropsBeside = moho::Vfs::Normalize(mapPath.substr(0, mapPath.find_last_of('/') + 1) + "x"), ownPropsBeside.pop_back();
+  const std::string beside = mapPath.substr(0, mapPath.find_last_of('/') + 1) + "overlay/";
+  std::string why;
+  auto read = [&](const std::string& name) {  // ("": none)
+    if (overlayFrom.empty()) return vfs_->ReadFile(beside + name).value_or(std::string());
+    std::ifstream in(overlayFrom + "/" + name, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  const std::string materials = read("materials.json"), heights = read("heights.bin"), painted = read("paint.bin"), props = read("props.bin");
+  if (!props.empty()) {  // [props] (placed with the map's own)
+    const bool good = overlayProps_.Read(props, map.width, map.height, &why);
+    for (std::string& k : overlayProps_.kinds) k = OwnProp(k);  // [rocks]
+    if (good)
+      printf("render: the map's overlay: %zu props of its own, %zu of the map's not drawn\n", overlayProps_.placed.size(), overlayProps_.gone.size());
+    else
+      fprintf(stderr, "render: the map's overlay: props.bin: %s (not used)\n", why.c_str());
+  }
+  if (!painted.empty()) {  // [paint] (its masks in the place of the map's own)
+    GroundPaint paint;
+    paint.Begin(map.width, map.height);
+    if (!paint.Read(painted, &why)) {
+      fprintf(stderr, "render: the map's overlay: paint.bin: %s (not used)\n", why.c_str());
+    } else if (!paint.Empty()) {
+      PaintedMasks masks;
+      masks.Begin(map, paint);
+      masks.Lay(paint, paint.All());
+      map.maskLow = masks.Dds(false);
+      map.maskHigh = masks.Dds(true);
+      printf("render: the map's overlay: its ground's layers painted\n");
+    }
+  }
+  if (!materials.empty()) {
+    JsonValue json;
+    if (ReadJson(materials, &json, &why)) {
+      terrain.looks = ReadLayerLooks(json);
+      planet = ReadPlanetLight(json["planet"]);
+      SetPropLooks(ReadPropLooks(json["props"]));
+      printf("render: the map's overlay: its ground's values and its planet's light\n");
+    } else {
+      fprintf(stderr, "render: the map's overlay: materials.json: %s (not used)\n", why.c_str());
+    }
+  }
+  if (heights.empty()) return;
+  moho::MapOverlay overlay;
+  overlay.Begin(map.width, map.height, map.heights.data());
+  if (!overlay.ReadHeightsFrom(heights, &why)) {
+    fprintf(stderr, "render: the map's overlay: heights.bin: %s (the map's own ground is drawn)\n", why.c_str());
+    return;
+  }
+  std::vector<int16_t> differences(map.heights.size(), 0);
+  std::vector<uint16_t> ours = map.heights;
+  HeightRect changed{map.width, map.height, 0, 0};
+  size_t at = 0;
+  for (int z = 0; z <= map.height; ++z)
+    for (int x = 0; x <= map.width; ++x, ++at) {
+      const int d = overlay.Difference(x, z);
+      if (!d) continue;
+      differences[at] = static_cast<int16_t>(d);
+      ours[at] = static_cast<uint16_t>(ours[at] + d);  // (ReadHeights: the sum is in range)
+      changed = {std::min(changed.x0, x), std::min(changed.z0, z), std::max(changed.x1, x), std::max(changed.z1, z)};
+    }
+  if (changed.x0 > changed.x1) return;
+  heightsFile_.swap(map.heights);
+  map.heights.swap(ours);
+  lift.Begin(&map, std::move(differences));
+  for (MapProp& p : map.props) p.position.y += lift.Ground(p.position.x, p.position.z);
+  heightsSet_.push_back(changed);  // (the stored normals, which are the file's, brought to these heights by the first frame)
+  printf("render: the map's overlay: its ground raised or lowered within %d, %d to %d, %d\n", changed.x0, changed.z0, changed.x1, changed.z1);
+}
+
+void World::Raise(std::vector<FrameEffectEvent>* events) const {
+  if (!lift.On()) return;
+  for (FrameEffectEvent& e : *events) {
+    if (e.kind != FrameEffectEvent::Create) continue;
+    lift.Raise(e.position);
+    if (e.hasPosition2) lift.Raise(e.position2);
+  }
+}
+
+void World::Raise(Frame* frame) {
+  if (!lift.On()) return;
+  for (FrameUnit& u : frame->units) {
+    if (u.blueprint >= stances_.size()) stances_.resize(static_cast<size_t>(u.blueprint) + 1);
+    Stance& s = stances_[u.blueprint];
+    if (!s.known) {
+      s.known = true;
+      const std::string id = frame->blueprints && u.blueprint < frame->blueprints->size() ? (*frame->blueprints)[u.blueprint] : std::string();
+      BpValue bp;
+      if (!IsStructure(u.blueprint, id) && !id.empty() && dust.readBlueprint(id, &bp)) {
+        s.leans = !(bp["Physics"]["StandUpright"].kind == BpValue::Bool && bp["Physics"]["StandUpright"].boolean);
+        s.half = std::clamp(0.5f * static_cast<float>(std::min(bp["SizeX"].NumberOr(1), bp["SizeZ"].NumberOr(1))), 0.5f, 6.0f);
+      }
+    }
+    float up = lift.At({u.position[0], u.position[1], u.position[2]});
+    if (s.leans && (u.layer & (4 | 8)) == 0) {
+      // (what stands on the ground, or is about to: an aircraft landing comes to lean over its last three units)
+      const float over = u.position[1] - (map.Height(Clamp(u.position[0], 0, static_cast<float>(map.width)), Clamp(u.position[2], 0, static_cast<float>(map.height))) -
+                                          lift.Ground(u.position[0], u.position[2]));
+      const float share = Clamp(1 - over / 3, 0, 1);
+      if (share > 0) {
+        float corners = 0;
+        const Quat was{u.orientation[0], u.orientation[1], u.orientation[2], u.orientation[3]};
+        const Quat q = Nlerp(was, lift.Lean(u.position[0], u.position[2], s.half, was, &corners), share);
+        up += (corners - up) * share;
+        u.orientation[0] = q.x, u.orientation[1] = q.y, u.orientation[2] = q.z, u.orientation[3] = q.w;
+      }
+    }
+    u.position[1] += up;
+  }
+  for (FrameProjectile& p : frame->projectiles) {
+    lift.Raise(p.position);
+    if (p.hasPrevious) lift.Raise(p.previous);
+  }
+  for (FrameBeam& b : frame->beams) {
+    lift.Raise(b.start);
+    lift.Raise(b.end);
+  }
+  for (FrameEntity& e : frame->entities) lift.Raise(e.position);
+}
+
+// [lift] A building's ground laid level where the overlay slopes, the first frame it is listed: the simulation's is level there.
+void World::LevelUnder(uint32_t id, const Model* model, Vec3 position, const Quat& orientation) {
+  auto [it, fresh] = levelled_.try_emplace(id, position);
+  if (!fresh && it->second.x == position.x && it->second.z == position.z) return;
+  it->second = position;
+  const Vec3 lo = model->boundsMin * model->scale, hi = model->boundsMax * model->scale;
+  Vec3 across = Rotate(orientation, {1, 0, 0}), along = Rotate(orientation, {0, 0, 1});
+  across.y = along.y = 0;
+  const float halfAcross = std::max(std::fabs(lo.x), std::fabs(hi.x)), halfAlong = std::max(std::fabs(lo.z), std::fabs(hi.z));
+  if (std::max(halfAcross, halfAlong) < 0.75f) return;  // (a wall's piece: each stands at its own height)
+  GroundLift::Change c;
+  if (!lift.Level(position, Normalize(across), Normalize(along), std::min(halfAcross, 12.0f) + 0.5f, std::min(halfAlong, 12.0f) + 0.5f, &c)) return;
+  std::vector<uint16_t> heights;
+  size_t i = 0;
+  for (int z = c.z0; z <= c.z1; ++z)
+    for (int x = c.x0; x <= c.x1; ++x, ++i)
+      heights.push_back(static_cast<uint16_t>(std::clamp(map.heights[static_cast<size_t>(z) * static_cast<size_t>(map.width + 1) + static_cast<size_t>(x)] + c.moved[i], 0, 65535)));
+  SetHeights(c.x0, c.z0, c.x1, c.z1, heights);
 }
 
 bool World::PileKind(const std::string& unitId) {  // [debrispile]
@@ -3664,12 +4455,8 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
         if (u.dead || !u.Seen() || u.blueprint >= frame.blueprints->size()) continue;
         // (a personal shield: the script has set a shield's mesh on the unit, or the unit's blueprint has
         // a look of its own for one, Display.PersonalShield)
-        bool personal = false;
-        if (u.mesh && u.mesh < frame.blueprints->size()) {
-          std::string set = (*frame.blueprints)[u.mesh];
-          for (char& c : set) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-          personal = set.find("shield") != std::string::npos;
-        }
+        const bool personal0 = (MeshName(frame, u.mesh) & 2) != 0;  // [meshnames]
+        bool personal = personal0;
         const std::string& id = (*frame.blueprints)[u.blueprint];
         if (!personal && u.hasShield && !id.empty()) personal = models.PersonalShield(id).any;
         if (!personal) continue;
@@ -3858,6 +4645,7 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
                              : Known(unitModels_, u.blueprint, frame.blueprints->size(), [&] { return models.Unit(blueprint); });
     if (freshModel && debrisWarm_ && model) debris.Warm(model);  // [groundfix] (a kind first drawn: where its paint glows, read ahead)
     // [underfoot] a structure standing or being built (seen, or as last seen): the map's decor under it taken away
+    if (building && model && model->ok && lift.On()) LevelUnder(u.id, model, position, orientation);  // [lift]
     if (building && model) ClearUnderStructure(u.id, model, position, orientation);
     // Its bars, as the original draws them (Chris's pictures of it, 2026-10-13): the life bar under
     // the unit, about as wide as the unit, black with a filling that is green, yellow at middling
@@ -3960,7 +4748,9 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
         tracks.Add(u.id, position, std::clamp(std::max(size.x, size.z) * 0.42f, 0.35f, 12.0f));
       }
       // (deep tracks: what drives or walks on the ground presses it, as the army sees it go)
-      if (deepNow_ && !u.dead && u.Seen() && fractionComplete >= 1) PressUnit(u, frame, blueprint, model, position, orientation);
+      // [nopress] (the cost map of 2026-12-04: the tracks' share of the unit loop was 4.6 % of the frames' thread, most of
+      // a late game's units being structures) a structure lays no track: not asked
+      if (deepNow_ && !building && !u.dead && u.Seen() && fractionComplete >= 1) PressUnit(u, frame, blueprint, model, position, orientation);
       // [lift] what floats rides the waves in the picture alone (ocean.h, Ocean::BobAt; World::oceanLift): a ship or a hover
       // unit on the water rises and falls with the long waves under it and pitches and rolls with their slopes; its place in
       // the game, its picking, its icon, its life bar and its wake stay where the game has it
@@ -4008,11 +4798,7 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
       // a personal shield: the script has set a shield's mesh on the unit (the name says so; FAF
       // sets other meshes on units too)
       bool shielded = false;
-      if (u.mesh && u.mesh < frame.blueprints->size() && fractionComplete >= 1 && u.Seen()) {
-        std::string set = (*frame.blueprints)[u.mesh];
-        for (char& c : set) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        shielded = set.find("shield") != std::string::npos;
-      }
+      if (fractionComplete >= 1 && u.Seen()) shielded = (MeshName(frame, u.mesh) & 2) != 0;  // [meshnames]
       // (a shield's last hit, within the second it shows: its age rides on what is built, 3 and a
       // little more, and where it struck on the place a ghost's tint has, which a shielded unit has not)
       // (a mod's own look for its personal shield, Display.PersonalShield: only round its hits, and on a
@@ -4068,11 +4854,7 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
       // [stealthlook] cloaked: the script set its cloak mesh (FAF's '<mesh>_cloak'): its body a see-through shimmer in its
       // faction's shield colour (the original's ShieldCybran for the UEF and Cybran, ShieldAeon for the Aeon and Seraphim)
       bool cloaked = false;
-      if (cloakLook && u.mesh && u.mesh < frame.blueprints->size() && fractionComplete >= 1 && !asRemembered) {
-        std::string set = (*frame.blueprints)[u.mesh];
-        for (char& c : set) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        cloaked = set.size() > 6 && set.compare(set.size() - 6, 6, "_cloak") == 0;
-      }
+      if (cloakLook && fractionComplete >= 1 && !asRemembered) cloaked = (MeshName(frame, u.mesh) & 4) != 0;  // [meshnames]
       const std::string side = cloaked || stealthLook ? UnitFaction(blueprint) : std::string();
       if (cloaked) {
         ++cloakedNow_;
@@ -4118,7 +4900,9 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
       if (outlinesNow_ && u.Seen() && !asRemembered && fractionComplete >= 1 && !allHidden)
         MarkOutline(model, drawAt, IconColor(u.Army(), color), building, u.id, u.blueprint < iconKinds_.size() ? iconKinds_[u.blueprint] : nullptr);
       if (veiled) {  // ([stealthlook] its veil, after its wear: Wear takes the model added last)
-        const Vec3 tint{0.35f, 0.62f, 0.78f};
+        // [violetveil] (a Cybran unit's: the original's violet crackle; the others' the pale cyan shimmer)
+        const bool violet = violetVeil && side == "cybran";
+        const Vec3 tint = violet ? Vec3{0.46f, 0.30f, 0.95f} : Vec3{0.35f, 0.62f, 0.78f};
         // ([veilshake] no key of its own: Chris's second test, 2026-11-04, "stealth overlay shakes units and structures up and
         // down very fast". The veil is the unit's own model again, so with the unit's key it took the unit's place in the
         // motion's memory (MeshRenderer::Prepare keeps one place per key, the last model added under it: the veil, 1.035 the
@@ -4126,7 +4910,7 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
         // higher, and every pixel of it carried that motion: the upscaler's history pulled from above it and the generated
         // frames drew it halfway, a shake up and down at the screen's rate. The veil is see-through and draws no motion of
         // its own (DrawMotion takes the solid models alone), so it needs no key.)
-        meshes.Add(model, Mat4::FromTRS(drawAt, drawTurn, model->scale * 1.035f), color, 1.375f, &pose, &tint, nullptr, 0);
+        meshes.Add(model, Mat4::FromTRS(drawAt, drawTurn, model->scale * 1.035f), color, violet ? 1.4375f : 1.375f, &pose, &tint, nullptr, 0);
         meshes.SeeThroughGhost();
       }
       if (u.fractionComplete >= 1 && u.Seen() && !cloaked) AddLamps(model, drawAt, drawTurn, &pose, &color, u.id, building);  // ([stealthlook] a cloaked one: none)  // ([lift] riding the waves with it)
@@ -4316,6 +5100,11 @@ void World::AddFrame(const Frame& frame, const std::vector<Vec3>& armyColors) {
       Mat4 at = Mat4::FromTRS(position, orientation, p.sized ? 1.0f : model->scale);
       for (int row = 0; row < 3 && p.sized; ++row)
         for (int k = 0; k < 3; ++k) at.m[row][k] *= std::max(p.size[k], 0.0f);
+      if (tryShot != 1 && !original) {  // [effectspage]
+        if (tryShot <= 0) continue;
+        for (int row = 0; row < 3; ++row)
+          for (int k = 0; k < 3; ++k) at.m[row][k] *= tryShot;
+      }
       if (placedDraw.TakeModel(model, at)) continue;  // [pings] (one of the CommandFeedback family: placed.h)
       // what fades with its age (the UEF's build slices: whole for two seconds, then gone at
       // 0.145 a second, the original's numbers) says how much of it is left
@@ -4803,8 +5592,11 @@ float World::ShotDentSize(const std::string& weapon) {
 }
 
 void World::Render() {
+  if (!extraView && !sidePicture && particles.frameViews.empty()) rideViews_.assign(1, view);  // [rideseen] (a frame of one view; of several: world_picture.cpp)
   const bool shadowed = haveMap_ && shadowsOn;
   const Camera& placing = Placing();  // (photomode: a photo's tile places as the whole photo; else the camera itself)
+  if (beforePasses) beforePasses(*device_);  // [unitpaint]
+  if (haveMap_) terrain.ApplyLooks();  // [layerlooks] (it dispatches: before any pass)
   post.glow = bloom ? 0.5f * std::max(bloomIntensity, 0.0f) / 1.5f : 0.0f;  // (the player's bloom options)
   // (and the original look's own bloom, as the original makes it: the same options, the map's Bloom)
   post.originalBloom.on = bloom && look == Look::Original;
@@ -5603,6 +6395,8 @@ void World::Render() {
       volumes.Draw(view, post.Depth(), camera.zNear);
     }
     if (buildNow_ && hide.find("particles") == std::string::npos) build.Draw(view, post.Depth(), camera);  // (buildfx: the sparks)
+    if ((planetMist_ > 0 || planetSteam_ > 0) && planetWeather && look == Look::Modern && view.constants.skyZenith[3] > 0.5f)
+      planetAir.DrawVapour(view, camera, post.Depth(), planetMist_, planetSteam_);  // [planetair]
     Stage("lamp shafts");
     shafts.Draw(view, post.Depth(), camera.zNear);
     if (exhaustsNow_ && hide.find("bands") == std::string::npos) {  // (unitsfx: the real exhausts' plumes)
@@ -5683,6 +6477,13 @@ void World::Render() {
   falling.steadyPace = fallSteadyPace;
   falling.highFade = fallFadeHigh;  // [fallhigh]
   if (view.constants.skyZenith[3] > 0.5f) falling.Draw(view, fall, rain, snow, litRain && look == Look::Modern);
+  // [planetair] (the rain washes the ash out of the air; ash comes in slow waves of some minutes, never none)
+  if (planetWeather && (planet.ash > 0 || planet.crystalDust > 0) && look == Look::Modern && view.constants.skyZenith[3] > 0.5f) {
+    planetAir.pixelScale = falling.pixelScale;
+    planetAir.windowShare = falling.windowShare;
+    const float wave = 0.75f + 0.25f * static_cast<float>(std::sin(clock_ * 0.021) * std::cos(clock_ * 0.0083));
+    planetAir.Draw(view, fall, planet.ash * wave * (1 - 0.9f * std::clamp(rain, 0.0f, 1.0f)), planet.crystalDust);
+  }
   if (rainSplashes && look == Look::Modern && view.constants.skyZenith[3] > 0.5f && rain > 0) {  // (reading the depth)
     post.BeginColorOnly();
     lights.Bind();
@@ -5714,7 +6515,7 @@ void World::Render() {
     outlines.Masks(&meshes, screenView_, post.Depth(), view.width, view.height, camera.zNear, temporalNow_);
   }
   Stage("finishing (exposure, bloom)");
-  post.shown = !meshes.motion ? gfx::Texture{} : motionView == 5 ? post.Reactive([&] { falling.DrawReactive(view); }) : motion.Check(motionView, view, post.Color());
+  post.shown = !meshes.motion ? gfx::Texture{} : motionView == 5 ? post.Reactive([&] { falling.DrawReactive(view); planetAir.DrawReactive(view); }) : motion.Check(motionView, view, post.Color());
   if (rayView && rays.Available() && !post.shown) {  // the ray tracing scene's check view (RaysReady above)
     Stage("ray tracing check view");
     lights.Bind();
@@ -5741,7 +6542,7 @@ void World::Render() {
                                     static_cast<float>(map.height), terrain.HeightUnit(), 0.5f);
       in.steady = fsr3Steady;
     }
-    in.reactive = post.Reactive([&] { falling.DrawReactive(view); });  // ([rainreactive])
+    in.reactive = post.Reactive([&] { falling.DrawReactive(view); planetAir.DrawReactive(view); });  // ([rainreactive])
     in.jitterX = motion.jitterX;
     in.jitterY = motion.jitterY;
     in.exposure = view.constants.look > 0.5f ? view.constants.modern[2] : 1.0f;

@@ -58,6 +58,7 @@ struct SkyLight {
   // [stormcells] a storm's grey the sky behind the 3D clouds is taken toward (how much: 0..1; its brightness): the cells
   // stand apart, with a storm's sky between them (World sets it)
   float storm = 0, stormGrey = 0;
+  float aurora = 0;  // [planetair] how strong an aurora stands in the north (PlanetLight; 0: none)
 };
 
 // The light at that hour (0..24; 6 sunrise, 12 noon, 18 sunset). The sun rises in the east (+x)
@@ -67,7 +68,8 @@ struct SkyLight {
 // and the more there are the greyer the sky's light is.
 // `tables`: from the tables of the atmosphere (Sky::BuildTables; World::skyTables): light scattered many times
 // over and the planet's shadow, for the fitted sky and the falling light as for the sky drawn.
-SkyLight SkyAt(float hours, float cloudCover = 0, bool tables = false);
+// `sunHeight`: degrees over the horizon at noon ([planet] planet_light.h: another planet's).
+SkyLight SkyAt(float hours, float cloudCover = 0, bool tables = false, float sunHeight = 55);
 // Puts that light into a view's values in place of the map's: the light's direction and colour,
 // the sky's values, the exposure.
 void SetSky(const SkyLight& sky, ViewConstants* constants);

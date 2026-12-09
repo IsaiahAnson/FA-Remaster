@@ -43,6 +43,10 @@ class Vfs;
 struct UnitView;
 }  // namespace moho
 
+namespace render::gfx {
+class Device;
+}
+
 namespace render {
 
 class World;
@@ -315,6 +319,12 @@ class WorldPicture {
   void WaitForNextFrame();
   // For checking: the next DrawToWindow also reads what it shows back into `out` (RGBA bytes).
   void CaptureNextWindowFrame(std::vector<uint8_t>* out);
+  // [panels] (the map tool's; the interface's request 66) What the host draws itself over everything in the window, with the
+  // picture's device: called by every DrawToWindow in the window's pass, after the interface's layer; a photo's own frames
+  // never have it. What it makes on the device is its own. With width 0 (nothing to draw): this device goes (it was lost,
+  // or another function or none is set), and what was made on it is let go of; a later call comes with another device.
+  // Set none before what the function uses goes.
+  void SetWindowPanels(std::function<void(gfx::Device& device, int width, int height)> draw);
   void GameStarted(const moho::Sim& sim);
   // [session] The game's session handed to the map being opened behind, before SwapMap: once the host's simulation is
   // loaded and before its first beat (no beat running: it reads the simulation now). The models the game's first frames
@@ -592,6 +602,19 @@ class WorldPicture {
   // the next map opened. The picture's alone (the simulation keeps the map's blueprints): every player may pick his own.
   // A player's option.
   void SetSeason(Season season);
+  // [lift] Our changes of a map, where it has them (World::mapOverlay: raised ground, its ground's values, its planet's light):
+  // on at first; off, the map is drawn as its file has it. Taken in by Open and BeginMap. The picture's alone: what this class
+  // is given and answers is always the simulation's world, with them as without. A player's option.
+  void SetMapOverlay(bool on);
+  // [planetair] A planet's own weather, where a map's overlay gives it some (ash, crystal dust, an aurora by night): on at
+  // first; false: none of it. At any time.
+  void SetPlanetWeather(bool on);
+  // [freeclock] A host without a simulation (the map tool): the moment shown is the `tick` given and not held to the beats
+  // known, so that water, wind and weather go on. Off at first.
+  void SetFreeClock(bool on);
+  // [deathtest] Called in every frame of the world's (a photo's too) once it has begun, with the moment shown in seconds: the map tool
+  // plays a unit's death there. None: an empty one.
+  void SetPlay(std::function<void(World& world, double seconds)> play);
   // Buildings shown as ghosts while their site is chosen: green where the site is free, red where not.
   struct BuildPreview {
     std::string blueprint;  // the unit's blueprint id ("ueb0101")
@@ -879,7 +902,8 @@ class WorldPicture {
   // and the light settle; the game's own clock and weather go on underneath. With the map's own fixed light (no time of
   // day) the moment is shown anyway: it switches the day on for the picture. The modern look's (the original look has
   // no hours and no weather). Stays until set again or cleared; a photo taken meanwhile shows it settled.
-  void SetPhotoMoment(float hour, int weather, float strength);
+  // ([planetair] `wet`: how wet the ground is, 0..1; under 0: as that weather has it.)
+  void SetPhotoMoment(float hour, int weather, float strength, float wet = -1);
   // The game's own hour and weather in the picture again, at once (the light in the air and the volumetric clouds then
   // settle over a few frames, as they do whenever the weather changes).
   void ClearPhotoMoment();
@@ -918,6 +942,8 @@ class WorldPicture {
   // How far the photo has come, 0..1 (1: done, until taken); 0 when none is being made (back to 0 with TakeDonePhoto
   // false: it could not be made, the card had no room for its picture).
   float PhotoProgress() const;
+  // [maptool] A photo is being made, or is done and waits to be taken. (PhotoProgress is 0 for a photo's first frames too.)
+  bool PhotoAtWork() const;
   // Once the photo is done: its pixels (0xAARRGGBB, rows from the top) and size, handed over (true once). Ask once a frame.
   bool TakeDonePhoto(std::vector<uint32_t>* pixels, int* width, int* height);
   // What the last photo took, for a host's numbers: the seconds its frames took (from StartPhoto to the last read back)

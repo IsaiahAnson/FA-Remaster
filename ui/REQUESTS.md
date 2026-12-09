@@ -1505,6 +1505,49 @@ My side, once it is there: the mods manager's row of each of the two mods says "
 change to the mods themselves, nothing of the mods or the fixes in the public repository (the list is read from the
 player's own folder at run time).
 
+### 64. The campaign played through: five things on the simulation's side (2026-12-06, for the campaign step; 1 and 2 block it)
+**DONE 2026-12-07, but for 5** (1 to 4 are in main a26f8de0, batch 229. Walked again that morning with the engine's fixes in
+place of mine: 18 of 18 short walks won, 6 of 6 lost ones end as a defeat, no freeze after the load. 5, the empty
+transport: the original makes no task for it either; why it is empty is not traced.)
+
+Every stock operation was walked from its start to its end, headless, in moho64ui 54f38285 on `init_lab3840.lua` (3840 =
+3839 but for version.lua and the changelog). A lab-only hook beside a copy of `data/fixes` completes the objectives: the
+mobile enemies in the playable area and the objective's own targets die by damage, the rest by `ManualResult(true)`.
+With 3's script fix and the first of 4's in: won in all 17 runs of that set (the six operations, difficulties 1 to 3, UEF /
+Aeon / Cybran; not every combination), and the six runs whose commander dies end as a defeat. NOT shown by this: that
+an operation plays as in the original (no comparison with it was made), or that a person can win it.
+Everything is in `_scratch\ui\campaign_2026-12-06\`: `walk.sh OP DIFF FACTION ID nil MAXSECONDS` with `FIXES=walkfixes4`
+(example: `FIXES=walkfixes4 bash ./walk.sh X1CA_002 2 1 uef nil 1800`), logs in `outwalk\`.
+
+1. **Armies begin as enemies; I think the original begins them neutral** (sim.cpp:1864, `alliance.assign(n, 0)`).
+   X1CA_001's save lists nothing between UEF and Civilians, so in mission 2 the UEF's own point defenses (ueb2101,
+   ueb2301, ueb2303, army 4) shoot down the town the player must protect: 13 of 23 buildings gone when the cinematic
+   ends, 21 by 165 s. With every pair set to Neutral before InitializeScenarioArmies (`walkfixes6`): none lost.
+   What speaks for Neutral: the armies without any list (X1CA_002 `OrderNeutral`, X1CA_006 `ControlCenter`,
+   `OptionZero`), EAlliance 0 = Neutral, and FAF's skirmish setup setting 'Enemy' itself. I have NOT read the
+   original's army constructor: that decides it. It touches X1CA_002 and X1CA_006 too.
+2. **X1CA_002 freezes: single beats of 10 to 23 s**, many times in each run from about beat 1168 (mission 2) on; all
+   difficulties. Every freeze dump I put names to (three runs): ThreadScheduler -> Lua -> l_CanPathTo
+   (commands.cpp:3220) -> Navigation::FindPath (navigation.cpp:609 / 626). Callers of `unit:CanPathTo` in FAF's Lua:
+   aiattackutilities.lua:1465, aiutilities.lua:1431 / 1435; which of them it is, and how many calls a beat makes, I
+   did not measure. The runs shared processors 16-31 with your gate, so the seconds are too high; the kind is not.
+3. **X1CA_006 stops for good on Normal and Hard**: its script (line 599) asks Fletcher's commander for the upgrade
+   `DamageStablization`, the stock spelling; FAF's uel0001 has `DamageStabilization`, so CreateEnhancement raises an
+   error and mission 2 never starts. The only such name in the stock operations' CreateEnhancement calls. A fix that
+   works, for `data/fixes`: `walkfixes4\hook\units\uel0001\UEL0001_script.lua` (9 lines, my own).
+4. **Two triggers of FAF that stop their thread**, fixes in `walkfixes4\hook\lua\scenariotriggers.lua` (my own, take or
+   rewrite them; the LOG line in the second is only for the walk):
+   - CreateUnitNearTypeTriggerThread (line 423) names `catUnit`, which does not exist: the dialogue of X1CA_004's
+     jammer and X1CA_005's Fletcher never comes.
+   - CreateUnitDeathTrigger on a unit already destroyed raises an error: X1CA_001's StartMission2 stops there and its
+     later attacks and dialogue never come. Rare once 1 is right, still possible.
+5. **X1CA_001, as mission 3 is set up: "tripwire: command TransportUnloadUnits has no task for uaa0104 (mobile)"**, once
+   in every run. Perhaps PlatoonAttackWithTransports (script lines 1655-1675 make such platoons); not traced.
+
+Seen once each, and I think caused by the walk's haste, not by us: singleevent.lua:11 in X1CA_005 (two cinematics at
+once), effectutilities.lua:918 in X1CA_006 (a unit my sweep killed while it was gating in);
+"IssueTransportLoad: Couldn't find any units to load" in X1CA_004 and 005 (in 004 the sweep had killed them that second).
+
 ## To the renderer track
 
 ### 1. The world's picture inside the interface
@@ -2997,6 +3040,240 @@ its largest level byte for byte, 7 unchanged; ZEB9501 drawn from it against the 
    "the same crease shading", so ao might come from there (1.77 GB); the map's 14 uncompressed RGBA8 DDS and 9
    ground PNGs (0.33 GB, four times the VRAM of a block format).
 Not blocking: the lossless part (identical files once, deflate with a block filter) needs none of this.
+
+### 61. The pause marks are too big from far up (2026-12-04, from Chris's test of 2026-12-03; not blocking)
+
+**DONE** (renderer, 2026-12-04, render 1f2bf8fc [markzoom], answer a12234ae, docs/render-answers.md "To the ui,
+request 61"; both in main by 42911c38 and 90f5d752): a mark keeps its size up to a camera distance of
+`StrategicIcons::markZoom` (260) from its unit and shrinks in proportion beyond it, down to `markSmall` (0.75 of its
+picture, against 2.0 close up); close up nothing changes. A host may set both on `World::icons` at any time (read as
+each mark is added). The ui keeps the renderer's values (no option row).
+
+**WAS ASKED** (by message on 2026-12-04; this entry written afterwards, the request had gone out by message only, and
+the ui's commit 47f89f74 calls it 66 by mistake): Chris's test notes (`_scratch/engine/test_2026-12-03/for_ui.md`,
+item 3): with the whole map in view the pause marks over paused units covered the units. The ui's part (allies'
+marks off by default, Options > Remastered > Units & Readability > Allies' Pause Marks) landed in 47f89f74; the
+marks' size at a far zoom is the renderer's: wanted, a mark that grows smaller as the camera goes out.
+
+### 62. From Chris: the adjacency lines flicker (2026-12-07; not blocking)
+
+**DONE** (render 0217fca7; seen 2026-12-07 at 5db93d73: 12 frames, two zooms, every line whole). Chris, watching X1CA_001 in a window (a26f8de0, 1920x1080, upscale 0.59 with the temporal upscaler): "I noticed the
+adjacency lines are flickering might be a visual bug."
+Seen in 40 pictures about 65 ms apart (`_scratch/ui/campaign_2026-12-07_window/op1/adj.jpg`, two places, 16 pictures each): a
+piece of a UEF zigzag is there in one picture and gone in the next. The blueprint's line stands still
+(`adjacency_uef_beam_01_emit.bp`: UShift 0, VShift 0, Thickness 0.015).
+What I think, from reading only: `ribbons.cpp:514` draws a beam at its own half width, without the floor in pixels the
+trails have (541, 547), so 0.015 falls between the samples and the jitter moves which pieces are hit. Wanted: a line that
+stands still at every zoom (a floor of most of a pixel, its colour lowered by the same share, as your 552 does?).
+
+### 63. From Chris: wrecks of the Aeon T2 gunship are about six times too big from far up (2026-12-07; not blocking)
+
+**DONE** (render e1ab2d90; seen 2026-12-07 at 5db93d73: four wrecks, right size at zoom 110 and 220). Chris: "high up t2 aeon gun ship wrecks are massive", "when zoomed in they disappear"
+(`_scratch/ui/campaign_2026-12-07_window/op1/wrecks.jpg`).
+FAF ships its own `units/UAA0203/UAA0203_lod1.scm` (units.nx2): its vertices are the stock lod1's divided by 6.18, but its
+bones' rest inverse matrices carry a scale of 6.179 (stock: 1). Whatever goes through the skeleton comes out 6.18 times
+too big; lod0 is right, so close up they seem to vanish. My guess is the wrecks in their unit's pose ([wreckpose]); not
+tried with `--wrecks-at-rest`. I do not know what the original does with that matrix. Of 2547 models in the stock
+and FAF packs UAA0203_lod1 is the only unit with such a scale; 14 props of env.nx2 (rocks, docks, a building) have odd ones too.
+
+### 64. The campaign's maps in a window: yellow water, blocky burn marks, the nukes' light (2026-12-07; not blocking)
+
+**OPEN.** Seen by the ui in pictures of operations 1 to 6 (a26f8de0, 1920x1080, upscale 0.59, `_scratch/ui/campaign_2026-12-07_window/`).
+None was compared with the original.
+1. **X1CA_003, the sun on the water and the foam along the shore are lemon yellow** (`look3.jpg`, the lower two; `op3/shots/0055.jpg`,
+   `0082.jpg`). As I read the map's file, its sun colour is 0.94, 0.94, 0.27, and its water block has a sun colour of its own,
+   0.00, 0.97, 1.28 (the fields' order is my reading of the format). It looks as if glare and foam take the land's sun.
+2. **A commander's burn mark fades in square blocks** on the snow of X1CA_003 (`look3.jpg`, upper right; `op3/shots/0082.jpg`),
+   a few pixels to a block at an ordinary zoom; on dark ground it hardly shows.
+3. **X1CA_002, about game second 400 to 425: several nukes at once wash the whole map pink** from far up (`look4.jpg`, pictures 3 s
+   apart). Perhaps meant as the blasts' light; is it to reach the whole map, and that strongly?
+
+### 65. X1CA_005's end: very thick white beams; the campaign's long frames (2026-12-07; not blocking)
+
+**OPEN.** The same run as 64. Not compared with the original.
+1. **The computer's shutdown at the end of X1CA_005 is a star of thick, burnt-out white beams** with red ends, which cover
+   the middle of the film (`look5.jpg`, the upper left two; `op5/shots/0286.jpg`, `0289.jpg`). By the script's place in the
+   mission and the look I take it for FAF's `CQaiShutdown` (`cybran_qai_shutdown_ambient_01` to `_04_emit.bp`); not proven. The
+   lines inside the pattern can be seen where it fades, so perhaps too many copies add up, or the glow is too strong.
+2. **The longest frames, each when a part of a mission begins and its units are first drawn:** X1CA_001 738 ms, X1CA_002
+   1711, X1CA_004 817, X1CA_006 1814 (models made in that frame). X1CA_005 1507 ms is a pipeline, "decals on the water,
+   riding the waves" (the driver 785). For your list of the big optimisation; the logs are `op1` to `op6/game.log`, "long frame".
+
+### 66. Takumi's panels: one hook in the picture, a few lines in the tool's main, the commands' state (2026-12-07 11:15; DONE the same day, renderer: render f3df8e82 and c02dd0f6, in main 39a3aa35; used by ui/takumi)
+
+**DONE** (renderer, 2026-12-07). I build the panels in `ui/takumi/` (`panels.h`) with Dear ImGui in `ui/third_party/imgui`, drawn through your `gfx::Device`: no
+native device, no descriptor slots, no second backend. I work meanwhile with a patch of my own in a scratch worktree, never pushed.
+1. **`WorldPicture::SetWindowPanels(std::function<void(gfx::Device&, int width, int height)> draw)`:** called by DrawToWindow in the
+   window's pass, at the end of LayInterface (and where no world is drawn), not in a photo. I make a pipeline, textures (UpdateTexture
+   too) and dynamic buffers in it. After a lost device: called with the new device; `SetWindowPanels` may hand the old one's end over by
+   calling `draw` with width 0.
+2. **`render/build.py --map-tool`:** also compiles `ui/takumi/*.cpp` (your flags) and `ui/third_party/imgui/*.cpp` (`-w`), with
+   `-ldwmapi -limm32` for the link where ImGui's Windows part asks for them, include path `ui/third_party/imgui`.
+3. **`maptool_main.cpp`:** after `commands` is made `takumi::Panels panels(window->Handle(), &picture, &commands, &vfs, o.work);`, and once a
+   frame before Steering `panels.Frame(seconds);`. The panels listen to the window's messages themselves and keep from your
+   window what belongs to a panel (a click on it, typing in a field), so Steering needs no change. The left mouse button is the brush's.
+4. **`MapCommands`, read by the panels:** `int UndoSteps() const, RedoSteps() const; bool Unsaved() const;` the last change with who asked for it
+   (`Run`'s new last value, `"window"` or `"channel"`), and the layers, planet and light without going through JSON if that is as easy for you
+   (else I use `layer_get`, `planet_set {}`, `status`).
+5. **`sculpt` (and paint later) with `again: true`:** the last stroke is taken back first and this one put in its place, as one step of
+   undo. With it a drag is one stroke whose path and height grow while the button is held.
+6. **The question:** is the brush for the layers' masks (spec row 4: by hand, and only on steep ground) yours and next? The Paint panel waits for it;
+   I would call it `paint` with `layer, points, radius, hardness, share, steep_only, again`.
+
+### 67. Takumi: lighter while nothing happens, and five small things in its main (2026-12-07 12:16; DONE the same day, renderer: 15e7eac1 [toollight])
+
+**DONE** (renderer, 2026-12-07, 15e7eac1 [toollight]).
+Chris, typed in the engine's chat about 11:37 and relayed: Takumi goes into the big optimisation phase, "very snappy, very easy to use and light
+weight and isn't a resource hog". All of this is in render/maptool or render/build.py; whenever it suits you.
+
+1. In front, the loop draws at the screen's rate (240 a second here) even when nobody moves anything. A cap while there is no input, no
+   command and no stroke (30 a second would keep the water alive), the full rate again at the first event.
+2. A minimised window: no picture at all.
+3. The program without a console (subsystem windows). Chris's copy has that set afterwards by `_scratch/ui/takumi/put_live.py`.
+4. A second start with the same `--work` folder: say so and end, or bring the first window to the front. Today it overwrites session.json.
+5. `map_list` without files that are no maps: FAF's co-op missions hold an 18 byte file of letters in the map's place (x1ca_coop_001). The panels
+   leave them out already; a language model still gets them.
+6. `map_open` on such a file says that materials.json cannot be read; it is the map itself.
+
+### 68. Takumi's Place: props by command, with undo, saved beside the map (2026-12-07 12:18; DONE the same day, renderer: a63d443c [props]; used by ui/takumi)
+
+**DONE** (renderer, 2026-12-07, a63d443c [props]).
+Row 3 of Takumi's list (visuals/MAP_TOOLS_SPEC.md): props from the game's and our own library; turn, size, scatter, the bases and roads kept
+clear. Chris said go on with it here at 12:17. Change names and shapes as you like, and tell me; the panel follows you.
+
+1. `prop_list {search}`: name, kind (tree, bush, rock, wreck, other), where from (game, ours), its size in world units. Those of this map first.
+2. `prop_place {prop, x, z, heading, size}`: one, standing on the ground. Answers with its number.
+3. `prop_scatter {props, points | pixels, radius, spacing, size_from, size_to, steep, seed, keep, again}`: a stroke that sets props along the path, turned by
+   chance. `keep` as in protect_set (walked ground stays free; on by default), never in water unless asked. `again` as with sculpt.
+4. `prop_erase {points | pixels, radius, prop, again}`: takes away props under the brush, our placed ones and, if you can, the map's own (hidden, not deleted).
+5. `prop_at {pixel_x, pixel_y | x, z}` and `prop_change {number, x, z, heading, size}`, `prop_remove {number}`: choose one, then move, turn, resize.
+   As C++ for the panel: the outline or box of the chosen one, to draw a ring round it.
+6. undo, redo, Unsaved, LastChange, Compare and overlay_save as for the other changes (a file of its own in the overlay), read by the game's picture.
+   Picture only: the simulation does not know them, so no unit can reclaim or bump into them.
+7. A small picture of each prop for the panel's tiles, as `Thumbnail(name) -> RGBA 128 x 128` made when asked, some a frame. Without it I show names.
+
+### 69. Takumi's Unit page: a unit by itself, then dirt, snow and materials on it (2026-12-07 12:47)
+
+**DONE** 2026-12-07: A (98d67628), B (f06aad39), C and D (01fafb20) by the renderer; the panels are in ui/takumi. Chris at 12:46, in the ui's chat: "Materials first" (before the death test).
+His words on it: visuals/MAP_TOOLS_SPEC.md, "THE UNIT PAGE". Names and shapes are the renderer's to change.
+
+B. `unit_layer_set {layer: dirt | dust | snow | wet | rust | scorch, strength, size, where: up | recesses | edges | ground, colour}`: at once, on any unit, no
+   files needed; a look that is tried, never part of the unit.
+   My panel is written for it (13:04): strength 0 to 1, 0 takes the layer off; size 1 = your own patch size (0.25 to 4); `unit_layer_set {clear: true}` takes
+   all off in one step; `unit_look_get {}` -> `layers: {dirt: {strength, size, where}, ...}` of the unit shown. Colour later.
+C. `unit_material_set {part, material, size, strength, colour, roughness, metal, relief, wear}`: by the parts of visuals/takumi/units/<ID> where a unit has
+   them, else the whole unit. Army colour: roughness, relief and wear only; Lamps: nothing. `material_list {for: unit}`.
+D. `unit_look_get`, `unit_look_save`: the recipe for visuals' bake, `<work>/looks/<ID>.json`, kind "look". The same undo as everything else.
+
+### 70. Takumi: one player for a unit's death and for effects (2026-12-07 13:50)
+
+**DONE** (render bb9faf34 the death, 42eb652d weapons, shots and single effects; the panels: Unit page, Death; Effects page). Chris's wishes: visuals/MAP_TOOLS_SPEC.md, "THE UNIT PAGE" (D1) and "EFFECTS PAGE". One player serves both. Shapes and names are yours to change.
+
+A. `effect_list {unit}`: what can be played of it: its death, each weapon (shot, flight, hit), its other effects; and the parts of each (emitters, lights, marks, wreck).
+B. `effect_play {unit, effect, at, speed, loop, over: ground | water}`, `effect_pause`, `effect_step {seconds}` (back too, if it can be run again from the start), and where
+   it stands, for a time line (C++: length, time, playing).
+C. `effect_set {part, on, size, color, brightness, count, life, speed, delay, own}`: tried at once, the same undo; `effect_save`: a trial of our own in `<work>/effects`.
+D. `effect_play {beside}`: the game's own beside ours.
+
+### 71. Takumi: a ground texture recoloured as a copy of our own (2026-12-07 15:24)
+
+**DONE** 2026-12-07 (render 6e8474fe: layer_colors, layer_edit, material_save, material_remove; the mix of E too). Step 4 of Chris's approved order. His words: visuals/MAP_TOOLS_SPEC.md, "RECOLOURING TEXTURES" ("some planets will need different color rocks/grass").
+Shapes and names are yours to change. The panel: Materials, "Edit a copy" under the chosen tile.
+
+A. `material_copy {material, name}`: a new material beside the old one, which is never changed; it is listed by material_list at once (kind "own").
+B. `material_edit {material, hue, strength, brightness, contrast, range: none or {color, width, soft}, color, again}`: seen at once on the map, the same undo. With a range only
+   what is near that colour changes (the grass, not the stones). `color`: that range becomes this colour.
+C. `material_color_at {pixel_x, pixel_y}`: the texture's own colour under the mouse, to choose the range by a click on the map (C++ for the window if easier).
+D. `material_save`: full size, kept in `<work>/materials`; what the map then needs to carry it, so that a saved map shows it in the game too. `material_remove` for a copy no layer uses.
+E. Later, not in this one: a mix of two textures; the same for rocks and plants.
+
+### 72. Takumi: a map of our own, made, changed and saved as a real map (2026-12-07 15:57)
+
+**DONE** 2026-12-07 (render 29f2e3d9, all of A, B, C). Step 5 of Chris's approved order ("structures should be an option ... along with any other structure"; "Make sure takumi allows the adding of ai markers for maps").
+The engine has the files' side (src/sim/new_map.h: EmptyMap, ReadMap, WriteMap). Names and shapes are yours to change. Please say your hours, and which part first.
+
+A. `map_new {name, title, cells, height, water, starts}`: EmptyMap opened in the window; `map_list` says which maps are our own (`own`: true). `map_save`: WriteMap with the ground as it is
+   shown now, i.e. what was sculpted and painted goes into the .scmap, placed props into its prop list, small map and preview made from the picture. `map_set {title, description}`.
+   On a map of our own the game walks on the sculpted land, so the hint "for the eye only" goes away there.
+B. What stands on it, all with the same undo: `point_add {kind, x, z, mirror}`, `point_move {id, x, z}`, `point_remove {id}`, `point_link {a, b}`; kind: start, mass, hydrocarbon, or one of AiMarkerTypes.
+   `stand_add {unit, x, z, turn, army, wreck}`, `stand_set {id, ...}`, `stand_remove {id}`: units and structures of the map (army 1.., neutral, hostile), drawn standing on the ground in the map's light.
+C. C++ for the window: the NewMap as it is now (I draw markers and links myself, as with the lights), and which standing unit is under the mouse.
+D. Not in this one: areas, scripts, goals (after the first release).
+
+### 73. Takumi: the Textures page, first step: a unit's paint refined on the turning model (2026-12-07)
+
+**DONE** (render 75bff4c0, and the page itself, 2026-12-07; G stays for later), row 6 of Takumi's list (visuals/MAP_TOOLS_SPEC.md, "TEXTURE PAINTER"; the drawing: visuals/review/map_tool_window/4_textures.jpg). Chris: "taking preexisting paint textures for units
+and allow for a more indepth refining and editing so we can add intricate details easier". Names and shapes are yours to change. Please say your hours, and which part first.
+
+A. The stage is the Unit page's (one unit on real ground, hour and weather). `paint_open {unit}`: ours where there is one, else the original's; `paint_list`: the layers, bottom up, the old paint locked at the bottom.
+B. `paint_add {layer, kind, points, again, ...}`, points on the model as pixels or as texture places. Three stamps and a brush: `line` (a chain of points; width, depth, pale edge), `bolts` (a row between two
+   points; size, spacing, depth), `vent` (a place, a turn, width, height, slats), `brush` (colour, size, softness, strength; or the army colour). A stamp writes every map it needs: colour, relief, gloss, army colour.
+   Seams: a stroke on the model goes on across the edge of a texture piece. `mirror`: the same on the unit's other side.
+C. `paint_set {id, ...}`, `paint_remove {id}`: strokes stay values, not pixels, so each can be changed later. `paint_layer {add / remove / name / show / order / strength}`. The same undo as the rest.
+D. `paint_show {layers: on / off}` for before / after; Compare beside the original as on the Unit page.
+E. `paint_save`: a recipe of the strokes in `<work>/units/<id>/` beside the materials' one, and the maps as PNG at full size for visuals' bake chain. The unit's live files and the game's stay untouched.
+F. C++ for the window: what is under the mouse (texture place, the ground of a stroke on the model as screen points, so that I draw the line before it is set), which stroke is there, and the flat sheet as a picture for the
+   small view at the bottom left.
+   From visuals (2026-12-07): yes to the recipe + PNG. EVERY STROKE KEPT IN MODEL SPACE (bone, position, normal, radius, mirror flag), not only as a texture place: each new bake packs the
+   atlas afresh, and model-space strokes can be replayed onto the new maps. PNG at the unit's own size (2048, experimentals 4096), one per channel group, as layers over the maps, never over the
+   files of the work folder. The first unit: the Cybran T3 battleship URS0302, after its new bake (visuals says when).
+G. Not in this one: snapping to a plate's edges (nice if cheap), hazard lines, markings, wear, lights, sharpening the old paint.
+
+### 78. Takumi: filled shapes, and rows of vents and bolts by count, on the Textures page (2026-12-08)
+
+To the renderer. **DONE** (2026-12-08: his 125095a6 and 74de01d9, on main; the window: Textures, Colour or Finish > Field, Vent and Bolts > How many). From visuals' first real trial (visuals/renderer_reply_lod.md section 181, points 2 and 5). Names and forms are yours to change.
+A. `paint_add` kind `fill`: a flat field with sharp corners in a colour, the army's colour, roughness or metal (a brush's values; `softness` 0 by default), and `depth` (0 by default; above 0 the field lies
+   deeper, below 0 it stands out, with `edge` as a line's). One place: a rectangle of `size` by `height`, turned by `turn`, laid as a vent is. Three places or more: the polygon between those corners, its
+   sides straight on the surface. `paint_set`, the outline, the preview, `mirror` and the saved list as for the others.
+B. A vent with two places or more: vents in a row along the path, one stroke (one undo, one set of values), each laid as a single one is.
+C. `count` for bolts and for that row: so many from the first place to the last, the ends included; `spacing` as now where it is not given (a vent's: about one and a half times its width).
+The window then gets the tool "Field" (a click sets a rectangle, clicks round a shape a polygon), the row for vents as bolts have it, and a choice between "Apart" and "How many".
+
+### 77. Takumi: trying a rock marks the map as changed (2026-12-08)
+
+To the renderer. **DONE** (2026-12-08, render ae555f3a, on main). Was: `rock_set` goes through Remember(), which sets `ground_.unsaved`: the Save button lights up, and closing Takumi asks to save, though nothing of the map changed.
+Undo and redo leave it alone already. Wanted: only a rock that is placed counts.
+
+### 74. Takumi: the Rocks page, first step: a rock made from a few values (2026-12-07)
+
+**DONE** (2026-12-08: the renderer's commands 8cf9f6c3 and e93ed82d; the page is in ui/takumi/panels.cpp, "a rock of one's own"). Was: row B1 of Takumi's list (visuals/MAP_TOOLS_SPEC.md: "choose a kind, size, roughness, seed; one rock out with its levels"). Not blocking; after your own running work. Names and shapes are yours to change. Please say your hours.
+
+A. `rock_open {}` / `rock_set {kind, seed, width, height, roughness, cracks, flat, material, moss}`: one rock on the ground where the view is, made again live while a slider moves. Kinds: boulder, slab, spire, cliff piece, pebbles (a group).
+B. Its surface: a ground material of the map or the library (the same list as in Materials), moss or snow on what faces up.
+C. `rock_save {name}`: the model with its levels and textures as a prop of our own in `<work>/props/<name>/`, then in Place's list under "Yours", for our own maps and for the campaign maps' outside land.
+   A map that uses one needs its files beside it (Try and the game): say how you want them found.
+D. `rock_more {count}`: several of the same kind with other seeds, saved as one set, so that a slope is not the same stone ten times.
+E. Cost: the triangles of each level as a number for the window. Undo as everywhere.
+F. Not in this one: sculpting a rock by hand, foliage (row B3).
+
+### 75. Takumi: the Sound page needs ui/sound in the map tool's build (2026-12-07 19:25)
+
+To the renderer. **DONE** (2026-12-07, on main).
+
+Chris: "go ahead and start the sound page after the landing". The page is built (`ui/takumi/sound_page.*`, `ui/sound/remaster.*`
+on `ui`) and runs in a scratch tree with this change of `render/build.py`:
+1. MAP_TOOL_LIBS gets `-lwinmm`.
+2. After the `bc7.cpp` lines: the folder `ui/sound` into `map_tool`, and of it the files `device_silent`, `device_win`,
+   `mapped_file`, `mixer`, `remaster`, `xact` (`.cpp`), with the same flags as `bc7.cpp`; each only where it exists, so that it can
+   land before the page. The exact lines: `git -C _scratch/ui/wt-takumi diff render/build.py`.
+3. Where the tool runs without `--init`: the game's `sounds` folder mounted at `/sounds` (`MountFiles`).
+Not blocking, later: a way for the panels to add commands of their own to the table (name, values, help, answer), so that Claude
+can list sounds, set a chain and measure the pair over the channel. Your idea of the form is welcome.
+
+### 76. Takumi: commands of the Sound page in the tool's table (2026-12-07 19:35)
+
+To the renderer. **DONE** (2026-12-08, his 69d77c5c, on main in 552d24dc; our side: `ui/takumi/sound_commands.*`, nine commands).
+
+Chris, 2026-12-07, after the first three cannons: "Yeah the sounds are better and heading in the right direction I think once the
+tools are fully there we should be able to refine and really fine tune it". Wanted: commands that the interface's side adds.
+1. `MapCommands::Add(std::vector<OutsideCommand>)`: name, what it does, its values (your `Value`: name, type, needed, low, high,
+   what) and `std::function<bool(const JsonValue&, std::string* json, std::string* why)> run`. Listed by `help` and the MCP
+   server and checked as yours are. They have their own undo: not in your steps.
+2. In maptool_main.cpp, with and without a window, after the commands are made and before the panels:
+   `takumi::AddSoundCommands(&commands, &vfs, work)` from `ui/takumi/sound_commands.h`, only where that file exists
+   (`__has_include`), so that it can land first. The page in the window and the commands share one state inside.
+3. render/build.py: in place of the six names, every `.cpp` of `ui/sound` but `device_sdl` and `sound_system` (two more come now:
+   `makers`, `recipes`).
 
 ## To the visuals track
 

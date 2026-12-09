@@ -725,6 +725,8 @@ function __fxMakeUnit(id, unitId, path, layer, builder)
   if __fxMakeWeapons then __fxMakeWeapons(u) end
   try('OnCreate')
   if builderObject then try('OnStartBeingBuilt', builderObject, layer) else try('OnStopBeingBuilt', nil, layer) end
+  -- (HARMS unfolds once it has sunk: the stand puts it on the sea floor at once)
+  if __fxMakeWeapons and u.StartSinkingFromBuild and not u.sinkingFromBuild and not u.OpenAnim then try('FinalAnimation') end
   return true
 end
 -- what the stand reads of a unit's blueprint (as the game's blueprint loading makes it)
@@ -988,6 +990,7 @@ struct Weap {
   float tolerance = 0.01f * 3.14159265f / 180;  // FiringTolerance, radians
   float muzzleVelocity = 0, reduceDistance = 0;  // MuzzleVelocity, MuzzleVelocityReduceDistance
   bool gravity = false, tracks = false, highArc = false;  // its shots fall (and are aimed so), home; BallisticArc
+  bool yawOnly = false;  // YawOnlyOnTarget: aimed when its heading is (the Torrent's racks, whose pitch is fixed)
   std::string fireControl = "default";  // the aim controller whose aim is the weapon's (lower case)
   bool onTarget = true;                 // (true without one: a weapon without a turret is always aimed)
 };
@@ -1271,6 +1274,7 @@ struct FxEntities::Impl {
   // Where a unit of that way of moving stands at a place, and in which layer.
   // ([navstand] `onWater`: a structure built on water only, BuildOnLayerCaps: it stands on the water's surface, as the game
   // stands it, not on the sea's bottom under it)
+  float leastAim = 0;  // (LeastAimSpeed)
   float StandHeight(const std::string& motion, float elevation, float x, float z, std::string* layer, bool onWater = false) const {
     const float ground = Ground(x, z);
     const bool wet = water && ground < waterLevel;
@@ -1706,6 +1710,7 @@ struct FxEntities::Impl {
     // turret settles on the angle to the last digit but one, and "more than nought off" stayed true for ever, so it
     // never fired in the stand (visuals, 2026-11-20). The engine's own turret reaches exact nought by the original's
     // arithmetic, digit for digit; the stand's is its own, so it allows a hair: a hundred-thousandth of a radian)
+    if (!heading && w.yawOnly) return 0;
     return std::fabs(WrapPi(now - target)) > std::max(w.tolerance, 1e-5f) ? 1 : 0;
   }
   bool Track(Ent& e, Manip& c, const Weap& w, Vec3 goal, bool raw) {
@@ -2585,10 +2590,10 @@ int ManipSet(lua_State* L) {
       const float yawMin = a * deg, yawMax = b * deg, pitchMin = Num(L, 7) * deg, pitchMax = Num(L, 8) * deg;
       c->hCenter = WrapPi((yawMin + yawMax) / 2);
       c->hHalf = std::fabs(yawMax - yawMin) / 2;
-      c->hSlew = d * deg * 0.1f;
+      c->hSlew = (d > 0 ? std::max(d, m.leastAim) : d) * deg * 0.1f;
       c->pCenter = WrapPi((pitchMin + pitchMax) / 2);
       c->pHalf = std::fabs(pitchMax - pitchMin) / 2;
-      c->pSlew = Num(L, 9) * deg * 0.1f;
+      c->pSlew = (Num(L, 9) > 0 ? std::max(Num(L, 9), m.leastAim) : Num(L, 9)) * deg * 0.1f;
     } else if (name == "SetResetPoseTime") c->resetTicks = static_cast<int>(a * 10);
     else if (name == "SetEnabled") {
       c->enabled = lua_toboolean(L, 4) != 0;
@@ -2627,7 +2632,7 @@ int WeaponNew(lua_State* L) {
   return 1;
 }
 // __fxWeaponSet(weapon, what, ...): 'Target' (has, x, y, z), 'Tolerance' (degrees), 'Shots' (muzzle velocity,
-// reduce distance, falls, homes, high arc), 'FireControl' (label)
+// reduce distance, falls, homes, high arc, yaw only), 'FireControl' (label)
 int WeaponSet(lua_State* L) {
   FxEntities::Impl& m = *FxEntities::Impl::Of(L);
   Weap* w = m.WeaponOf(static_cast<uint32_t>(Num(L, 1)));
@@ -2644,6 +2649,7 @@ int WeaponSet(lua_State* L) {
     w->gravity = lua_toboolean(L, 5) != 0;
     w->tracks = lua_toboolean(L, 6) != 0;
     w->highArc = lua_toboolean(L, 7) != 0;
+    w->yawOnly = lua_toboolean(L, 8) != 0;
   } else if (what == "FireControl") {
     w->fireControl = Lower(Str(L, 3));
   }
@@ -2939,7 +2945,7 @@ bool FxEntities::InitWeapons(std::string* error, float mapWidth, float mapHeight
 }
 
 std::string FxEntities::Order(uint32_t unit, Vec3 target, const std::vector<std::string>& labels, const std::vector<std::string>& manual,
-                              bool stop) {
+                              bool stop, uint32_t targetUnit) {
   Impl& m = *impl_;
   const Ent* e = m.Find(unit);
   if (!m.state || !m.armed || !e) return std::string();
@@ -2961,8 +2967,9 @@ std::string FxEntities::Order(uint32_t unit, Vec3 target, const std::vector<std:
   lua_pushstring(L, join(labels).c_str());
   lua_pushstring(L, join(manual).c_str());
   lua_pushboolean(L, stop);
+  lua_pushnumber(L, targetUnit);
   std::string said;
-  if (lua_pcall(L, 7, 1, 0) == 0) {
+  if (lua_pcall(L, 8, 1, 0) == 0) {
     if (lua_isstring(L, -1)) said = lua_tostring(L, -1);
   } else {
     said = std::string("the order did not run: ") + (lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
@@ -3153,6 +3160,8 @@ void FxEntities::Kill(uint32_t unit, float overkill) {
     lua_pop(L, 1);
   }
 }
+
+void FxEntities::LeastAimSpeed(float degrees) { impl_->leastAim = degrees; }
 
 void FxEntities::SetTarget(uint32_t unit, float health) {
   Impl& m = *impl_;

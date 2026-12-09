@@ -23,6 +23,7 @@
 #include "core/log.h"
 #include "core/trace.h"
 #include "core/speculate.h"
+#include "core/sim_heap.h"
 #include "core/workers.h"
 #include "sim/navigation.h"
 #include "sim/sim.h"
@@ -361,7 +362,8 @@ static bool PathUnitBlockedCore(Unit* u, int x, int z, int flags) {
     // behind ForUnitsInRect, which this used to make here when it was due, is still made here, at the same moment for
     // its other askers.
     NavEnsureUnitGrid(sim);
-    static thread_local std::vector<Entity*> cand;
+    static thread_local simheap::Kept<std::vector<Entity*>> candKept;
+    std::vector<Entity*>& cand = candKept.Get();
     sim.entityGrid().GatherUnitsBox(x0, z0, x1, z1, &cand);
     for (Entity* c : cand) {
       visit(static_cast<Unit*>(c));
@@ -464,7 +466,8 @@ bool UnitInLineCore(Sim& sim, Unit* u, float ax, float az, float bx, float bz, i
     // (Counted on B1, 36000 beats: TryAdvance's lines visited 33 units each by centre, 11 are in the box's cells.) The
     // position grid behind ForUnitsInRect, which this used to make here when it was due, is still made here.
     NavEnsureUnitGrid(sim);
-    static thread_local std::vector<Entity*> cand;
+    static thread_local simheap::Kept<std::vector<Entity*>> candKept;
+    std::vector<Entity*>& cand = candKept.Get();
     sim.entityGrid().GatherUnitsBox(boxMn.x, boxMn.z, boxMx.x, boxMx.z, &cand);
     for (Entity* c : cand) {
       visit(static_cast<Unit*>(c));
@@ -1439,6 +1442,53 @@ void LandNavSetGoalRect(Sim& sim, Unit* u, int x0, int z0, int x1, int z1, bool 
          gc.x, gc.z, u->position.x, u->position.z, x0, z0, x1, z1);
 }
 
+// CAiNavigatorLand::CanPathTo 0x5a3cd0: a path navigator made for the question (0x5ad3e0) and dropped after it, so the
+// unit's own move, its queued search and its state stay as they are. SetCurrentPosition, then 0x5adad0: IgnoreStructures
+// on (+0x16), the start cell, SetGoal 0x5aa120 (its ring test with IgnoreStructures too), RunDirectProbe 0x5aa220 (no
+// search at all when no ring cell fits) and the search's last cell as a position (0x50b0f0). The clusters the search
+// makes are the sim's own, as a queued search's. Mode 0: units do not block.
+bool LandNavCanPathTo(Sim& sim, Unit* u, const int goal[4], Vec3* at) {
+  PathTraveler t;
+  t.unit = u;
+  t.fp = PathFinderFootprint(u);
+  t.fitGrid[0] = FootprintGrid(sim, Bp(u));
+  t.fitGrid[1] = AltFootprintGrid(sim, Bp(u));
+  t.S = std::max(SX(u), SZ(u));
+  t.armyIndex = u->army ? u->army->index : 0;
+  t.anchor = {static_cast<int>(std::nearbyint(u->position.x - std::max<int>(1, t.fp.sizeX) * 0.5f)),
+              static_cast<int>(std::nearbyint(u->position.z - std::max<int>(1, t.fp.sizeZ) * 0.5f))};
+  t.ignoreStructures = true;
+  t.startStandable = false;  // (+0x64 from the finder's ctor; the direct probe never sets it, nor asks it)
+  t.dropSub = u->layer == "Water";
+  std::copy(goal, goal + 4, t.goal);
+  t.goalReachable = false;
+  const PathGrid* g = Grid(sim, u);
+  for (int x = goal[0]; x <= goal[2] && !t.goalReachable; ++x)
+    for (int z = goal[1]; z <= goal[3]; ++z) {
+      if (x != goal[0] && x != goal[2] && z != goal[1] && z != goal[3]) continue;
+      uint8_t caps = g ? g->Caps(x, z) : 0;
+      if (t.dropSub) caps &= static_cast<uint8_t>(~kLayerSub);
+      if (g && FitsCaps(caps, true, false, g->BlockedWater(x, z))) {
+        t.goalReachable = true;
+        break;
+      }
+    }
+  PathCell end{0, 0};  // (the finder's result cell +0x38 before any search)
+  bool ok = false;
+  if (t.goalReachable) {
+    t.useWholeMap = Sim::UseWholeMap(u->army);
+    t.insidePlayable = sim.map() && sim.IsWithin(u->position.x, u->position.z, static_cast<float>(t.S), false);
+    ok = Tables(sim).SearchNow(&t, 500);
+    if (!t.result.empty()) end = t.result.back();
+  }
+  const NamedFootprint& f = Fp(u);
+  at->x = static_cast<float>(end.x) + f.sizeX * 0.5f;
+  at->z = static_cast<float>(end.z) + f.sizeZ * 0.5f;
+  if (const TerrainMap* map = sim.map())
+    at->y = (f.caps & 2) ? map->TerrainHeight(at->x, at->z) : map->SurfaceHeight(at->x, at->z);
+  return ok;
+}
+
 void LandNavStop(Sim& sim, Unit* u) {
   LandNav* n = Nav(u);
   if (!n || !n->active) return;
@@ -1539,7 +1589,8 @@ static void LandNavAheadRun(Sim& sim, const std::vector<Unit*>& all) {
   if (!spec.active() || Dbg() || dbgOn) return;
   if (!sim.entityGrid().ready()) return;
   const uint32_t tick = sim.tick();
-  static thread_local std::vector<Unit*> mine;  // (the sim's own thread: the tasks read it through `items`)
+  static thread_local simheap::Kept<std::vector<Unit*>> mineKept;  // (the sim's own thread: the tasks read it through `items`)
+  std::vector<Unit*>& mine = mineKept.Get();
   std::vector<Unit*>& items = mine;
   items.clear();
   for (Unit* u : all) {
@@ -1567,7 +1618,8 @@ static void LandNavAheadRun(Sim& sim, const std::vector<Unit*>& all) {
   spec.Run(sim.workers(), "navigators' unit tests ahead", tick, items.size(), grain,
            [&](size_t i, ReadLog& log, NavAhead& out) {
              Unit* u = items[i];
-             static thread_local LandNav scratch;
+             static thread_local simheap::Kept<LandNav> scratchKept;
+             LandNav& scratch = scratchKept.Get();
              CopyNavState(scratch, *Nav(u));
              if (scratch.startedThisTick) {  // (as the stage does before Execute)
                scratch.startedThisTick = false;
@@ -1576,7 +1628,8 @@ static void LandNavAheadRun(Sim& sim, const std::vector<Unit*>& all) {
              std::vector<NavQuery>& q = ns.aheadQ[static_cast<size_t>(tl_specWorker)];
              out.w = static_cast<uint32_t>(tl_specWorker);
              out.b = static_cast<uint32_t>(q.size());
-             static thread_local std::vector<const Unit*> logged;
+             static thread_local simheap::Kept<std::vector<const Unit*>> loggedKept;
+             std::vector<const Unit*>& logged = loggedKept.Get();
              logged.clear();
              logged.push_back(u);
              log.Raw(sim.entityGrid().version(0));

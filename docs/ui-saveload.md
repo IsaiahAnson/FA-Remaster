@@ -1,0 +1,107 @@
+# Saved games: the interface's side (ui, 2026-12-06)
+
+The answer to the engine's question 4 (what moho64ui keeps only from past Syncs and events), for `docs/save-load.md`.
+Read in FAF's scripts (3840) and in `ui/`.
+
+## Built (2026-12-07), on for players
+
+Chris, 2026-12-07: "Yes, switch on". `MOHO64UI_SAVES=0` switches it off for a test.
+
+- **A game that cannot be saved** (the engine's block of memory was not free as it started): it plays as an ordinary one;
+  the Esc menu's Save row is greyed and its tooltip says why (`moho64ui_SaveBlocked`, hook `tabs.lua`).
+- **A save that fails** says why in plain words after "Save failed!": the disk too full (with what is free), the folder not
+  writable, or the engine's reason. The old file stays.
+- **The Save and Load windows show each file's size** (hook `filepicker.lua`): a game of 100 minutes with eight AIs is 1 GB.
+
+- **Saving** (`InternalSaveGame`, `GameSession::AskSave`): FAF's own Save window and quick save. The game is written after
+  the next beat, so the orders given before are in it; a paused game's beats count too. The write runs on the beats'
+  thread: the window goes on drawing and the game stands still.
+- **In the file beside the simulation:** the replay header, the mods, the focus army and the speed (the text, read first);
+  every order so far, the sync fields below, the camera, the control groups and an objective's countdown (the data).
+- **Loading** (`LoadSavedGame`, `AskLoad`, `LaunchSaved`): from the main menu, or over a running game, which ends first.
+  The whole file is checked first (the engine's CheckSavedGame), so a damaged one does not cost the running game.
+- **Records:** a loaded game's replay holds the whole game from its first beat. It has no replay proof file.
+- **The scripts' part:** `ui/data/lua/savedgame.lua`, `ui/data/hook/lua/UserSync.lua`.
+- **For anyone who sets a string or a list in a `Sim` from outside:** do it inside `simheap::InGame`, or it lies outside the
+  block and a loaded game crashes on it (`sessionMods` did).
+
+Test: `ui/tests/saved_game.lua` (the lab's suite job `saved_game`): a loaded game's fingerprint against the same game never
+interrupted. Not kept: the selection, the chat, what the score window has drawn. Not tested: a late game, a game with
+many mods, a game saved by one start of the PC and loaded after the next.
+
+What a loaded mission's scripts still wait for comes in `Sync.RemasterLoaded` (lua/savedgame.lua, `News`): the video that was
+playing at the save plays again from its start, any other video or camera move is reported finished. The objectives come back
+without their announcements. Suite: `campaign_walk.sh video`.
+
+## The main point: the game has a path for this, `OnPostLoad()`
+
+The original's simulation script has a global `OnPostLoad` (simInit.lua:567, "called after loading a saved game"). It
+hands the interface what earlier syncs told it:
+
+| Part | What comes again |
+|---|---|
+| simobjectives.lua | every objective, its updates and deletions in order (`SavedList`) |
+| sim/simuistate.lua | the transmission log, CampaignMode, the enhancement restrictions, the units' enhancements |
+| simping.lua, simpinggroup.lua | ping markers; the ping groups after 5 s |
+| simdialogue.lua | open dialogue boxes, their disabled buttons |
+| simsync.lua | `UnitData` of the focus army; `IsSavedGame = true` |
+| simInit.lua itself | SetAlliedVictory; `SetupPathfinding()` |
+
+So: after a load the engine calls `OnPostLoad()` once, and the interface takes the next sync as any other.
+
+**The catch:** it changes the simulation's script state (new objective tables, a thread, `SetupPathfinding` again,
+ScenarioInfo.DialogueFinished all true). A loaded game is then not the unsaved game beat for beat, as in the original.
+Proposal: the fingerprint proof runs without the call; a player's load makes it; a loaded game's replay must make it at
+the same tick. The engine decides (a form that only collects the data would keep the game identical).
+
+## What `OnPostLoad` leaves out (sent once at the start, or only when it changes)
+
+| Sync field | Sent by | Needed for |
+|---|---|---|
+| Restrictions | simInit.lua:327, ScenarioFramework | the build menu's locked units: matters most in the campaign |
+| NewPlayableArea | simInit.lua:333, SetPlayableArea | reclaim labels, the camera's limits |
+| StartPositions | simInit.lua:330 | start marks |
+| GameHasAIs | simInit.lua:366 | the interface's AI notes |
+| MaxPingMarkers | SimPing.lua:125 | the marker limit (perhaps in OnArmyChange: not checked) |
+| ObjectiveTimer | ScenarioFramework | an objective's running countdown |
+| Score | every few seconds | comes again by itself |
+
+The interface can keep the last value of these itself (one table, written into the save's interface part, given back as
+one sync before the first beat). No work for the engine, if the save has room for a text of ours.
+
+## What lives only in the interface
+
+To be saved by us, as one serialized table in the save's header part (some KB): the camera (place, zoom, heading, pitch,
+the camera spots), selection groups and their names, the game's speed setting, the chat and event log shown, the
+standing waypoint / building templates in use, the map's chosen sky / weather (`skyNow_`), the session's own table and mods
+(`last_`, `sessionMods_`, `lastUids_`, the seed), the record's check numbers so far (`proof_`).
+
+Made anew from the Sim: UserUnits and their views, economy, idle lists, the construction panel, reclaim labels, the
+heights, allies, fog.
+
+Lost and not needed: the current selection (as in the original), running voice lines and one-shot sounds. Looping
+sounds (`foreignLoops_`, `heardLoops_`) start from events: they need "what loops now" from the engine, or each unit's
+ambient loop stays silent until it changes.
+
+A cinematic: the game's own dialogs refuse to save during one (`IsNISMode`), and so shall we.
+
+## The calls I need from the engine
+
+1. `Save(file, interfacePart, &why)` between two beats, with its progress or on a thread: 2 s and 4.9 GB for a large M28
+   game is a standstill to be shown.
+2. `ReadHeader(file)` without loading: build stamp, map, mods, tick, date, the interface part. For the load dialog and a
+   refusal before the running game is ended.
+3. `Load(file, &why)` in place of a session's start, from the menu and from a running game (its Sim let go first).
+4. What loops now (sounds), after a load.
+
+The reasons the game's dialog can show: `WrongVersion` (another build's save), `CantOpen`, `InvalidFormat`,
+`InternalError` with a text; saving: `eof`, `noread`, `nowrite` (disk full) or a text.
+
+## Points to settle
+
+- **A save from someone else.** Memory with pointers in it can be made to run code. A save should load only on the PC
+  that made it (a random key per install, the file signed with it); another one is refused as `InvalidFormat`.
+- **Space.** 4.9 GB a save: the dialog should show the size, and Quick Save (F3) keeps one file, not a row of them.
+- **A new build refuses old saves.** A player in the middle of the campaign loses the running operation with each update;
+  the operations won stay (they are in the profile). To be said on the release page.
+- Saves never go into a problem report (names, scripts, size).

@@ -8,6 +8,19 @@
 local UIUtil = import("/lua/ui/uiutil.lua")
 
 Entries = {
+    { date = "2026-12-05", lines = {
+        "The loading screens are animated: while a game loads, each faction's remastered loading screen plays its own film, looping, as the original's did (Options > Interface > Loading Screens: Remastered or Original).",
+    } },
+    { date = "2026-12-04", lines = {
+        "New loading screens: each faction's loading picture remade at 4K, filling any screen shape without stretching (Options > Interface > Loading Screens: Remastered or Original).",
+        "The unit spawner (Alt + F2) searches without stutter: typing in its search box is about thirty times quicker with many mods' units.",
+        "Your allies' pause marks are off by default (Options > Remastered > Units & Readability > Allies' Pause Marks). An option kept from before stays as it was.",
+        "Switching FSR 3 or Frame Generation in a game that needs the anti-aliasing changed now says \"from the next game\" on the option itself.",
+        "Report a Problem leaves your profile's name out of the report (the replay inside still holds the players' names, as the game wrote them).",
+    } },
+    { date = "2026-11-30", lines = {
+        "Adding an AI to a Skirmish slot works on older FAF versions too (on a FAF of 2024 it failed for every AI).",
+    } },
     { date = "2026-11-28", lines = {
         "Report a Problem now lists the game's warnings and errors by kind, with how often and when each first and last happened (warnings.txt in the report).",
         "Replay Proof: every game writes a small file beside its replay, and a replay's time bar then says whether it plays back exactly as the game went (\"Proof: identical so far\"). Reports carry it too. Its switch: Options > Interface > Replay Proof.",

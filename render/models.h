@@ -1,12 +1,15 @@
 // Models: a blueprint's meshes (.scm) and textures, loaded once and kept on the graphics card.
 // A model has one or more levels of detail; the blueprint says up to which distance each is used.
 #pragma once
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "frame.h"
+#include "prop_looks.h"
+#include "unit_look.h"
 #include "gfx.h"
 #include "linalg.h"
 #include "textures.h"
@@ -98,6 +101,9 @@ struct ModelLod {
   // swing; 0 the model's beat), so that each tree sways on its own (mesh_renderer.cpp). 0: no trees of their own (a
   // single tree, a group's far card: every vertex on one bone, the model's beat as before).
   float treeStep = 0;
+  float propAlso[4] = {0, 0, 0, 0};  // [texedit] (PropLook::AlsoShader)
+  float propLook[4] = {0, 0, 0, 0};  // [proplooks] its colours changed (prop_looks.h, PropLook::Shader; 0: as they are)
+  std::shared_ptr<const UnitLookDraw> unitLook;  // [unitlook] what the map tool tries on it (none in a game)
   bool leaves = false;         // "LabPBRAlpha": a remastered surface with holes: seen from both sides (lit as
                                // facing whoever looks), its holes' edges smoothed, and its specular texture's
                                // alpha is how much light comes through from the far side (no team colour)
@@ -158,6 +164,14 @@ struct ModelLod {
 
 struct HitShape;  // (unit_wear.h)
 struct MachinerySpec;  // ([machinery] machinery.h)
+// [unitlights] A unit's finest mesh as triangles at rest, model units (the map tool's: where a click lands on it, what a lamp shines on).
+struct UnitSurface {
+  std::vector<Vec3> points, normals, tangents, binormals;
+  std::vector<std::array<float, 4>> places;  // on its textures: the first pair, and the second (its normal map's)
+  std::vector<uint8_t> bones;     // each point's, of Model::bones
+  std::vector<uint32_t> corners;  // three a triangle
+};
+
 struct ScmAhead;  // [spikes] (models.cpp: a mesh made ahead)
 
 struct Model {
@@ -319,6 +333,10 @@ class ModelCache {
   // alias of a stock emitter (sim/effect_aliases.h) without a by_unit file of its own takes the unit's version of the
   // stock file.
   std::string EmitterByUnit(const std::string& effect, const std::string& unit);
+  // [rocks] (the map tool) A blueprint's model as it was made, null where nobody asked for it yet; and that model made again, in its
+  // place, from its files as they are now. Whoever keeps its levels lets go of them first (World::RenewProp).
+  const Model* Made(const std::string& blueprintPath) const;
+  void Renew(const std::string& blueprintPath);
   // A model from a mesh file and an albedo texture named outright, with a shader's name (what the
   // game's interface script places in the world, placed.h). One level; `uniformScale` is its scale.
   const Model* Mesh(const std::string& meshPath, const std::string& albedoPath, const std::string& shader, float uniformScale = 1);
@@ -377,6 +395,21 @@ class ModelCache {
   // [unit lamps] Every remastered unit's lamps this many times the strength its list gives each (1; the viewer's
   // --lamp-scale, set before models are made: to try a factor before a unit's list is changed, docs/render-unit-lights.md).
   float lampScale = 1;
+  // [proplooks] The props' changed colours: on the models made and those made from now on (not on burnt ones made before). The levels
+  // whose colours this changed.
+  std::vector<const ModelLod*> SetPropLooks(const PropLooks& looks);
+  // [unitlook] (the map tool) What is tried on a unit's model, ours where there is one (nothing in it: as it is).
+  void SetUnitLook(const std::string& blueprintId, const UnitLook& look);
+  // [unitpaint] Every level of a unit's model that wears `from` (its albedo, normals, specular; none: left as it is) wears `to`.
+  void SetSkin(const std::string& blueprintId, const gfx::Texture (&from)[3], const gfx::Texture (&to)[3]);
+  std::vector<UnitPart> UnitParts(const std::string& blueprintId);  // (by its part map; none: it has none)
+  const std::vector<UnitMaterial>& UnitMaterials();                 // the library's
+  // [unitlights] (the map tool) A unit's lights read again from its file, or (`text`) taken from that list instead. False: the list cannot
+  // be read (`*why`), and the lights are as they were. LightBones: the bone each of a model's lights names in its list.
+  bool ReloadLights(const std::string& blueprintId, const std::string* text, std::string* why);
+  const std::vector<std::string>* LightBones(const Model* model) const;
+  std::string LightsText(const std::string& blueprintId);                        // its own file's list ("": it has none)
+  std::shared_ptr<const UnitSurface> Surface(const std::string& blueprintId);  // (the last one asked for is kept; null: it cannot be read)
 
  private:
   struct LodSource {
@@ -455,6 +488,29 @@ class ModelCache {
     float scale = 1;
   };
   std::unordered_map<std::string, BuiltFrom> builtFrom_;
+  PropLooks propLooks_;  // [proplooks]
+  struct PartMap {  // [unitmaterials]
+    std::vector<UnitPart> parts;
+    gfx::Texture map, wear;
+  };
+  const PartMap& PartMapOf(const std::string& blueprintId);
+  std::unordered_map<std::string, PartMap> partMaps_;
+  std::vector<UnitMaterial> unitMaterials_;
+  bool unitMaterialsRead_ = false;
+  struct MaterialSet {
+    gfx::Texture albedo, normal, arh;
+  };
+  std::map<std::string, MaterialSet> materialSets_;  // by the materials' names together
+  struct LightsFrom {  // [unitlights]
+    std::string file, mesh;
+    std::vector<std::string> bones;
+    std::string finest;  // its finest level's mesh
+    bool ours = false;
+  };
+  const Model* surfaceOf_ = nullptr;
+  std::shared_ptr<const UnitSurface> surface_;
+  std::unordered_map<const Model*, LightsFrom> lightsFrom_;
+  bool ReadLights(Model* m, const std::string& text, const std::string& file, const std::string& mesh, std::vector<std::string>* bones);
   static bool SameSources(const std::vector<LodSource>& a, const std::vector<LodSource>& b);
   std::vector<Ahead> ahead_;
   std::vector<std::string> aheadSeen_;  // (the kinds asked about, each once)

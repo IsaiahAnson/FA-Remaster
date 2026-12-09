@@ -229,6 +229,8 @@ struct ViewConstants {
   // (as before); y [farform] how much of its form (its light and shade) the sculpted land far out keeps in the far
   // distance's tone (World::surroundFarForm; lighting.h's BeyondFar; 0: none, as before); z, w unused.
   float beyondMore[4];
+  // [planet] xyz: what the planet's water colour adds to 1 (PlanetLight::water; 0: our own sea); w unused.
+  float planetWater[4];
 };
 
 // The same block, as HLSL source: shaders start with it.
@@ -299,6 +301,7 @@ cbuffer View : register(b0) {
                           // w [surmatt] 1 = the land outside the map matt at grazing light too
   float4 beyondMore;      // [edgesea] x over how many world units past the map's edge the water dims (0: as the land, beyondLand.y);
                           // y [farform] how much of its form the sculpted land far out keeps in the far distance's tone
+  float4 planetWater;     // [planet] xyz: the water's own colour times 1 + this (the sky it mirrors: PlanetMirror); w: the sun's mirror image held under this (0: not)
 };
 // (every texture read with Sample takes the temporal upscaler's bias: textures with levels - the art's - are
 // read as finely as the screen's size wants; pictures drawn by the renderer have one level and do not change)
@@ -410,6 +413,21 @@ float3 BounceAt(float3 P, float3 N, out float inside) {
   return sum / weights;
 }
 
+// [watersun] The falling light on water, its foam and spray (linear). By the hour (the computed sky) it is the sun's own. By a
+// map's own light it has the colour that light has on white ground in the original: what the sun's colour lacks of 1, the
+// map's fill light fills (OriginalLight, lighting.h), as bright as the sun's alone. Without it a map with a yellow sun and
+// a blue fill (X1CA_003: snow nearly white) has lemon yellow foam and glare.
+float3 SunOnWater() {
+  float3 plain = pow(max(sunColor, 0), 2.2) * (lightMultiplier * modern.x);
+  if (skyZenith.w > 0.5 || all(sunColor >= 1)) return plain;
+  float3 filled = pow(max(sunColor * lightMultiplier + saturate(1 - sunColor) * shadowFill, 1e-4), 2.2);
+  const float3 bright = float3(0.2126, 0.7152, 0.0722);
+  return filled * (dot(plain, bright) / dot(filled, bright));
+}
+
+// [planet] what a planet's water does to the sky it mirrors: as bright or dark as its own colour, with a little of its hue
+float3 PlanetMirror() { return 1 + lerp(dot(planetWater.rgb, 1.0 / 3).xxx, planetWater.rgb, 0.4); }
+
 // The computed sky's light from a direction (without the sun's and the moon's own disc). With the sky from
 // tables: the table's, greyed by the clouds and lit by the night's faint light and lightning as the fit is.
 float3 ComputedSky(float3 d) {
@@ -495,7 +513,7 @@ float CloudShadowAt(float2 q) {
   return 1 - 0.75 * CloudFrom(CloudField(q));
 }
 float CloudShadow(float3 world) {
-  float under = cloudShadow.x > 0 ? cloudShadow.x : 150;
+  float under = shaftLow.w > 0 ? shaftLow.w : cloudShadow.x > 0 ? cloudShadow.x : 150;  // ([cloudcast] shaftLow.w: Sunlight::Look::cast)
   return CloudShadowAt(world.xz + sunDirection.xz * ((under - world.y) / max(sunDirection.y, 0.2)));
 }
 // [rainover] How open the sky is straight above a place (1: open, as CloudShadow's): the clouds' layer read where it
@@ -539,23 +557,28 @@ float3 MistColor() { return AirColor() * 0.75; }
 // ground lie in a patch and half of it wholly clear (counted on the noise). Before, the low fog's banks were evened to at
 // least 0.64 of the layer everywhere (mistMore.x): no place on the map was clear of it. Wide against a cell of the light in
 // the air's volume (some 24 world units at most), so read at a point.
+static const float2x2 kMistTurn = float2x2(0.84, 0.5426, -0.5426, 0.84);  // [mistgrid] some 33 degrees (the other way round: mul(q, it))
+static const float2x2 kMistTurn2 = float2x2(0.2588, 0.9659, -0.9659, 0.2588);  // (75 degrees)
 float MistPatches(float2 xz) {
   float2 q = xz + skyClouds.yz * 0.05;
-  float n = CloudNoise(float3(q * 0.004 + 31.7, skyClouds.w * 0.8 + 21.0)) * 0.7 + CloudNoise(float3(q.yx * 0.009 + 13.1, skyClouds.w * 1.3 + 4.0)) * 0.3;
+  // ([mistgrid] as the banks below: each size turned, so that no squares along the map's sides show from far up)
+  float n = CloudNoise(float3(mul(kMistTurn, q) * 0.004 + 31.7, skyClouds.w * 0.8 + 21.0)) * 0.7 + CloudNoise(float3(mul(q, kMistTurn) * 0.009 + 13.1, skyClouds.w * 1.3 + 4.0)) * 0.3;
   return smoothstep(mistMore.z - 0.07, mistMore.z + 0.07, n);
 }
 float MistBanks(float2 xz, float footprint) {
   // [mistpatch] (that share of the layer in its patches alone, the rest as it was; none: 1)
   float patches = mistMore.z > 0 ? lerp(1, MistPatches(xz), mistMore.y) : 1;
   float2 q = xz + skyClouds.yz * 0.12;
-  float n0 = CloudNoise(float3(q * 0.008, skyClouds.w * 2.5 + 11.0));
+  // ([mistgrid] one noise along the map's sides showed as squares over the whole map's sea at sunrise: the widest banks are
+  // two, turned each its own way, spread about their mean as one is)
+  float n0 = saturate(0.5 + (CloudNoise(float3(mul(kMistTurn, q) * 0.0068, skyClouds.w * 2.5 + 11.0)) + CloudNoise(float3(mul(q, kMistTurn) * 0.0103 + 17.9, skyClouds.w * 2.5 + 15.0)) - 1) * 0.7071);
   [branch] if (footprint <= 0) {  // (a point: exactly as before)
-    return smoothstep(0.28, 0.8, n0 * 0.5 + CloudNoise(float3(q.yx * 0.021 + 7.3, skyClouds.w * 4.0 + 3.0)) * 0.3 +
-                                 CloudNoise(float3(q * 0.057 + 2.9, skyClouds.w * 6.0 + 5.0)) * 0.2) * 1.5 * patches;
+    return smoothstep(0.28, 0.8, n0 * 0.5 + CloudNoise(float3(mul(kMistTurn2, q) * 0.021 + 7.3, skyClouds.w * 4.0 + 3.0)) * 0.3 +
+                                 CloudNoise(float3(mul(kMistTurn, q) * 0.057 + 2.9, skyClouds.w * 6.0 + 5.0)) * 0.2) * 1.5 * patches;
   }
   float3 keep = 1 - smoothstep(0.25, 0.6, footprint * float3(1.0 / 125, 1.0 / 47.6, 1.0 / 17.5));
-  float n1 = keep.y > 0 ? CloudNoise(float3(q.yx * 0.021 + 7.3, skyClouds.w * 4.0 + 3.0)) : 0.5;
-  float n2 = keep.z > 0 ? CloudNoise(float3(q * 0.057 + 2.9, skyClouds.w * 6.0 + 5.0)) : 0.5;
+  float n1 = keep.y > 0 ? CloudNoise(float3(mul(kMistTurn2, q) * 0.021 + 7.3, skyClouds.w * 4.0 + 3.0)) : 0.5;
+  float n2 = keep.z > 0 ? CloudNoise(float3(mul(kMistTurn, q) * 0.057 + 2.9, skyClouds.w * 6.0 + 5.0)) : 0.5;
   float banks = smoothstep(0.28, 0.8, lerp(0.5, n0, keep.x) * 0.5 + lerp(0.5, n1, keep.y) * 0.3 + lerp(0.5, n2, keep.z) * 0.2) * 1.5;
   return lerp(banks, 1, mistMore.x) * patches;  // (the low fog's: more even; [mistpatch] and in its patches)
 }
@@ -617,18 +640,25 @@ float4 AirBetween(float4 from, float4 into, float share) {
 // far up showed the cells as soft blocks (some 24 pixels at 4K; Chris's "pixelated clouds", 2026-10-25). Not for the
 // air's own haze alone (`smooth` off: clear air, as before), where nothing changes fast across the picture; only in the
 // passes that ask for it (AIR_SMOOTH: the ground's and the water's).
-float4 AirVolumeRead(float2 uv, float layer, float2 cells, bool smooth) {
-  [branch] if (!smooth) return airVolume.SampleLevel(samplerLinearClamp, float3(uv, layer), 0);
+// [airedge] `smooth` 0..1: how much of the spline; beside a ridge's edge none of it (AirAt).
+float4 AirVolumeRead(float2 uv, float layer, float2 cells, float smooth) {
+  float4 plain = 0;
+  [branch] if (smooth < 1) {
+    plain = airVolume.SampleLevel(samplerLinearClamp, float3(uv, layer), 0);
+    if (smooth <= 0) return plain;
+  }
   float2 x = uv * cells - 0.5, i = floor(x), f = x - i;
   float2 f2 = f * f, f3 = f2 * f;
   float2 w0 = (1 - 3 * f + 3 * f2 - f3) / 6, w1 = (4 - 6 * f2 + 3 * f3) / 6, w2 = (1 + 3 * f + 3 * f2 - 3 * f3) / 6, w3 = f3 / 6;
   float2 g0 = w0 + w1, g1 = w2 + w3;
   float2 p0 = (i - 0.5 + w1 / g0) / cells, p1 = (i + 1.5 + w3 / g1) / cells;
-  return g0.y * (g0.x * airVolume.SampleLevel(samplerLinearClamp, float3(p0.x, p0.y, layer), 0) +
+  float4 spline = g0.y * (g0.x * airVolume.SampleLevel(samplerLinearClamp, float3(p0.x, p0.y, layer), 0) +
                  g1.x * airVolume.SampleLevel(samplerLinearClamp, float3(p1.x, p0.y, layer), 0)) +
          g1.y * (g0.x * airVolume.SampleLevel(samplerLinearClamp, float3(p0.x, p1.y, layer), 0) +
                  g1.x * airVolume.SampleLevel(samplerLinearClamp, float3(p1.x, p1.y, layer), 0));
+  return smooth < 1 ? lerp(plain, spline, smooth) : spline;
 }
+static const float AIR_EDGE = 0.015;  // [airedge] how far off one plane (a share of the way to the eye) the columns' ground may lie and still be smoothed over
 float4 AirAt(float3 world) {
   float4 clip = mul(viewProj, float4(world, 1));
   float2 uv = clip.w > 1e-4 ? saturate(clip.xy / clip.w * float2(0.5, -0.5) + 0.5) : float2(0.5, 0.5);
@@ -662,9 +692,22 @@ float4 AirAt(float3 world) {
   // ([weather] the ground's and the water's passes, AIR_SMOOTH, with mist, fog or rain's or snow's murk: AirVolumeRead. Not the
   // models': the blocks showed on the wide ground and sea, and the trees' many layers made it dear, 3 ms of the card at 4K)
 #ifdef AIR_SMOOTH
-  const bool smooth = mist.x > 0 || weather.z > 1e-4;
+  float smooth = mist.x > 0 || weather.z > 1e-4 ? 1 : 0;
+  // [airedge] (the spline's outer columns, seen at its four corners: where one looks past a ridge's edge, down to ground far
+  // behind, its mist came into the picture as a bright stepped line some columns inside the ridge)
+  [branch] if (smooth > 0) {
+    // (on one plane, however steeply looked along, one over the distance changes evenly across the picture: two corners
+    // across from each other and the four in the middle have the same mean)
+    float4 out_;
+    [unroll] for (int k = 0; k < 4; ++k) {
+      float2 meets = airVolume.Load(int4(clamp(corner + int2(k & 1 ? 2 : -1, k >> 1 ? 2 : -1), 0, last), cellsZ, 0)).xy;
+      out_[k] = exp(-(meets.x + meets.y / 1024) * air.z) / air.y;
+    }
+    float inner = dot(1 / ground, 0.25), off = max(abs((out_.x + out_.w) * 0.5 - inner), abs((out_.y + out_.z) * 0.5 - inner)) * away;
+    smooth = saturate(2 - off / AIR_EDGE);
+  }
 #else
-  const bool smooth = false;
+  const float smooth = 0;
 #endif
   [branch] if (byGround < 1) {
     // (the mist's banks only matter beside the weather's haze: alone, its spread is the same in them as between them)
@@ -702,6 +745,12 @@ float3 HorizonHaze(float3 d) {
   if (weather.z > 0) c = lerp(c, AirColor(), weather.w * saturate(weather.z * 600));
   return c;
 }
+// [farsky] In the map's own light, with a world beyond its edge: where its sky's picture is read for what lies below the
+// horizon (w: its level): farther down only its tone. (The picture's lower half showed there as it is: brown ground on all
+// sides of X1CA_003 from the farthest zoom, and streaks in what the ground past the edge goes over into.)
+float FarDown(float3 d) { return beyond.z > 0 ? saturate((-0.1 - d.y) * 4) : 0; }
+float4 FarPicture(float3 d) { return float4(d, FarDown(d) * 8); }
+float FarTone(float3 d) { return 1 - 0.5 * FarDown(d); }  // (looked down on, the distance is darker than the sky)
 // What the world beyond the map's edge goes over into far out: the far distance's colour greyed
 // and dimmed (Chris, 2026-10-14: "instead of bright white clouds maybe like its just greyed out").
 float3 BeyondGrey(float3 c) {
@@ -730,9 +779,9 @@ float3 BeyondSea(float3 d, float3 haze) {
   float3 p = cameraPosition + d * t;
   float shadow = CloudShadow(p);
   float3 sunLight = pow(max(sunColor, 0), 2.2) * (lightMultiplier * modern.x);
-  float3 sea = float3(0.001, 0.019, 0.058) * (SkyAmbient(float3(0, 1, 0)) + sunLight * (saturate(sunDirection.y) * 0.6 * shadow)) * 0.6;
+  float3 sea = float3(0.001, 0.019, 0.058) * (1 + planetWater.rgb) * (SkyAmbient(float3(0, 1, 0)) + sunLight * (saturate(sunDirection.y) * 0.6 * shadow)) * 0.6;
   float3 R = normalize(float3(d.x, max(-d.y, 0.02), d.z));
-  sea = lerp(sea, ComputedSky(R), 0.02 + 0.98 * pow(1 - saturate(-d.y), 5));
+  sea = lerp(sea, ComputedSky(R) * PlanetMirror(), 0.02 + 0.98 * pow(1 - saturate(-d.y), 5));
   [branch] if (cloudDrift.x > 0.5) sea *= 1 - cloudDrift.w * saturate((1 - shadow) / max(cloudDrift.y, 1e-3));
   sea = lerp(sea, dot(sea, float3(0.3, 0.6, 0.1)), beyondLand.w) * abs(beyond.w);
   return lerp(haze, ThroughAirTo(sea, p), keep);

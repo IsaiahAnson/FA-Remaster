@@ -1,0 +1,108 @@
+-- FA Remastered: the interface's part of a saved game (docs/ui-saveload.md). Collect runs as a game is saved, Restore
+-- once a loaded game's screen is made. The host keeps both tables in the save's file.
+
+-- What the game's start told the interface (hook/lua/UserSync.lua), given to a loaded game's scripts before its screen;
+-- and what only the interface knows: the camera, the control groups, an objective's countdown.
+function Collect()
+    local state = {camera = GetCamera('WorldCamera'):SaveSettings(), groups = {}}
+    for name, units in import('/lua/ui/game/selection.lua').selectionSets do
+        local ids = {}
+        for unit, _ in units do  -- (FAF keeps a group by unit)
+            if not unit:IsDead() then table.insert(ids, unit:GetEntityId()) end
+        end
+        if ids[1] then state.groups[name] = ids end
+    end
+    state.movie = rawget(_G, 'moho64ui_keptMovie')
+    state.objectives = {}
+    for tag, objective in import('/lua/ui/game/objectives2.lua').GetCurrentObjectiveTable() do
+        state.objectives[tag] = {StartTime = objective.StartTime, EndTime = objective.EndTime}
+    end
+    local timer = rawget(_G, 'moho64ui_keptTimer')
+    if timer then
+        local left = timer.left - (GameTick() - timer.at) / 10
+        if left > 0 then state.timer = left end
+    end
+    return rawget(_G, 'moho64ui_keptSync') or {}, state
+end
+
+local camera = false
+
+-- (the camera again once FAF's opening has run: gamemain.lua's StartupSequence)
+function RestoreCamera()
+    if camera then GetCamera('WorldCamera'):RestoreSettings(camera) end
+end
+
+-- What the simulation's scripts wait for this interface to finish (Sim::PostLoadSync). A portrait's video the player was
+-- hearing is played again from its start and reports itself; any other, and a camera's move, is reported at once.
+local waiting, kept = false, false
+local function Answer()
+    if not waiting or not kept then return end
+    local now, movie = waiting, kept.movie
+    waiting = false
+    ForkThread(function()
+        WaitSeconds(0.5)
+        for _, name in now.movies do
+            if movie and movie.movie[1] == name then
+                movie, moho64ui_keptMovie = nil, movie
+                import('/lua/ui/game/missiontext.lua').PlayMFDMovie(moho64ui_keptMovie.movie, moho64ui_keptMovie.text)
+            else
+                SimCallback({Func = 'OnMovieFinished', Args = name})
+            end
+        end
+        for _, name in now.cameras do SimCallback({Func = 'OnCameraFinish', Args = name}) end
+    end)
+end
+
+-- The objectives without their announcements ("added", then "completed", for every one since the mission's start)
+local objectives = false
+local function Objectives()
+    if not objectives or not kept then return end
+    local panel, news = import('/lua/ui/game/objectives2.lua'), objectives
+    objectives = false
+    ForkThread(function()
+        while not panel.controls.bg do WaitFrames(1) end
+        local complete, rest = {}, {}
+        for _, update in news.updates do table.insert(update.updateField == 'complete' and complete or rest, update) end
+        panel.AddObjectives(news.added, true)
+        panel.UpdateObjectivesTable(complete, true)
+        for tag, objective in panel.GetCurrentObjectiveTable() do
+            if objective.complete == 'complete' or objective.complete == 'failed' then objective.announced = true end
+            for field, value in kept.objectives[tag] or {} do objective[field] = value end
+        end
+        panel.UpdateObjectiveItems(true)
+        panel.UpdateObjectivesTable(rest)
+    end)
+end
+
+function News(sync)
+    waiting = sync.RemasterLoaded
+    if sync.ObjectivesTable then
+        objectives = {added = sync.ObjectivesTable, updates = sync.ObjectivesUpdateTable or {}}
+        sync.ObjectivesTable, sync.ObjectivesUpdateTable = nil, nil
+        Objectives()
+    end
+    Answer()
+end
+
+function Restore(state)
+    kept = state
+    Objectives()
+    Answer()
+    camera = state.camera
+    RestoreCamera()
+    if state.timer then import('/lua/ui/game/timer.lua').SetTimer(state.timer) end
+    ForkThread(function()
+        -- (the units are known to the interface from the first beat on)
+        WaitSeconds(0.5)
+        if SessionIsPaused() then SessionResume() end  -- (saved from the menu, which holds the game)
+        local selection = import('/lua/ui/game/selection.lua')
+        for name, ids in state.groups do
+            local units = {}
+            for _, id in ids do
+                local unit = GetUnitById(id)
+                if unit and not unit:IsDead() then table.insert(units, unit) end
+            end
+            if units[1] then selection.AddSelectionSet(name, units) end
+        end
+    end)
+end

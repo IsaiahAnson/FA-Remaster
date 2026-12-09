@@ -26,6 +26,8 @@ class TextureCache {
   // [logsink] The same for a texture that may well not be there (a look's optional picture): a missing file is said once
   // as information on stdout, not as a warning on stderr (a host's log counts warnings).
   gfx::Texture GetOptional(const std::string& path, gfx::Texture fallback = {});
+  // [rocks] Lets go of the texture at a path, if it was made: its file is another now, and the next Get reads it. (The map tool.)
+  void Drop(const std::string& path);
   // A texture from .dds bytes held in memory (the ones inside a map file). Not cached.
   gfx::Texture FromDds(std::string_view file, const char* what);
   // A cube map with a full chain of mip levels made here, each a blurrier copy of the one above
@@ -56,6 +58,8 @@ class TextureCache {
   // Whether a path is a unit's texture: in a remastered unit's folder (/preview/<id>/...) or under a /units/ folder
   // (the game's, a mod's).
   static bool UnitTexture(const std::string& path);
+  // [layerlooks] The size of a texture that Get made (not one made ahead). False: not known.
+  bool Size(gfx::Texture texture, int* width, int* height, int* mips) const;
   // What the textures made here take on the graphics card, in bytes (all their sizes).
   size_t bytes = 0;
 
@@ -106,6 +110,11 @@ class TextureCache {
   gfx::Device* device_;
   const moho::Vfs* vfs_;
   std::unordered_map<std::string, gfx::Texture> cache_;
+  struct Sides {
+    int width, height, mips;
+    size_t bytes = 0;
+  };
+  std::unordered_map<uint32_t, Sides> sides_;  // [layerlooks] (by the texture's id)
   std::unordered_map<std::string, std::string> fetched_;  // read ahead, not yet taken
   struct Later;                   // [hitches] (FetchLater's queue and thread: textures.cpp)
   std::unique_ptr<Later> later_;  // (made the first time it is asked for)

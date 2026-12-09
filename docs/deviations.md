@@ -133,11 +133,18 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   FAF's own `MergeWeaponByLabel` does: each of the mod's weapons into FAF's weapon of the same label; one
   FAF's unit no longer has is left out (8: `url0303` EMP, `urs0202` and `urs0303` Zapper, `url0402`
   DeathWeapon, `uea0303` RightBeam, `ura0303` Missiles2, and two labels GPG's file has twice, `ues0401`
-  MissileRack03 and `xaa0305` AAGun01); FAF's weapons the mod does not name keep FAF's values. The rest of the
+  MissileRack03 and `xaa0305` AAGun01); FAF's weapons the mod does not name keep FAF's values. The Colossus's two
+  claws keep FAF's `TargetRestrictDisallow` (2026-12-07): the stock script (`aeonweapons.lua`, `ADFTractorClaw`)
+  refused structures, commanders, experimentals, ships and support commanders itself, FAF's leaves that to the
+  blueprint, and the mod's value is the stock `UNTARGETABLE`. Seen in X1CA_001: the claws lifted the town's houses
+  and dropped them beside others (`StructureUnit.lua` 824 / 825); a commander could have been lifted too. The rest of the
   mod (economy, defence, intel, physics, and each weapon's values) merges as before. The fix is in the rules
   state, so `Sim::Start` loads the rules again for a game with that mod (above). The log says `moho64 fix:
   the stock campaign mod's weapons merged by label in 31 units (8 of its weapons left out)` (31 blueprints
   of the mod, 37 with the support commander's presets made from one of them).
+  The turret's bones (`TurretBone*`) stay FAF's too (2026-12-07): they name the model, not the balance. Eight units differ;
+  the Cybran battleship's two anti-missile zappers had a muzzle bone its model lacks, so FAF's `weapon.lua` set up no
+  turret for them.
 - **Why it is safe, what it changes:** every unit keeps FAF's weapon list, labels and order (each of the
   675 unit blueprints of a game without the mod has the same weapon labels; the mod adds 5 spawn dummies of
   its own), with GPG's campaign values on the weapons the two have in common, as GPG meant the mod. Only a
@@ -398,7 +405,23 @@ says `the rules are loaded again with the engine's script fixes`, about one seco
   `MOHO64_FIXES=0` the aircraft's target becomes (5, 5) at 9982 and it is at (61, 139) by 10140, as the original's;
   with `MOHO64_FIXES=1` its target stays (227, 521) and it circles there (10140: (221, 491)).
 
-### 15. The collector's whole-cycle finishes (2026-11-25)
+### 15. The campaign's scripts: an upgrade's old spelling and two triggers (2026-12-06)
+
+Found by the interface track's walks through every Forged Alliance operation (request 64); the fixes are its own.
+
+- **What is broken:**
+  - X1CA_006 (script line 599, Normal and Hard) asks Fletcher's commander for the upgrade `DamageStablization`, the
+    stock game's spelling. FAF's uel0001 has `DamageStabilization`: CreateEnhancement raises an error and mission 2
+    never begins.
+  - `CreateUnitNearTypeTriggerThread` (FAF's `lua/scenariotriggers.lua` line 423) names `catUnit`, which does not exist:
+    the thread stops, and the dialogue at X1CA_004's jammer and X1CA_005's Fletcher never comes.
+  - `CreateUnitDeathTrigger` on a unit already gone raises an error in `Unit.AddUnitCallback` and stops the mission's
+    own thread (X1CA_001's StartMission2: its later attacks and dialogue never come).
+- **The fixes:** `data/fixes/hook/units/uel0001/UEL0001_script.lua` (the old spelling is taken for the new one) and
+  `data/fixes/hook/lua/scenariotriggers.lua` (the thread again with the right name; a death trigger for a unit that is
+  gone is left out). Off with Sim::fixes, as all of them.
+
+### 16. The collector's whole-cycle finishes (2026-11-25; ours, numbered 15 in our fork until the merge of 2026-12-08)
 
 - **What is broken:** the incremental collector (gc_design.md; on with the fixes) finishes a whole cycle at once in
   three places, and on a heavy late game each is a freeze: the object ceiling's emergency (`MOHO64_GC_CEILING`,

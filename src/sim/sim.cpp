@@ -42,6 +42,7 @@
 #include "core/profile.h"
 #include "core/speculate.h"
 #include "core/trace.h"
+#include "core/sim_heap.h"
 #include "core/workers.h"
 #include "core/vfs.h"
 #include "ai/map_analysis.h"
@@ -650,7 +651,9 @@ int l_IsEnemy(lua_State* L) {
   return 1;
 }
 int l_IsNeutral(lua_State* L) {
-  lua_pushboolean(L, Relation(L) == 1);
+  const int r = Relation(L);
+  // (the neutral set itself, 0x707bf0: empty until a script fills it)
+  lua_pushboolean(L, r == 1 && S(L)->GetArmy(L, 1)->allianceSet[S(L)->GetArmy(L, 2)->index - 1]);
   return 1;
 }
 // EAlliance by name (sim/enum_arg.h, SCR_GetEnum 0x4d2550: 0x7096d6 / 0x709866) as our relation numbers (0 enemy,
@@ -667,6 +670,7 @@ int l_SetAlliance(lua_State* L) {
   if (!a || !b) return luaL_error(L, "Invalid army");
   a->alliance[b->index - 1] = r;
   b->alliance[a->index - 1] = r;
+  a->allianceSet[b->index - 1] = b->allianceSet[a->index - 1] = 1;
   return 0;
 }
 int l_SetAllianceOneWay(lua_State* L) {
@@ -675,6 +679,7 @@ int l_SetAllianceOneWay(lua_State* L) {
   int r = ParseRelation(L, 3);
   if (!a || !b) return luaL_error(L, "Invalid army");
   a->alliance[b->index - 1] = r;
+  a->allianceSet[b->index - 1] = 1;
   return 0;
 }
 
@@ -1070,7 +1075,9 @@ Sim::Sim(Vfs* vfs, std::vector<std::string> hookDirs, std::vector<std::string> m
       aimAhead_(std::make_unique<AimAhead>()),
       navSpec_(std::make_unique<Speculation<NavAhead>>("NAV")),
       commandIds(std::make_shared<CommandIdPool>()) {
-  snapshots_ = std::make_unique<SyncSnapshots>();  // (sim/sim_snapshot.h)
+  snapshots_ = simheap::Outside([] { return std::make_unique<SyncSnapshots>(); });  // (sim/sim_snapshot.h: the host's)
+  // (the Lua timer: ours registers the sim's own Lua state with it once that state is made, Sim::Start below,
+  // core/profile.h InstallLuaTimer(L, timed); upstream's argless call here is not ours)
   // (MOHO64_PAR_MOTION / AIM / NAV: read here as given; Start(SessionDescription) settles their default, ParDefault)
   if (workers_->Threads() > 1 || workers_->Check().mode != ParCheck::kOff)
     Logf(LogLevel::Info, "moho64: the sim's worker pool: %d thread(s)%s", workers_->Threads(),
@@ -1081,8 +1088,96 @@ Sim::Sim(Vfs* vfs, std::vector<std::string> hookDirs, std::vector<std::string> m
 
 std::unique_ptr<ScriptState> Sim::TakeRules() { return std::move(rules_); }
 
+void Sim::BeforeSave() {
+  for (size_t i = 0; i < kSimCacheSlots; ++i) cacheSites[i] = caches[i] ? detail::g_cacheSites[i].load() : nullptr;
+  savedCommandSeq = CommandCreateSeq();
+  savedFiles[0] = stdin, savedFiles[1] = stdout, savedFiles[2] = stderr;
+}
+
+void Sim::AfterLoad(Vfs* vfs) {
+  vfs_ = vfs;
+  (void)rules_.release();  // (outside the block, as the snapshots and the pool's threads: the saving process's)
+  (void)snapshots_.release();
+  snapshots_ = simheap::Outside([] { return std::make_unique<SyncSnapshots>(); });
+  bps_.fileExists = [vfs](const std::string& path) { return vfs->Exists(path); };
+  if (state_) state_->SetVfs(vfs);
+  skeletons_->SetVfs(vfs);
+  rec_ = nullptr;
+  events = nullptr;
+  CommandCreateSeqAtLeast(savedCommandSeq);
+  if (map_) map_->AfterLoad();
+  lua_gpg_refiles(L(), savedFiles);
+  // The pool's threads belong to the process that saved. A new pool where the old one lies (the collector and the path
+  // grids hold its address), with as many threads (the stages' lists are made for them).
+  WorkerPool* const pool = workers_.get();
+  new (pool) WorkerPool(pool->Threads(), ParCheckFromEnvironment());
+  std::shared_ptr<void> was[kSimCacheSlots];
+  for (size_t i = 0; i < kSimCacheSlots; ++i) was[i] = std::move(caches[i]);
+  for (size_t i = 0; i < kSimCacheSlots; ++i)
+    if (was[i]) caches[detail::SlotOfSite(cacheSites[i])] = std::move(was[i]);
+}
+
+// What a loaded game's interface needs beside the scripts' OnPostLoad. Both run in a copy of the game that is thrown away.
+namespace {
+// What the scripts wait for the interface to finish: a portrait's video (ScenarioFramework.lua, waitForDialogue) and a
+// camera's move (SimCamera.lua). The interface that loads runs neither, and a mission would stand still for good. Before
+// OnPostLoad, which calls every video finished.
+constexpr char kLoadedWaits[] = R"(
+  local movies, cameras = {}, {}
+  for name, finished in ScenarioInfo.DialogueFinished or {} do
+    if not finished then table.insert(movies, name) end
+  end
+  for name, camera in (__modules['/lua/simcamera.lua'] or {}).Cameras or {} do
+    if camera._EventFun and not camera._EventSet then table.insert(cameras, name) end
+  end
+  Sync.RemasterLoaded = {movies = movies, cameras = cameras}
+)";
+// What OnPostLoad leaves to threads (the ping markers, the missions' ping groups), and the units' data, which it loses: FAF
+// imports simsync.lua a second time there, and that copy has a Sync of its own.
+constexpr char kLoadedRest[] = R"(
+  local focus = GetFocusArmy()
+  for id, unit in UnitData do
+    if unit and (unit.OwnerArmy == focus or focus == -1) then Sync.UnitData[id] = unit.Data end
+  end
+  if focus ~= -1 then import('/lua/simping.lua').RenewAllPingsTo(focus) end
+  local thread = import('/lua/simpinggroup.lua').OnPostLoadThread
+  for i = 1, 9 do
+    local name, groups = debug.getupvalue(thread, i)
+    if name == 'PingGroups' then
+      Sync.AddPingGroups = {}
+      for _, g in groups do
+        table.insert(Sync.AddPingGroups, {ID = g._id, Name = g.Name, BlueprintID = g.BlueprintID, description = g.Description, Type = g.Type})
+      end
+    end
+  end
+)";
+}  // namespace
+
+std::vector<std::string> Sim::PostLoadSync() {
+  const simheap::InGame inGame(this);
+  SimFpScope fp;
+  pendingSync_.clear();
+  RunString(kLoadedWaits, "=loaded game, waits");
+  CallGlobal("OnPostLoad", 0);
+  RunString(kLoadedRest, "=loaded game, the rest");
+  SyncStep(true);
+  return simheap::Outside([&] { return std::vector<std::string>(pendingSync_); });
+}
+
+void Sim::LeaveBlock() {
+  workers_.reset();
+  snapshots_.reset();
+}
+
+std::unique_ptr<ScriptState> Sim::MakeRules() {
+  if (!LoadRulesState(fixes && RulesFixesWanted())) return nullptr;
+  return std::move(rules_);
+}
+
 static bool CmdOrderCheck();  // (MOHO64_CMDORDER_CHECK: Sim::CommandOrder)
 Sim::~Sim() {
+  const simheap::InGame inGame(this);
+  if (simheap::Contains(this)) simheap::SetRoot(0, nullptr);  // (the block is free for the next game: sim/saved_game.h)
   if (surfaceSpec_ && surfaceSpec_->active()) {
     const std::string line = surfaceSpec_->counts().Line("MOTION (surface contacts)");
     fprintf(stderr, "%s\n", line.c_str());
@@ -1382,9 +1477,11 @@ Army* Sim::GetArmy(lua_State* L, int idx) {
 bool Sim::LoadRules() { return LoadRulesState(false); }
 
 bool Sim::LoadRulesState(bool withFixes) {
+  const simheap::InGame inGame(this);
   SimFpScope fp;  // (core/fpenv.h: the blueprints' scripts compute values the sim keeps)
   MOHO_ZONE("load: rules and blueprints");
-  rules_ = std::make_unique<ScriptState>(ScriptState::Kind::Rules, vfs_);
+  // (outside the game's block: a host that keeps the rules state uses it on its own thread while the game runs)
+  rules_ = simheap::Outside([&] { return std::make_unique<ScriptState>(ScriptState::Kind::Rules, vfs_); });
   rules_->SetHookDirs(hookDirs_);
   if (withFixes) rules_->SetExtraHooks(FixesHooks());
   SimBlueprints::StartRecording(*rules_);
@@ -1406,6 +1503,7 @@ bool Sim::RulesFixesWanted() const {
 }
 
 bool Sim::RunString(const std::string& code, const std::string& chunkName) {
+  const simheap::InGame inGame(this);
   SimFpScope fp;
   return state_->DoString(code, chunkName);
 }
@@ -1486,6 +1584,7 @@ bool Sim::CallGlobal(const char* fn, int nargs) {
 }
 
 bool Sim::Start(const ReplayHeader& replay) {
+  const simheap::InGame inGame(this);
   SimFpScope fp;  // (core/fpenv.h: the sim runs in one floating-point state, whatever thread a host starts it on)
   MOHO_ZONE("load: session start");
   trace::Lap load(trace::Layer::Load);  // (the start-up's steps: the profiler's zones and the overlay's load times)
@@ -1702,6 +1801,7 @@ constexpr size_t kParMotionMin = 1024, kParAimMin = 1024, kParNavMin = 48;
 }  // namespace
 
 bool Sim::Start(const SessionDescription& session) {
+  const simheap::InGame inGame(this);
   SimFpScope fp;
   focusArmy = session.focusArmy;
   isReplay = session.replay;
@@ -1882,7 +1982,13 @@ bool Sim::CreateArmies(const ReplayHeader& replay) {
   }
   lua_pop(L, 2);
   for (auto& a : armies_) {
-    a->alliance.assign(armies_.size(), 0);
+    // Neutral towards every other army until a script says otherwise: the army's base ctor (0x6fd520) makes the three
+    // alliance sets empty, the CArmyImpl ctor puts only the army itself into its allies' (0x6fead8), CreateArmies
+    // 0x746310 adds nothing, and GetAllianceWith 0x579430 gives 0 (Neutral) for an army in none of them. (A skirmish's
+    // scripts set every pair; a campaign's save lists only some: X1CA_001's UEF and Civilians are such a pair.)
+    a->alliance.assign(armies_.size(), 1);
+    a->alliance[a->index - 1] = 0;  // (its own place: never asked, every reader compares the armies first)
+    a->allianceSet.assign(armies_.size(), 0);
     a->unitCap = cap;
   }
 
@@ -2111,6 +2217,7 @@ void Sim::ProcessDestroyQueue() {
     } else if (e->kind == Entity::Kind::Prop) {
       if (static_cast<Prop*>(e)->occupies) PropOccupancy(*this, static_cast<Prop*>(e), e->position, false);  // ~Prop 0x6fa05a
       if (collectProps) propsGone.emplace_back(e->id, static_cast<Prop*>(e)->mapIndex);
+      if (static_cast<Prop*>(e)->mapIndex >= 0) mapPropsGone.emplace_back(e->id, static_cast<Prop*>(e)->mapIndex);
       if (static_cast<Prop*>(e)->snapIn) snapPropsGone.emplace_back(e->id, static_cast<Prop*>(e)->snapCell);
       if (collectPropsSeen) propsSeen.armies.erase(e->id);  // (view-side: a wreck's seen set goes with it)
       props.erase(std::remove(props.begin(), props.end(), static_cast<Prop*>(e)), props.end());
@@ -2299,7 +2406,8 @@ void Sim::NoteOwned(ScriptObject* o) {
 // is deleted. The proof is the trap, MOHO64_DEAD_TRAP=1: a deleted task's pages are gone.
 uint32_t Sim::MarkReachedTasks() {
   const uint32_t sweep = ++taskSweep_;
-  static thread_local std::vector<BuildTask*> stack;
+  static thread_local simheap::Kept<std::vector<BuildTask*>> stackKept;
+  std::vector<BuildTask*>& stack = stackKept.Get();
   stack.clear();
   auto reach = [&](BuildTask* t) {
     if (t && t->reachedSweep != sweep) {
@@ -2449,6 +2557,7 @@ void Sim::VerifyUnitGridList(bool same) {
   if (!same) g_unitGridCounts.listMismatches.fetch_add(1, std::memory_order_relaxed);
 }
 void Sim::RebuildUnitGrid() {
+  const simheap::InGame inGame(this);
   int w = map_ ? (map_->width() + 15) / 16 + 1 : 64, h = map_ ? (map_->height() + 15) / 16 + 1 : 64;
   if (w != gridW_ || h != gridH_) {
     gridW_ = w;
@@ -2654,7 +2763,10 @@ void KeepOrder(std::vector<Unit*>& order, Sim::KeptOrder& k, const std::vector<U
       order[n++] = u;
     }
     order.resize(n);
-    static thread_local std::vector<Unit*> fresh, merged;
+    static thread_local simheap::Kept<std::vector<Unit*>> freshKept;
+    std::vector<Unit*>& fresh = freshKept.Get();
+    static thread_local simheap::Kept<std::vector<Unit*>> mergedKept;
+    std::vector<Unit*>& merged = mergedKept.Get();
     fresh.clear();
     for (Unit* u : units)
       if (key(u) > k.high) fresh.push_back(u);
@@ -2839,6 +2951,9 @@ struct PhaseTimer {
   double total[kN] = {}, lua[kN] = {};        // since the last report
   bool luaTimed = true;  // prof::IsTimedSim: false, its Lua is not counted (core/profile.h; its Lua columns read 0)
   double beatMs[kN] = {}, beatLua[kN] = {};  // this beat's (MOHO64_PROFILE_HITCH)
+  double lastBeatMs[kN] = {};                // the beat before's, kept for the host (Sim::LastBeatStages)
+  bool light = false;  // without MOHO64_PROFILE: only the stages' clock times of each beat, for the events' long_beat
+                       // (set per beat while a GameEvents list is attached: fourteen clock reads a beat, no Lua timer)
   double runTotal[kN] = {}, runLua[kN] = {};  // the whole run
   double luaBetween = 0;                      // Lua between the ticks (the command stream, the host)
   std::vector<float> tickMs;
@@ -2846,13 +2961,23 @@ struct PhaseTimer {
   bool on = getenv("MOHO64_PROFILE") != nullptr;
   std::shared_ptr<ParallelStats> parallel;  // the sim's worker pool's parallel view (core/workers.h)
   void Start() {
-    if (!on) return;
+    if (!on) {
+      if (light) t = tickStart = std::chrono::steady_clock::now();
+      return;
+    }
     if (tickMs.empty()) prof::ResetLuaTotals();  // (before the first tick: the start-up's Lua, not counted)
     luaBetween += prof::TakeLuaMs();
     t = tickStart = std::chrono::steady_clock::now();
   }
   void Lap(int i) {
-    if (!on) return;
+    if (!on) {
+      if (light) {
+        const auto n = std::chrono::steady_clock::now();
+        beatMs[i] += std::chrono::duration<double, std::milli>(n - t).count();
+        t = n;
+      }
+      return;
+    }
     auto n = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(n - t).count(), l = prof::TakeLuaMs();
     total[i] += ms;
@@ -2864,7 +2989,11 @@ struct PhaseTimer {
     t = n;
   }
   void EndTick(uint32_t tick) {
-    if (!on) return;
+    if (!on) {
+      if (light)
+        for (int i = 0; i < kN; ++i) lastBeatMs[i] = beatMs[i], beatMs[i] = 0;
+      return;
+    }
     const float ms = std::chrono::duration<float, std::milli>(t - tickStart).count();
     tickMs.push_back(ms);
     if (luaTimed && tickMs.size() % 3000 == 0) prof::DumpLuaTotals();  // (MOHO64_PROFILE_LUATOTAL only)
@@ -2884,7 +3013,7 @@ struct PhaseTimer {
       }
     }
     if (parallel) parallel->EndBeat();  // (the beat's parallel stages: listed by the hitch report above, now cleared)
-    for (int i = 0; i < kN; ++i) beatMs[i] = beatLua[i] = 0;
+    for (int i = 0; i < kN; ++i) lastBeatMs[i] = beatMs[i], beatMs[i] = beatLua[i] = 0;
   }
   void Report(uint32_t tick) {
     if (!on || tick % 1000 != 0) return;
@@ -3299,9 +3428,7 @@ void Sim::ApplyFocusArmy() {
 }
 
 std::vector<std::string> Sim::TakeSync() {
-  std::vector<std::string> out;
-  out.swap(pendingSync_);
-  return out;
+  return simheap::HandOver(pendingSync_);
 }
 
 // The lines of one print(...) call (ui REQUESTS 41), as the original's sim print makes them: 0x74b570 calls
@@ -3336,9 +3463,7 @@ void Sim::KeepPrint(const std::vector<std::string>& args) {
 }
 
 std::vector<std::string> Sim::TakePrints() {
-  std::vector<std::string> out;
-  out.swap(prints_);
-  return out;
+  return simheap::HandOver(prints_);
 }
 
 // The setup's own Sync, the original's "beat 0" (ui REQUESTS 33). The sim thread, CSimDriver::ThreadCreateSim
@@ -3364,6 +3489,7 @@ void Sim::SetupSync() {
 }
 
 void Sim::PausedBeat() {
+  const simheap::InGame inGame(this);
   SimFpScope fp;
   MOHO_ZONE_C("paused beat", 0x4b6ea8);
   // AdvanceBeat steps 15-19 run on paused beats too (beat_order.md 1), then Sim::Sync (EntityDB purge)
@@ -3396,8 +3522,9 @@ static void CrashTestHook(lua_State* L, lua_Debug*) {
 }
 
 void Sim::Tick() {
+  const simheap::InGame inGame(this);
   // (for the log's count of warnings by kind: the game tick a kind first and last came at, core/log.h; with two sims
-  // in one process the later beat's tick: a report is of one game)
+  // in one process the later beat's tick: a report is of one game, and a host's other sim says none, LogTallyChannel)
   LogSetGameTick(static_cast<int>(tick_));
   // The beat in the sim's floating-point state (core/fpenv.h), whatever thread the host runs it on. Seen
   // 2026-10-20: a played game run with MXCSR FTZ + DAZ (as a library could leave a thread) differs from beat 6496
@@ -3453,6 +3580,7 @@ void Sim::Tick() {
     MOHO_THREAD_NAME("sim");
   }
   PhaseTimer& phases = *phaseTimer;
+  phases.light = events != nullptr;
   phases.Start();
   MOHO_LAP(lap, "economy");
   {  // debug: MOHO64_DEBUG_RNGSHIFT=<tick>:<n> discards n raw draws at the start of that tick. When the Lua
@@ -4443,6 +4571,18 @@ void Sim::Tick() {
            tick_, gs.objects, gs.estimate, gs.cycles, gs.lastunits, gs.maxunits, gs.lastatomic, gs.maxatomic,
            gs.lastregray, gs.lastrebacks, gs.maxregray, gs.maxrebacks, gs.verifyfails);
   }
+  // (the log's count again, with the tick the game has now: what comes between this beat and the next, an order the
+  // host applies there, is counted at the coming beat's tick, not at this beat's start's)
+  LogSetGameTick(static_cast<int>(tick_));
+}
+
+std::vector<std::pair<const char*, double>> Sim::LastBeatStages() const {
+  std::vector<std::pair<const char*, double>> v;
+  if (!phaseTimer || !(phaseTimer->on || phaseTimer->light)) return v;
+  for (int i = 0; i < PhaseTimer::kN; ++i)
+    if (phaseTimer->lastBeatMs[i] > 0) v.emplace_back(phaseTimer->names[i], phaseTimer->lastBeatMs[i]);
+  std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  return v;
 }
 
 void Sim::ProfileTrackOrder(const std::vector<uint32_t>& ids, const std::string& what) {

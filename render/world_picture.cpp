@@ -80,6 +80,7 @@ struct WorldPicture::Impl {
   bool debug = false;                  // SetDebug
   std::string shaderCache;             // SetShaderCache
   std::vector<uint8_t>* checkCapture = nullptr;  // CaptureNextWindowFrame
+  std::function<void(gfx::Device&, int, int)> panels;  // [panels] SetWindowPanels
   std::unique_ptr<World> world;
   SimFrames frames;
   Frame frame;
@@ -376,6 +377,32 @@ struct WorldPicture::Impl {
   std::function<void(World&)> shownBefore;
   Camera shownCamera;
   bool shownCameraKnown = false;
+  bool mapOverlay = true;  // [lift] (SetMapOverlay)
+  bool planetWeather = true;  // [planetair] (SetPlanetWeather)
+  bool freeClock = false;     // [freeclock]
+  std::function<void(World&, double)> play;  // [deathtest] SetPlay
+  // [lift] What the host gives and is given is always the simulation's world; here it is brought to the drawn one and back.
+  // A camera goes up with what it looks at (a free one, whose target is only a point ahead, with its own place) and stays
+  // over the raised ground where it was over the simulation's.
+  Camera Lifted(Camera c) const {
+    if (!world || !world->lift.On()) return c;
+    const Vec3 eye = c.Eye();
+    float up = world->lift.At(c.cinematic ? eye : c.target);
+    const float over = eye.y - SimGround(eye.x, eye.z);
+    if (over > 0) up = std::max(up, world->GroundHeight(eye.x, eye.z) + std::min(over, 2.0f) - eye.y);
+    c.target.y += up;
+    return c;
+  }
+  bool Lowered(Vec3* hit) const {  // (true, for the answers above)
+    if (world->lift.On()) hit->y = world->map.water.present && hit->y <= world->map.water.elevation ? hit->y : hit->y - world->lift.Ground(hit->x, hit->z);
+    return true;
+  }
+  float SimGround(float x, float z) const {
+    if (!world) return 0;
+    if (!world->lift.On()) return world->GroundHeight(x, z);
+    const float h = world->map.Height(x, z) - world->lift.Ground(x, z);
+    return world->map.water.present ? std::max(h, world->map.water.elevation) : h;
+  }
   bool recovering = false;
   // [notice] SetRecoveryNotice's pixels (a copy: they outlast the device), where a check wants its frame read back, and
   // LoseDeviceForTest's switch for the next device RecoverDevice makes
@@ -566,6 +593,8 @@ bool WorldPicture::Open(const moho::Vfs* vfs, const std::string& mapPath, std::s
   m.world = std::make_unique<World>(m.device.get(), vfs);
   m.world->textures.detail = m.textureDetail;
   m.world->season = m.season;  // [seasons] (taken in as the map opens)
+  m.world->mapOverlay = m.mapOverlay;
+  m.world->planetWeather = m.planetWeather;
   Impl::ApplyBundlesTo(*m.world, m.BundlesNow());  // (the lighting options, as set before Open; held or not)
   if (!m.world->Open(mapPath, World::Options{}, error)) return false;
   m.frames.SetSightGrid(static_cast<float>(m.world->map.width), static_cast<float>(m.world->map.height));
@@ -589,12 +618,13 @@ bool WorldPicture::BeginMap(const std::string& mapPath, std::function<void(World
   Impl::Load* l = load.get();
   // (all of it on the loading thread, the world's making too: its parts' making took half a second on the frames' thread;
   // `before` there as well; the picture's settings as they are now)
-  l->thread = std::thread([l, vfs = m.vfs, detail = m.textureDetail, season = m.season, bundles = m.BundlesNow(), before = std::move(before)] {
+  l->thread = std::thread([l, vfs = m.vfs, detail = m.textureDetail, season = m.season, overlay = m.mapOverlay, bundles = m.BundlesNow(), before = std::move(before)] {
     gRayShadersHere = l->rays ? 1 : 0;
     l->world = std::make_unique<World>(l->device.get(), vfs);
     World& w = *l->world;
     w.textures.detail = detail;
     w.season = season;
+    w.mapOverlay = overlay;
     Impl::ApplyBundlesTo(w, bundles);  // (the lighting options, as set when it was begun)
     if (before) before(w);
     std::string error;
@@ -665,6 +695,7 @@ bool WorldPicture::SwapMap() {
   std::unique_ptr<World> old = std::move(m.world);
   std::unique_ptr<LoadingDevice> oldDevice = std::move(m.worldDevice);
   m.world = std::move(load->world);
+  m.world->planetWeather = m.planetWeather;  // [planetair]
   m.worldDevice = std::move(load->device);
   m.worldDevice->Live();
   gRayShaders = load->rays;  // (the frames' thread's, for the world shown now: World::Begin, what it builds later)
@@ -868,6 +899,7 @@ void WorldPicture::Impl::LetGoForRecovery() {
     if (!m.cancelled.empty() || !m.going.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   // (the picture's own on the device: the handles mean nothing on the next one, which makes them again at need)
+  if (m.panels) m.panels(*m.device, 0, 0);  // [panels]
   m.layer = {};
   m.layerPipeline = {};
   m.layerMadeWidth = m.layerMadeHeight = 0;
@@ -1447,6 +1479,7 @@ bool WorldPicture::PrepareSession(const moho::Sim& sim) {
       // the warm frames again, with the session's first beat: its units and props drawn unseen once (their first-time work,
       // icons and bars, scars watched, textures at first sight), recorded here as the loading thread recorded them
       if (l->beat && !l->stopSession.load(std::memory_order_acquire)) {
+        w.Raise(l->beat.get());  // [lift]
         const double t2 = SteadySeconds();
         {
           std::lock_guard<std::mutex> lock(l->warmLock);
@@ -1671,6 +1704,13 @@ void WorldPicture::Impl::LayInterface(int width, int height) {
     m.device->Draw(3);
   }
   m.layerPixels = nullptr;
+  if (m.panels) m.panels(*m.device, width, height);  // [panels]
+}
+
+void WorldPicture::SetWindowPanels(std::function<void(gfx::Device&, int, int)> draw) {
+  Impl& m = *impl_;
+  if (m.panels && m.device) m.panels(*m.device, 0, 0);
+  m.panels = std::move(draw);
 }
 
 void WorldPicture::CaptureNextWindowFrame(std::vector<uint8_t>* out) { impl_->checkCapture = out; }
@@ -1857,6 +1897,8 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
     playing = m.photo.playing;
   } else {
     playing = m.frames.FrameAt(shown, &m.frame);
+    m.world->Raise(&m.frame);  // [lift]
+    if (m.freeClock) shown = std::max(tick - 1, 0.0);  // [freeclock]
     if (m.photoFrame) {
       m.photo.gameFrame = m.frame;
       m.photo.shown = shown;
@@ -1880,6 +1922,7 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
     m.playingNow = playing;
     if (playing) {
       m.frames.TakeEffectEvents(&m.events);
+      m.world->Raise(&m.events);
       m.world->effects.QueueHeld(std::move(m.events), shown);  // [heldworld] (what lasts of them, for when it is shown again)
       m.events.clear();
       std::vector<FramePropEvent> changed;
@@ -1912,11 +1955,13 @@ void WorldPicture::PrepareWorld(const Camera& camera, int width, int height, dou
   }
   m.framegenHeld = m.viewsNow && m.SplitOn() && m.world->frameGeneration;
   if (m.framegenHeld) m.world->frameGeneration = false;
-  m.world->Begin(camera, beginWidth, beginHeight, static_cast<float>(shown * 0.1), shown * 0.1);
+  m.world->Begin(m.photoFrame ? camera : m.Lifted(camera), beginWidth, beginHeight, static_cast<float>(shown * 0.1), shown * 0.1);
   if (m.framegenHeld) m.world->frameGeneration = true;
   if (!m.photoFrame && !m.world->photo && !m.world->sidePicture) m.NoteLight();  // (photofix: a frame of the window's)
+  if (m.play) m.play(*m.world, shown * 0.1);  // [deathtest]
   if (playing) {
     m.frames.TakeEffectEvents(&m.events);
+    m.world->Raise(&m.events);
     {  // how the scenery changed
       std::vector<FramePropEvent> changed;
       m.frames.TakePropEvents(&changed);
@@ -1952,7 +1997,7 @@ void WorldPicture::SetBuildPreviews(const std::vector<BuildPreview>& previews) {
   for (const BuildPreview& p : previews) {
     World::Ghost g;
     g.blueprint = p.blueprint;
-    g.position = {p.position[0], p.position[1], p.position[2]};
+    g.position = impl_->world->lift.Raised({p.position[0], p.position[1], p.position[2]});
     g.heading = p.heading;
     g.tint = p.free ? Vec3{0.3f, 1.0f, 0.4f} : Vec3{1.0f, 0.25f, 0.2f};
     if (p.placing) g.tint = g.tint * 1.4f;  // [ghost] (ui request 41: the cursor's ghost brighter than the ordered sites)
@@ -2240,6 +2285,13 @@ WorldPicture::CardMemoryNow WorldPicture::CardMemory() const {
 void WorldPicture::SetTextureDetail(int drop) { impl_->textureDetail = std::clamp(drop, 0, 2); }
 
 // [seasons] (kept for the next Open; the open map keeps the season it took)
+void WorldPicture::SetMapOverlay(bool on) { impl_->mapOverlay = on; }
+void WorldPicture::SetFreeClock(bool on) { impl_->freeClock = on; }  // [freeclock]
+void WorldPicture::SetPlay(std::function<void(World&, double)> play) { impl_->play = std::move(play); }  // [deathtest]
+void WorldPicture::SetPlanetWeather(bool on) {  // [planetair]
+  impl_->planetWeather = on;
+  if (impl_->world) impl_->world->planetWeather = on;
+}
 void WorldPicture::SetSeason(Season season) {
   impl_->season = season;
   if (impl_->world) impl_->world->season = season;
@@ -2311,8 +2363,8 @@ void WorldPicture::SetShapes(const std::vector<Line>& lines, const std::vector<R
   World& w = *impl_->world;
   w.lines.clear();
   w.rings.clear();
-  for (const Line& l : lines) w.lines.push_back({{l.a[0], l.a[1], l.a[2]}, {l.b[0], l.b[1], l.b[2]}, l.color, l.width});
-  for (const Ring& r : rings) w.rings.push_back({{r.centre[0], r.centre[1], r.centre[2]}, r.radius, r.color});
+  for (const Line& l : lines) w.lines.push_back({w.lift.Raised({l.a[0], l.a[1], l.a[2]}), w.lift.Raised({l.b[0], l.b[1], l.b[2]}), l.color, l.width});
+  for (const Ring& r : rings) w.rings.push_back({w.lift.Raised({r.centre[0], r.centre[1], r.centre[2]}), r.radius, r.color});
 }
 
 void WorldPicture::SetOrderLines(const std::vector<std::string>& textures, const std::vector<OrderLeg>& legs, const std::vector<OrderMark>& marks) {
@@ -2322,8 +2374,9 @@ void WorldPicture::SetOrderLines(const std::vector<std::string>& textures, const
   o.legs.clear();
   o.marks.clear();
   auto v = [](const float* f) { return Vec3{f[0], f[1], f[2]}; };
-  for (const OrderLeg& l : legs) o.legs.push_back({v(l.a), v(l.b), v(l.ta), v(l.tb), l.baseWidth, l.color, l.texture, l.uvAspect, l.animRate});
-  for (const OrderMark& m : marks) o.marks.push_back({v(m.position), m.texture, m.color, m.size});
+  const GroundLift& lift = impl_->world->lift;
+  for (const OrderLeg& l : legs) o.legs.push_back({lift.Raised(v(l.a)), lift.Raised(v(l.b)), v(l.ta), v(l.tb), l.baseWidth, l.color, l.texture, l.uvAspect, l.animRate});
+  for (const OrderMark& m : marks) o.marks.push_back({lift.Raised(v(m.position)), m.texture, m.color, m.size});
 }
 
 void WorldPicture::SetOrderLineSettings(float lineScale, float curveSmoothness, int curveSegments, float markMinPixels, float markMaxPixels) {
@@ -2351,7 +2404,7 @@ void WorldPicture::SetRanges(const std::vector<RangeGroup>& groups, float zoomNe
     to.innerNear = g.innerNear;
     to.innerFar = g.innerFar;
     to.fill = g.fill;  // [range fill]
-    for (const RangeRing& r : g.rings) to.rings.push_back({{r.centre[0], r.centre[1], r.centre[2]}, r.radius, r.innerRadius});
+    for (const RangeRing& r : g.rings) to.rings.push_back({impl_->world->lift.Raised({r.centre[0], r.centre[1], r.centre[2]}), r.radius, r.innerRadius});
     ranges.groups.push_back(std::move(to));
   }
 }
@@ -2366,7 +2419,7 @@ void WorldPicture::SetWorldMeshes(const std::vector<WorldMesh>& meshes) {
     p.texture = m.texture;
     p.shader = m.shader;
     p.uniformScale = m.uniformScale;
-    p.position = {m.position[0], m.position[1], m.position[2]};
+    p.position = impl_->world->lift.Raised({m.position[0], m.position[1], m.position[2]});
     p.orientation = {m.orientation[0], m.orientation[1], m.orientation[2], m.orientation[3]};
     p.scale = {m.scale[0], m.scale[1], m.scale[2]};
     p.color = {static_cast<float>((m.color >> 16) & 0xff) / 255.0f, static_cast<float>((m.color >> 8) & 0xff) / 255.0f, static_cast<float>(m.color & 0xff) / 255.0f};
@@ -2637,12 +2690,12 @@ bool WorldPicture::MinimapGroundAt(float x, float y, Vec3* hit) const {
   const Impl& m = *impl_;
   if (!m.mapWidth || !m.world) return false;
   const Ray ray = m.mapCamera.PixelRay(x, y, static_cast<float>(m.mapWidth), static_cast<float>(m.mapHeight));
-  if (HitGround(m.world->map, ray, true, hit)) return true;
-  return HitPlaneY(ray, m.mapCamera.target.y, hit);
+  if (HitGround(m.world->map, ray, true, hit)) return m.Lowered(hit);
+  return HitPlaneY(ray, m.mapCamera.target.y, hit) && m.Lowered(hit);
 }
 
-bool WorldPicture::Project(Vec3 world, float* x, float* y) const { return impl_->world && impl_->world->Project(world, x, y); }
-bool WorldPicture::GroundAt(float x, float y, Vec3* hit) const { return impl_->world && impl_->world->GroundAt(x, y, hit); }
+bool WorldPicture::Project(Vec3 world, float* x, float* y) const { return impl_->world && impl_->world->Project(impl_->world->lift.Raised(world), x, y); }
+bool WorldPicture::GroundAt(float x, float y, Vec3* hit) const { return impl_->world && impl_->world->GroundAt(x, y, hit) && impl_->Lowered(hit); }
 bool WorldPicture::UnitTransform(uint32_t id, double tick, float position[3], float orientation[4]) const {
   // (the moment PrepareWorld shows for that tick: one beat back from the newest, within the beats kept)
   const double first = static_cast<double>(impl_->frames.FirstTick()), last = static_cast<double>(impl_->frames.LastTick());
@@ -2657,11 +2710,11 @@ void WorldPicture::UnitsIn(float x0, float y0, float x1, float y1, std::vector<u
   out->clear();
   if (impl_->world) impl_->world->UnitsIn(x0, y0, x1, y1, out);
 }
-float WorldPicture::GroundHeight(float x, float z) const { return impl_->world ? impl_->world->GroundHeight(x, z) : 0; }
+float WorldPicture::GroundHeight(float x, float z) const { return impl_->SimGround(x, z); }
 float WorldPicture::TerrainHeight(float x, float z) const {
   if (!impl_->world) return 0;
   const MapData& m = impl_->world->map;
-  return moho::TerrainHeightOf(m.heights.data(), m.width, m.height, m.heightScale, x, z);
+  return moho::TerrainHeightOf(m.heights.data(), m.width, m.height, m.heightScale, x, z) - impl_->world->lift.Ground(x, z);
 }
 World* WorldPicture::world() { return impl_->world.get(); }
 
@@ -2670,7 +2723,7 @@ World* WorldPicture::world() { return impl_->world.get(); }
 GroundFn WorldPicture::CineGround() const {
   const Impl* m = impl_.get();
   const float width = m->world ? static_cast<float>(m->world->map.width) : 0, height = m->world ? static_cast<float>(m->world->map.height) : 0;
-  return MirroredGround([m](float x, float z) { return m->world ? m->world->GroundHeight(x, z) : 0.0f; }, width, height);
+  return MirroredGround([m](float x, float z) { return m->SimGround(x, z); }, width, height);
 }
 
 void WorldPicture::SetLens(const Lens& lens) {
@@ -2838,7 +2891,7 @@ World::Moment WorldPicture::Impl::MomentShown(bool settled) const {
   return m;
 }
 
-void WorldPicture::SetPhotoMoment(float hour, int weather, float strength) {
+void WorldPicture::SetPhotoMoment(float hour, int weather, float strength, float wet) {
   Impl& m = *impl_;
   gfx::CardMemoryWarmUp();  // (photofix2: a photo may follow; its plan asks the card's memory)
   // what is asked: the kind's clouds, its rain, snow and fog at that strength, the ground wet or snowed on to match
@@ -2853,7 +2906,7 @@ void WorldPicture::SetPhotoMoment(float hour, int weather, float strength) {
   to.rain = kind.rain * strength;
   to.snow = kind.snow * strength;
   to.fog = kind.fog * strength;
-  to.wet = std::min(1.0f, to.rain * 2);
+  to.wet = wet >= 0 ? std::min(wet, 1.0f) : std::min(1.0f, to.rain * 2);
   to.snowLying = std::min(1.0f, to.snow * 1.25f);
   // eased from what is shown now: the moment on its way, or the game's own as last drawn (with the map's own fixed
   // light there is no hour to come from: the hour is there at once)
@@ -2939,7 +2992,8 @@ float WorldPicture::FocusAt(float x, float y) {
   return m.focus->Read(w.post.Depth(), w.view.width, w.view.height, x * sx, y * sy, false, w.camera, water);
 }
 
-bool WorldPicture::StartPhoto(const Camera& camera, int width, int height, double tick, int supersample, int settleFrames) {
+bool WorldPicture::StartPhoto(const Camera& given, int width, int height, double tick, int supersample, int settleFrames) {
+  const Camera camera = impl_->Lifted(given);  // [lift]
   Impl& m = *impl_;
   Impl::Photo& p = m.photo;
   if (p.assembling && p.ready) {  // (one put together and never asked for)
@@ -3178,6 +3232,8 @@ float WorldPicture::PhotoProgress() const {
   return static_cast<float>(0.95 * done / frames);
 }
 
+bool WorldPicture::PhotoAtWork() const { return impl_->photo.on || impl_->photo.assembling || impl_->photo.done; }
+
 WorldPicture::PhotoNumbers WorldPicture::LastPhotoNumbers() const {
   const Impl::Photo& p = impl_->photo;
   PhotoNumbers n;
@@ -3250,6 +3306,10 @@ WorldPicture::ViewRect WorldPicture::ViewPlace(int view) const {
 
 Camera WorldPicture::ViewCamera(int view) const {
   const Impl& m = *impl_;
+  if (m.world && m.world->lift.On()) {  // [lift] (as it was given)
+    if (view > 0 && static_cast<size_t>(view) < m.views.size()) return m.views[static_cast<size_t>(view)].camera;
+    return m.shownCamera;
+  }
   if (view > 0 && static_cast<size_t>(view) < m.sides.size() && m.sides[static_cast<size_t>(view)] && m.sides[static_cast<size_t>(view)]->drawn)
     return m.sides[static_cast<size_t>(view)]->camera;
   return m.world ? m.world->camera : Camera{};
@@ -3273,6 +3333,7 @@ static const ViewSide* DrawnSide(const std::vector<std::unique_ptr<ViewSide>>& s
 bool WorldPicture::ViewProject(int view, Vec3 p, float* x, float* y) const {
   World* w = impl_->world.get();
   if (!w) return false;
+  p = w->lift.Raised(p);
   if (view == 0) return w->Project(p, x, y);
   const ViewSide* s = DrawnSide(impl_->sides, view);
   return s && AskView(w, s, [&] { return w->Project(p, x, y); });
@@ -3281,9 +3342,9 @@ bool WorldPicture::ViewProject(int view, Vec3 p, float* x, float* y) const {
 bool WorldPicture::ViewGroundAt(int view, float x, float y, Vec3* hit) const {
   World* w = impl_->world.get();
   if (!w) return false;
-  if (view == 0) return w->GroundAt(x, y, hit);
+  if (view == 0) return w->GroundAt(x, y, hit) && impl_->Lowered(hit);
   const ViewSide* s = DrawnSide(impl_->sides, view);
-  return s && AskView(w, s, [&] { return w->GroundAt(x, y, hit); });
+  return s && AskView(w, s, [&] { return w->GroundAt(x, y, hit); }) && impl_->Lowered(hit);
 }
 
 uint32_t WorldPicture::ViewUnitAt(int view, float x, float y) const {
@@ -3366,8 +3427,9 @@ void WorldPicture::DrawViews(int width, int height) {
   w.particles.frameViews.clear();
   w.particles.frameViews.push_back(w.view);
   for (size_t i = 1; i < m.views.size(); ++i)
-    w.particles.frameViews.push_back(View::Make(m.views[i].camera, std::max(m.views[i].rect.width, 16), std::max(m.views[i].rect.height, 16),
+    w.particles.frameViews.push_back(View::Make(m.Lifted(m.views[i].camera), std::max(m.views[i].rect.width, 16), std::max(m.views[i].rect.height, 16),
                                                 static_cast<float>(m.lastTick * 0.1)));
+  w.rideViews_ = w.particles.frameViews;  // [rideseen] (world.h: what floats near none of them does not ride the waves next frame)
   // view 0
   const bool fills = m.Fills(m.views[0].rect, width, height);
   if (fills) {
@@ -3414,7 +3476,7 @@ void WorldPicture::DrawViews(int width, int height) {
     m.device->SetScene(kRaySceneSlot, {});
     m.device->SetViewWindow(s.color, s.depth);
     m.device->Mark("another view");
-    w.Begin(v.camera, vw, vh, static_cast<float>(shown * 0.1), shown * 0.1);
+    w.Begin(m.Lifted(v.camera), vw, vh, static_cast<float>(shown * 0.1), shown * 0.1);
     if (m.playingNow) {
       w.effects.Update(shown, m.frame);  // (the effects' lists for this frame again: beams' lights, bands, build beams, drives)
       w.AddFrame(m.frame, m.armyColors);

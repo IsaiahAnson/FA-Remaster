@@ -37,6 +37,8 @@
 //           to which the map's decals are drawn
 // --props-as-game  [proplift] the map's props stored below the ground drawn on it, where every game has them (FAF's
 //           Prop.lua lifts them as a game starts; World::Options::propsAsGame): for looking at a map without a game
+// --map-overlay <folder>, --no-map-overlay  [lift] a map tool's overlay folder (heights.bin, materials.json) laid over the map;
+//           the map drawn without the one it has beside it (World::mapOverlay)
 // --decal-fade <f>  [decalfade] the decals fade out with distance as the original's (World::decalFadeFraction): <f>
 //           is its ren_DecalFadeFraction, 0.5 the stock game's, 0.25 FAF's (without it: as before, the last fifth)
 // --lod-scale <s>  [lodscale] the camera's LOD scale (Camera::lodScale, the original's cam_SetLOD): 0.7 FAF's Level of
@@ -49,6 +51,7 @@
 //           its site round it, 4 pixels wide, as the interface sets them while it is placed (green; red when `blocked`); may
 //           be given again for more. --ghost-look <0|1>: World::ghostLook (1 see-through, 0 the solid one as before);
 //           --guide-pull <units>: World::guidePull (0: the outline in the ground cover, as before)
+// --veil-cyan  [violetveil] a Cybran unit's stealth veil pale cyan as the other factions', as before (World::violetVeil off)
 // --cloak-look <0|1>, --stealth-look <0|1>  [stealthlook] World::cloakLook, stealthLook (0: units cloaked or hidden from radar
 //           drawn as any other, as before)
 // --window-cycle  with --map and --screenshot <name>.png: one window shown by a menu's picture (the interface
@@ -167,6 +170,8 @@
 //           simulation's state before that beat (its other verbs are not read: a benchmark's set-up, as the engine's
 //           B3 makes its two armies and orders them at each other, docs/benchmarks.md)
 // --noicons, --icon-scale <n>  strategic icons: off, or n screen pixels for each of a symbol's (key I switches them)
+// --mark-zoom <zoom>  [markzoom] a pause mark is twice its picture's size up to that zoom and smaller beyond (260 unless
+//           given; 0: twice at every zoom, as before)
 // --icon-fade <share>  [iconzoom] a symbol comes in over that share of its blueprint's IconFadeInZoom (StrategicIcons::
 //           fadeShare): 0 at once, as the original (the default), 0.1 as before 2026-11-04
 // --ao      ambient occlusion in the modern look: 0 off to 1 full (key O switches it)
@@ -218,11 +223,16 @@
 //           original's); --pause-marks-own: over the focus army's own units only (World::pauseMarksOnAllies off)
 // --allies <army>,<army>,...  (checks) the armies allied with --focus's (from 1; World::alliedArmies, which the interface
 //           sets from the game): their life bars and pause marks show as the focus army's own
+// --shot-light-brightest  [shothue] a shot's light as its colour ramp says, as before (the Cybran lasers lit the ground white)
+// --effects-all  [fxstill] every emitter placed anew every frame, also those on still units far from every view, as before
+//                (Effects::skipStill)
+// --ride-unseen  [rideseen] every floating unit rides the waves, also those no view shows, as before (World::rideUnseen)
 // --shell-start-old  [shellstart] a new shell drawn from its first place on, one step out of its muzzle, as before (not
 //           from where it was made: SimFrames::shellStart)
 // --mirror-grain <bits>  [mirrorgrain] the mirror's grain trials named by their bits (Water::mirrorGrain: 1 the rain's fade,
 //           2 the Fresnel by a calmer surface, 4 by the waves' true slopes, 8 by the pixel's footprint; the default is 9;
 //           0: as before 2026-11-14); the four switches named above add theirs to none
+// --fog-frame-dark  [edgeframe] the world beyond the map's edge dimmed as unseen ground whatever the edge beside it, as before
 // --fog-frame-old  [fogframe] the fog of war's dimming outside the map let go from the edge on, as before (not held as far
 //           out as the farthest zoom shows)
 // --cloud-zoom  (cloudzoom) zooming out through the clouds (cloud_zoom.h, World::cloudZoom; with --clouds-3d): the game's
@@ -449,6 +459,8 @@
 //           remastered map): its stones stand up and its hollows sink as the eye passes, a low sun shades the hollows;
 //           --ground-parallax-tune depth[,reach[,shadows]]: the relief that many times the scans' real one (1), full
 //           within reach world units of the eye and gone by half as far again (20), its shade from the sun 0..1 (1)
+// --ground-parallax-steep  [reliefsteep] the relief close by kept on steep ground and at flat angles of view, as before
+//           (Terrain::parallaxSteep; it shifted and smeared there as the camera turned)
 // --remastered-tarmacs  [tarmac] the pads under buildings drawn in the visuals track's materials where it has remade them
 //           (World::remasteredTarmacs, tarmacs.h; modern look with the remastered effects): lit with the modern light, wet
 //           with puddles in their joints in rain, their relief close by with --ground-parallax, scuffed by --deep-tracks,
@@ -622,6 +634,7 @@
 //           --stream-water-tune depth[,murk[,flow]]: the deepest water as a share of the half width (0.32), how much a unit
 //           of it hides of the bed as so many units of the sea's water (6), its speed times (1); --stream-water-view n: in
 //           place of the water 1 its depth, 2 its flow (red the speed, green the white water, blue what it meets)
+//           --stream-no-join: where two streams meet, each drawn for itself, the one over the other, as before 7 December 2026
 // --wildlife  life in the world (wildlife.h, World::wildlife; modern look): flocks of birds over the woods and gulls over
 //           the shores, scattered by fighting near them, and fireflies at dusk and by night. --wildlife-verbose: where
 //           the flocks are, and the nearest at the start and the end; --wildlife-noise x,z,at[,every]: a noise of fighting
@@ -907,6 +920,7 @@
 //           for example /meshes/game/map-border_squ_uef_mesh
 // --focus <army>  with --sim or --session: the picture is for that army (from 1): other armies' units show
 //           only as it knows them (seen, a blip on radar, or not at all)
+// --closed-soft band[,keeps]  [closedsoft] what lies outside --playable dims over that many world units to `keeps` of its light, no line (40,0.72; 0: the dark line, as before)
 // --playable x0,z0,x1,z1  only that part of the map can be played (World::playable, the campaign's
 //           SetPlayableArea): outside it black (the original's), or dimmed in the modern look with the world
 //           beyond the map's edge; nothing of the game shown there
@@ -1155,6 +1169,9 @@ struct Options {
   bool fixedStep = false;               // --fixed-step [wakes]
   bool shellBlend = true;               // --shells-as-before (shell curve)
   bool shellStart = true;               // --shell-start-old [shellstart]
+  bool rideUnseen = false;              // --ride-unseen [rideseen]
+  bool effectsAll = false;              // --effects-all [fxstill]
+  bool shotLightWhite = false;          // --shot-light-brightest [shothue]
   std::string shellLog;                 // --shell-log (shell curve)
   float farStep = -1;                   // --far-step (far step; -1: the frames' own)
   std::string unitLog;                  // --unit-log (far step)
@@ -1230,6 +1247,7 @@ struct Options {
   bool noMudRuts = false;               // --no-mud-ruts [mud ruts]
   bool holesAdded = false;              // --holes-added [churn]
   bool groundParallax = false;          // [parallax] --ground-parallax
+  bool parallaxSteep = false;           // [reliefsteep] --ground-parallax-steep
   bool mudMask = false;                 // [ground mud] --mud-mask
   bool rainGround = false;              // [rain ground] --rain-ground
   bool snowGround = false;              // [snow ground] --snow-ground
@@ -1330,6 +1348,7 @@ struct Options {
   float cloudsMix = -1;                 // [cloudmix] --clouds-mix
   bool stormCells = true;               // [stormcells] --no-storm-cells
   bool fogFrameOld = false;             // [fogframe] --fog-frame-old
+  bool fogFrameDark = false;  // --fog-frame-dark [edgeframe]
   bool pauseMarkHigh = false, pauseMarksOwn = false;  // [pausemark2] --pause-mark-high, --pause-marks-own
   uint64_t allies = 0;                  // --allies
   bool rainUnderClouds = true;          // [rainover] --rain-under-shadow
@@ -1420,6 +1439,7 @@ struct Options {
   std::string inspect;                  // --inspect
   float iconScale = 0;  // screen pixels for each pixel of a strategic icon; 0: by the picture's height
   float iconFade = -1;  // [iconzoom] --icon-fade (-1: StrategicIcons' own)
+  float markZoom = -1;  // [markzoom] --mark-zoom (-1: StrategicIcons' own; 0: marks twice their size at every zoom)
   Look look = Look::Modern;
   int frames = 0;
   float lodPixels = 0;
@@ -1434,6 +1454,7 @@ struct Options {
   float fogClear = -1;                  // [mistpatch] --fog-clear
   int focus = 0;                        // --focus
   float playable[4] = {0, 0, 0, 0};     // --playable
+  float closedSoft[2] = {-1, 0.72f};    // [closedsoft] --closed-soft
   bool unexplored = false;              // --unexplored
   bool ranges = false;                  // --ranges
   bool shielded = false;                // --shielded
@@ -1498,6 +1519,8 @@ struct Options {
   std::vector<std::string> ghosts;       // [glitches] --ghost
   int ghostLook = -1;                    // [glitches] --ghost-look
   int cloakLook = -1, stealthLook = -1;  // [stealthlook] --cloak-look, --stealth-look
+  bool veilCyan = false;                 // [violetveil] --veil-cyan
+  bool streamNoJoin = false;             // [streamjoin] --stream-no-join
   float guidePull = -1;                  // [glitches] --guide-pull
   std::string hide;    // --hide: kinds of effect left out
   std::string picture; // --picture
@@ -1507,6 +1530,8 @@ struct Options {
   std::string mapDecals;  // --map-decals (empty: as the map's remap.json entry says, else normals)
   float decalTurn = 1, decalRange = 1;
   bool propsAsGame = false;  // [proplift] --props-as-game
+  bool mapOverlay = true;    // [lift] --no-map-overlay
+  std::string overlayFrom;   // [lift] --map-overlay
   float decalFade = -1, lodScale = 1;  // [decalfade] --decal-fade, [lodscale] --lod-scale
   std::string decalFilter;  // --decal-filter: only the map's decals whose texture's name holds this
   bool listBones = false;
@@ -1541,6 +1566,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--bars") o->bars = true;  // life bars on from the start (key B switches them)
     else if (a == "--paused") o->paused = true;
     else if (a == "--props-as-game") o->propsAsGame = true;  // [proplift]
+    else if (a == "--no-map-overlay") o->mapOverlay = false;  // [lift]
     else if (a == "--noshadows") o->shadows = false;
     else if (a == "--place-alone") o->placeAlone = true;  // (close-ups of a remastered unit alone)
     else if (a == "--no-lamp-shadows") o->lampShadows = false;
@@ -1549,6 +1575,8 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--no-hull-shade") o->hullShade = false;      // [hullshade]
     else if (a == "--merge-bright") o->mergeFlux = false;        // [mergeflux]
     else if (a == "--no-tracers") o->tracers = false;
+    else if (a == "--veil-cyan") o->veilCyan = true;  // [violetveil]
+    else if (a == "--stream-no-join") o->streamNoJoin = true;  // [streamjoin]
     else if (a == "--contrails-hot") o->contrailVapour = false;  // [contrailvapour]
     else if (a == "--tracers-energy") o->tracersEnergy = true;  // [tracerkinds]
     else if (a == "--no-shore-soak") o->shoreSoak = false;  // [bigtest]
@@ -1633,6 +1661,9 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--fixed-step") o->fixedStep = true;  // [wakes]
     else if (a == "--shells-as-before") o->shellBlend = false;  // (shell curve)
     else if (a == "--shell-start-old") o->shellStart = false;  // [shellstart]
+    else if (a == "--ride-unseen") o->rideUnseen = true;  // [rideseen]
+    else if (a == "--effects-all") o->effectsAll = true;  // [fxstill]
+    else if (a == "--shot-light-brightest") o->shotLightWhite = true;  // [shothue]
     else if (a == "--surf") o->surf = true;
     else if (a == "--ocean") o->oceanWaves = true;  // [ocean]
     else if (a == "--ocean-lift") o->oceanWaves = o->oceanLift = true;  // [lift]
@@ -1671,6 +1702,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--no-mud-ruts") o->noMudRuts = true;  // [mud ruts]
     else if (a == "--holes-added") o->holesAdded = true;  // [churn]
     else if (a == "--ground-parallax") o->groundParallax = true;  // [parallax]
+    else if (a == "--ground-parallax-steep") o->parallaxSteep = true;  // [reliefsteep]
     else if (a == "--remastered-tarmacs") o->remasteredTarmacs = true;  // [tarmac]
     else if (a == "--no-read-ahead") o->readAhead = false;  // [hitches]
     else if (a == "--mud-mask") o->mudMask = true;  // [ground mud]
@@ -1718,6 +1750,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--clouds-full") o->clouds3d = o->cloudsFull = true;
     else if (a == "--no-storm-cells") o->stormCells = false;  // [stormcells]
     else if (a == "--fog-frame-old") o->fogFrameOld = true;  // [fogframe]
+    else if (a == "--fog-frame-dark") o->fogFrameDark = true;  // [edgeframe]
     else if (a == "--pause-mark-high") o->pauseMarkHigh = true;  // [pausemark2]
     else if (a == "--pause-marks-own") o->pauseMarksOwn = true;  // [pausemark2]
     else if (a == "--rain-under-shadow") o->rainUnderClouds = false;  // [rainover]
@@ -1827,6 +1860,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--data") o->data.push_back(v);
     else if (a == "--mods") o->mods.push_back(v);
     else if (a == "--maps") o->maps.push_back(v);
+    else if (a == "--map-overlay") o->overlayFrom = v;  // [lift]
     else if (a == "--preview") o->previews.push_back(v);
     else if (a == "--remasters") o->remasters.push_back(v);
     else if (a == "--place") o->place.push_back(v);
@@ -2095,6 +2129,7 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--ao") o->ao = static_cast<float>(atof(v));
     else if (a == "--icon-scale") o->iconScale = static_cast<float>(atof(v));
     else if (a == "--icon-fade") o->iconFade = static_cast<float>(atof(v));  // [iconzoom]
+    else if (a == "--mark-zoom") o->markZoom = static_cast<float>(atof(v));  // [markzoom]
     else if (a == "--sun") o->sun = static_cast<float>(atof(v));
     else if (a == "--sky") o->sky = static_cast<float>(atof(v));
     else if (a == "--exposure") o->exposure = static_cast<float>(atof(v));
@@ -2296,6 +2331,9 @@ bool ParseOptions(int argc, char** argv, Options* o) {
     else if (a == "--reflection") o->reflection = static_cast<float>(atof(v));
     else if (a == "--heading") o->heading = static_cast<float>(atof(v));
     else if (a == "--pitch") o->pitch = static_cast<float>(atof(v));
+    else if (a == "--closed-soft") {  // [closedsoft]
+      if (sscanf(v, "%f,%f", &o->closedSoft[0], &o->closedSoft[1]) < 1) return false;
+    }
     else if (a == "--playable") {
       if (sscanf(v, "%f,%f,%f,%f", &o->playable[0], &o->playable[1], &o->playable[2], &o->playable[3]) != 4) return false;
     } else if (a == "--at") {
@@ -2787,6 +2825,7 @@ int main(int argc, char** argv) {
     }
     if (opt.map.empty()) opt.map = live.MapPath();
     if (!opt.picture.empty()) {  // the pixel interface, fed by the same simulation
+      picture.SetMapOverlay(opt.mapOverlay);
       picture.SetMinimapMeshes(opt.minimapMeshes);  // [pings] (--minimap-meshes)
       if (opt.pictureWindow) {  // (into a window of its own, as the interface's would be)
         pictureWindow = Window::Create("FA Remastered (picture into a window)", opt.width, opt.height, &error, true, false);
@@ -2893,6 +2932,9 @@ int main(int argc, char** argv) {
     wo.decalTurn = opt.decalTurn;
     wo.decalRange = opt.decalRange;
     wo.propsAsGame = opt.propsAsGame;  // [proplift]
+    world.mapOverlay = opt.mapOverlay;  // [lift]
+    world.overlayFrom = opt.overlayFrom;
+    if (!opt.overlayFrom.empty() && moho::hostfs::IsDirectory(opt.overlayFrom + "/takumi_props")) vfs.Mount(opt.overlayFrom + "/takumi_props", kOwnProps);  // [rocks]
     wo.verbose = opt.debug;
     world.textures.detail = opt.textureDetail;
     world.textures.unitCap = opt.unitTextureCap;  // [texcap]
@@ -2958,6 +3000,8 @@ int main(int argc, char** argv) {
   world.surfRoughness = opt.surfRough;
   world.oceanWaves = opt.oceanWaves;  // [ocean]
   world.oceanLift = opt.oceanLift;    // [lift]
+  world.rideUnseen = opt.rideUnseen;  // [rideseen]
+  world.effects.skipStill = !opt.effectsAll;  // [fxstill]
   world.water.ocean.heightScale = opt.oceanHeight;
   world.water.ocean.glint = opt.oceanGlint;
   world.water.ocean.nearSparkle = opt.oceanSparkle;  // [sparkle]
@@ -3086,6 +3130,7 @@ int main(int argc, char** argv) {
   world.terrain.parallaxDepth = std::max(opt.parallaxTune[0], 0.0f);
   world.terrain.parallaxReach = std::max(opt.parallaxTune[1], 1.0f);
   world.terrain.parallaxShadows = std::clamp(opt.parallaxTune[2], 0.0f, 1.0f);
+  world.terrain.parallaxSteep = opt.parallaxSteep;  // [reliefsteep]
   world.remasteredTarmacs = opt.remasteredTarmacs;  // [tarmac]
   world.readAhead = opt.readAhead;  // [hitches]
   if (opt.tarmacRelief >= 0) world.decals.tarmacs.relief = opt.tarmacRelief;
@@ -3094,6 +3139,7 @@ int main(int argc, char** argv) {
   if (opt.streamTune[1] >= 0) world.streams.murk = opt.streamTune[1];
   if (opt.streamTune[2] >= 0) world.streams.flow = opt.streamTune[2];
   world.streams.view = opt.streamView;
+  world.streams.joins = !opt.streamNoJoin;  // [streamjoin]
   world.plantsReact = opt.plantsReact;                                       // [plants]
   if (opt.plantsRegrow > 0) world.plantLife.regrow = opt.plantsRegrow;      // [plants]
   world.energyShields = opt.energyShields;
@@ -3177,6 +3223,7 @@ int main(int argc, char** argv) {
   if (opt.cloudsMix >= 0) world.clouds.mix = opt.cloudsMix;  // [cloudmix]
   world.stormCells = opt.stormCells;  // [stormcells]
   world.sight.holdOutside = !opt.fogFrameOld;  // [fogframe]
+  world.sight.frameByEdge = !opt.fogFrameDark;  // [edgeframe]
   world.pauseMarkAtIcon = !opt.pauseMarkHigh;  // [pausemark2]
   world.pauseMarksOnAllies = !opt.pauseMarksOwn;
   if (opt.allies) world.alliedArmies = opt.allies;  // (--allies)
@@ -3231,11 +3278,14 @@ int main(int argc, char** argv) {
   if (opt.ghostLook >= 0) world.ghostLook = opt.ghostLook;  // [glitches]
   if (opt.cloakLook >= 0) world.cloakLook = opt.cloakLook != 0;  // [stealthlook]
   if (opt.stealthLook >= 0) world.stealthLook = opt.stealthLook != 0;
+  if (opt.veilCyan) world.violetVeil = false;  // [violetveil]
   if (opt.guidePull >= 0) world.guidePull = opt.guidePull;  // [glitches]
   if (opt.airDeep > 0) world.air.deep = opt.airDeep;
   world.ribbons.tracers = opt.tracers;
   world.ribbons.contrailVapour = opt.contrailVapour;  // [contrailvapour]
   world.ribbons.tracersEnergy = opt.tracersEnergy;  // [tracerkinds]
+  world.effects.trailStart = opt.shellStart;  // [trailstart]
+  world.effects.shotHue = !opt.shotLightWhite;  // [shothue]
   world.terrain.richGround = opt.richGround;
   world.worldBeyond = opt.worldBeyond;
   world.effectsLook = opt.remasteredEffects ? World::EffectsLook::Remastered : World::EffectsLook::Original;
@@ -3297,6 +3347,10 @@ int main(int argc, char** argv) {
   if (!opt.inspect.empty() && !world.inspect) fprintf(stderr, "render: --inspect %s: expected albedo, normals, roughness, metal, occlusion, shadow or lights\n", opt.inspect.c_str());
   world.iconsOn = opt.icons;
   std::copy(opt.playable, opt.playable + 4, world.playable);
+  if (opt.closedSoft[0] >= 0) {  // [closedsoft]
+    world.sight.closedSoft = opt.closedSoft[0];
+    world.sight.closedKeeps = opt.closedSoft[1];
+  }
   world.sun = opt.sun;
   world.sky = opt.sky;
   world.exposure = opt.exposure;
@@ -3427,6 +3481,7 @@ int main(int argc, char** argv) {
   if (opt.levelBand >= 0) world.meshes.levelBand = std::min(opt.levelBand, 0.5f);  // (level band)
   world.icons.scale = opt.iconScale;
   if (opt.iconFade >= 0) world.icons.fadeShare = std::min(opt.iconFade, 0.9f);  // [iconzoom] --icon-fade
+  if (opt.markZoom >= 0) world.icons.markZoom = opt.markZoom;  // [markzoom] --mark-zoom
   world.ao.strength = opt.ao;
   if (opt.cineHaze >= 0) world.cinematicHaze = opt.cineHaze;  // --cine-haze
   if (opt.hazeMist >= 0) world.hazeMist = opt.hazeMist;  // --haze-mist [hazeamt]
@@ -3481,6 +3536,7 @@ int main(int argc, char** argv) {
   auto frameAt = [&](double tick, Frame* out) {
     if (haveLive) live.FrameAt(tick, out);
     else recording.FrameAt(tick, out);
+    world.Raise(out);  // [lift]
   };
   std::vector<Vec3> armyColors(std::begin(kArmyColors), std::end(kArmyColors));  // replaced by the game's own
   bool liveReported = false, framedLive = false, liveBusy = false;  // busy: loading, or running ahead to --tick
@@ -4730,6 +4786,11 @@ int main(int argc, char** argv) {
       break;
     }
     if (!opt.picture.empty() && playing && !liveBusy && frameCount >= 3) {
+      // [lift] (the picture is given the simulation's world: the viewer's camera and units brought back to it)
+      if (world.lift.On() && haveLive) {
+        camera.target.y -= world.lift.Ground(camera.target.x, camera.target.z);
+        live.FrameAt(playTick, &frame);
+      }
       // --picture: the world through the pixel interface, and what it says about the screen
       const int w = device->Width(), h = device->Height();
       {  // what the interface shows in the world: some units selected, a building's ghost, a line and a ring
@@ -5404,6 +5465,7 @@ int main(int argc, char** argv) {
       // ([fxmirror] --fx-mirror-blink: not for a moment's second picture, which would have a flash more than its first)
       if (blinkHeld) effectEvents.clear();
       else live.TakeEffectEvents(&effectEvents);
+      world.Raise(&effectEvents);  // [lift]
       if (!blinkHeld) {  // how the scenery changed
         std::vector<FramePropEvent> changed;
         live.TakePropEvents(&changed);

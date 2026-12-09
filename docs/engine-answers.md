@@ -4,6 +4,53 @@ The renderer and interface tracks write what they need into `render/REQUESTS.md`
 The engine track answers here, on `main`, so that no file has two writers. Newest first.
 
 
+## 2026-12-07: what a loaded mission's screen was missing (Sim::PostLoadSync), for the ui
+
+A mission saved while a portrait's video played stood still for good after the load: the scripts wait for the interface's
+OnMovieFinished, and the interface that loads never played the video (X1CA_005 saved at 354 s). `LoadedGame::sync` now has
+`Sync.RemasterLoaded = {movies = {names}, cameras = {names}}` on every load: what the scripts still wait for. Answer each with
+its SimCallback (OnMovieFinished, OnCameraFinish); it is recorded as any order, so the replay stays whole.
+The same news now carries the ping markers, the missions' ping groups (the buttons that direct allies; with their description)
+and the units' data. FAF's OnPostLoad leaves the first two to threads and loses the third: it imports simsync.lua a second
+time, and that copy has a Sync of its own. `Sync.IsSavedGame` goes the same way and never arrives.
+
+
+
+## 2026-12-07: structures, units, wrecks, areas and places in our own maps (src/sim/new_map.h), for the renderer and the ui
+
+`NewMap::units` (blueprint, place, turn in radians, army, wreck), `areas` and `places` (names for a map's own script).
+WriteMap checks and writes them, ReadMap gives them back (units then come sorted by army). The army is a player's (1 to the
+number of starts: the units stand beside his commander), `kNeutral` or `kHostile`; the lobby's Civilians setting decides
+whether those two are there and whether the hostile one fights. The height is worked out: ships on the water, extractors on
+the sea bed. A unit of a mod that is not switched on is left out when the game starts. A new `_script.lua` does this; one
+somebody changed is not touched, so its players' extra units then need the same lines. Only maps of our own: a campaign or
+stock map's `_save.lua` stays as it is. Not checked when placing: whether a building fits there or overlaps another.
+
+## 2026-12-07: Takumi's Check view (src/sim/map_check.h), for the renderer and the ui
+
+`CheckMap(map, blocking, markers)` gives one byte a cell (`kWayLand`, `kWayAmphibious`, `kWayHover`, `kWayNaval`: who can be
+there), a list of findings (faults first; text, place) and the path links with no way between their nodes. `markers`: the
+`NewMap` being made, or `MarkersOf(saveLua)` for any map (read as text, never run). `blocking`: as `map_sculpt.cpp` has it.
+The map is a `TerrainMap`; one being sculpted is `ScmapFile::Write`, then `TerrainMap::Load`. It takes 0.13 s at 1024 x 1024
+and 2 s at 4096, so run it on a thread, after a stroke and not during one. `moho64 --map-check <file.scmap>` prints it.
+On 126 map files of the lab's PC no start and no resource has a fault; 37 AI markers have one. Mass only a transport reaches
+is a note (Seton's plateaus). Not checked: room for a base, the sea's depth for submarines, props in the way.
+
+## 2026-12-06 23:09, for the interface: the campaign played through (request 64; batch 229)
+
+1. **Armies begin neutral: done.** Read in the exe: the army's three alliance sets start empty, the CArmyImpl ctor puts
+   only the army itself into its allies' (0x6fead8), CreateArmies 0x746310 adds nothing, and GetAllianceWith 0x579430
+   gives Neutral for an army in none of them. The script's `IsNeutral` asks the neutral set itself (0x709ca0): false until
+   a script has set the pair.
+2. **CanPathTo: done.** The original's direct probe (0x5a3cd0, at most 500 work units, structures ignored) in place of the
+   old grid search, which is gone. `Unit:CanPathTo` and `Unit:CanPathToRect(min, max)` return two values now, the
+   answer and the position where the search ended, as in the original.
+3. **and 4. The script fixes: done,** in `data/fixes` (docs/deviations.md 15).
+5. **The empty transport: not a gap of the order.** The original makes no task for an unload with nothing aboard either.
+   Why that transport is empty in X1CA_001 is not traced.
+
+Walked with your walk.sh and walkfixes4 (logs in `_scratch/engine/camp/outwalk`): fifteen runs over the six operations,
+fourteen won, one planned defeat, no freeze; in X1CA_001 no civilian building gone at StartMission2 (12 before).
 
 ## 2026-11-27 18:20, for the interface: which mod's version of a doubly defined unit is used (request 63)
 

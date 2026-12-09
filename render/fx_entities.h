@@ -99,6 +99,7 @@ class FxEntities {
   // their muzzles to where they meet the ground. The units of the other modes stay as they were.
   // (`mapWidth`, `mapHeight`: the map's size, 0 when there is no map: the scripts ask it)
   bool InitWeapons(std::string* error, float mapWidth = 0, float mapHeight = 0);
+  void LeastAimSpeed(float degrees);  // [effectspage] turrets turn at least this fast, degrees a second (0: as their blueprints say)
   // Orders for a unit's weapons, against a point on the ground (`target`, in the world): the weapons named by
   // `labels` (their blueprints' Label; none: every weapon that can shoot at the ground and is no death weapon)
   // get it as their target, as the engine's targeting hands them one (OnGotTarget, then they fire by
@@ -107,7 +108,7 @@ class FxEntities {
   // `stop`: the weapons lose their targets (OnLostTarget), the manual-fire ones too (as when the unit is given
   // another order: one that unpacked to fire packs up again then). Returns what it did, for the log.
   std::string Order(uint32_t unit, Vec3 target, const std::vector<std::string>& labels, const std::vector<std::string>& manual,
-                    bool stop = false);
+                    bool stop = false, uint32_t targetUnit = 0);  // (targetUnit: what a tractor arm takes)
   // A unit's blueprint file: the game's own in /units, a mod's in its folder under /mods ("": none).
   static std::string UnitBlueprintFile(const moho::Vfs* vfs, const std::string& id);
   // A unit of that blueprint id ("uel0201") made at `at` as the game makes one (its script's class:

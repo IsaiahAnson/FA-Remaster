@@ -20,12 +20,13 @@ namespace {
 // A level's colour (RayScene): its albedo's average over a small level of the texture (about 4 x 4; the holes
 // of leaves, by the albedo's alpha, left out), and its team colour's share, the specular's alpha averaged, or for
 // leaves their coverage, the albedo's alpha averaged.
-const char kAverage[] = R"hlsl(
+const char kAverage[] = RENDER_PROP_LOOK_HLSL R"hlsl(
 Texture2D albedo : register(t0);
 Texture2D specular : register(t1);
 RWTexture2D<float4> colours : register(u0);
 cbuffer Entry : register(b1) {
   uint4 entry;  // x: the entry; y: 1 = the albedo's alpha says where its holes are
+  float4 propLook;  // [proplooks] (PropLook::Shader)
 };
 [numthreads(1, 1, 1)] void CS() {
   uint w, h, levels;
@@ -37,6 +38,7 @@ cbuffer Entry : register(b1) {
   for (uint y = 0; y < min(lh, 8u); ++y)
     for (uint x = 0; x < min(lw, 8u); ++x) {
       float4 c = albedo.Load(int3(x, y, level));
+      c.rgb = PropColour(c.rgb, propLook);
       float a = entry.y ? c.a : 1;
       sum += c.rgb * a;
       weight += a;
@@ -198,6 +200,31 @@ RayScene::~RayScene() {
   for (gfx::Pipeline p : {average_, triangles_, check_, resolve_}) device_->Destroy(p);
 }
 
+void RayScene::Average(const ModelLod& lod, uint32_t colour) {
+  struct {
+    uint32_t entry[4];
+    float look[4];
+  } c = {{colour, lod.alphaCut > 0 || lod.leaves ? 1u : 0u, 0, 0}, {lod.propLook[0], lod.propLook[1], lod.propLook[2], lod.propLook[3]}};
+  device_->SetPipeline(average_);
+  device_->SetConstants(1, &c, sizeof c);
+  device_->SetTexture(0, lod.albedo);
+  device_->SetTexture(1, lod.specular);
+  device_->SetStorage(0, colours_);
+  device_->Dispatch(1);
+}
+
+void RayScene::Forget(const Model& model) {  // [rocks]
+  for (const ModelLod& lod : model.lods) {
+    std::erase(recolour_, &lod);
+    if (const auto pre = premade_.find(lod.serial); pre != premade_.end()) device_->Destroy(pre->second), premade_.erase(pre);
+    const auto it = levels_.find(lod.serial);
+    if (it == levels_.end()) continue;
+    device_->Destroy(it->second.structure);
+    free_.push_back(it->second);
+    levels_.erase(it);
+  }
+}
+
 bool RayScene::Init(std::string* error) {
   available_ = false;
   if (!device_->RayTracing()) {
@@ -339,6 +366,9 @@ void RayScene::Build(const MeshRenderer& meshes) {
     if (water_) add(water_, identity, identity + 4, identity + 8, 0, 2, 0, 0, 0x02);
   }
   bool averaged = false;
+  for (const ModelLod* lod : recolour_)  // [proplooks]
+    if (const auto it = levels_.find(lod->serial); it != levels_.end() && lod->albedo) Average(*lod, it->second.colour), averaged = true;
+  recolour_.clear();
   // [mcrec] the models: on several threads, what each is (its coarsest solid level, the level's record where it has one); the
   // levels seen the first time made here, in the list's order (their colours, triangle tables and structures as one loop
   // would make them); then each model laid at its place in the list, on several threads again
@@ -381,22 +411,22 @@ void RayScene::Build(const MeshRenderer& meshes) {
           level.structure = device_->CreateGeometry(&part, 1);
         }
         level.leaves = !part.opaque;
-        level.colour = std::min<uint32_t>(nextColour_++, kColoursWide * kColoursHigh - 1);
+        const auto room = std::find_if(free_.begin(), free_.end(), [&](const Level& f) { return f.triangles >= lod.indexCount / 3; });  // [rocks]
+        const bool reused = room != free_.end();
+        if (reused) level.colour = room->colour, level.table = room->table, level.triangles = room->triangles, free_.erase(room);
+        else level.colour = std::min<uint32_t>(nextColour_++, kColoursWide * kColoursHigh - 1);
         if (lod.albedo) {
-          const uint32_t entry[4] = {level.colour, lod.alphaCut > 0 || lod.leaves ? 1u : 0u, 0, 0};
-          device_->SetPipeline(average_);
-          device_->SetConstants(1, entry, sizeof entry);
-          device_->SetTexture(0, lod.albedo);
-          device_->SetTexture(1, lod.specular);
-          device_->SetStorage(0, colours_);
-          device_->Dispatch(1);
+          Average(lod, level.colour);
           averaged = true;
           // a solid level's triangles, each with its colour and the way it faces, while the table has room (leaves
           // keep their one colour: a ray takes their triangles by chance); worked out below, after the colours
           const uint32_t count = lod.indexCount / 3;
-          if (level.structure && !level.leaves && count && nextTriangle_ + count <= kTableEntries) {
+          if (reused && level.structure && !level.leaves && count) {
+            newTables_.push_back({&lod, level.table - 1, count});
+          } else if (level.structure && !level.leaves && count && nextTriangle_ + count <= kTableEntries) {
             newTables_.push_back({&lod, nextTriangle_, count});
             level.table = nextTriangle_ + 1;
+            level.triangles = count;
             nextTriangle_ += count;
           } else if (level.structure && !level.leaves && count && !tableFull_) {
             tableFull_ = true;

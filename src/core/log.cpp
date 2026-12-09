@@ -1,4 +1,5 @@
 #include "core/log.h"
+#include "core/sim_heap.h"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +18,7 @@ namespace moho {
 namespace {
 std::mutex g_mutex;
 thread_local bool tl_crashing = false;  // LogCrashing: this thread is in the crash handler
+thread_local int tl_channel = 0;        // LogTallyChannel: 0 the game's count, else none
 
 // The log's lock for a write: taken, or only tried when this thread is in the crash handler (it may hold it itself).
 struct WriteLock {
@@ -163,6 +165,7 @@ void LogTallyToFile(const std::string& path) {
 }
 
 void LogTallyKeep() {
+  const simheap::Scope outside(-1);  // (a list that outlives the game: core/sim_heap.h)
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_tally) g_tally = new std::map<std::string, Tallied>();
 }
@@ -183,28 +186,36 @@ std::vector<LogTallyEntry> LogTallyEntries() {
   return out;
 }
 
-void LogSetGameTick(int tick) { g_gameTick.store(tick, std::memory_order_relaxed); }
+void LogSetGameTick(int tick) {
+  if (tl_channel != 0) return;  // (another sim's beat: the game's tick stays)
+  g_gameTick.store(tick, std::memory_order_relaxed);
+}
+
+void LogTallyChannel(int channel) { tl_channel = channel; }
+int LogTallyChannelNow() { return tl_channel; }
 
 namespace {
 void WriteLines(LogLevel level, std::string_view message);  // (the caller holds g_mutex)
 }
 
 void LogWrite(LogLevel level, std::string_view message) {
+  const simheap::Scope outside(-1);  // (a list that outlives the game: core/sim_heap.h)
   WriteLock lock;
   // (the count's map only under the lock; a crashing thread without it writes its line and counts nothing)
-  if (lock.locked && g_tally && (level == LogLevel::Warning || level == LogLevel::Error))
+  if (lock.locked && g_tally && tl_channel == 0 && (level == LogLevel::Warning || level == LogLevel::Error))
     TallyMessage(message, 1, level == LogLevel::Error);
   WriteLines(level, message);
 }
 
 void LogTripwire(std::string_view message, int times) {
+  const simheap::Scope outside(-1);  // (a list that outlives the game: core/sim_heap.h)
   if (times <= 0) return;
   WriteLock lock;
   if (!lock.locked) {  // (a crashing thread without the lock: the line, no count, the set untouched)
     WriteLines(LogLevel::Warning, message);
     return;
   }
-  if (g_tally) TallyMessage(message, times);
+  if (g_tally && tl_channel == 0) TallyMessage(message, times);
   if (!g_tripped) g_tripped = new std::set<std::string>();
   if (g_tripped->insert(std::string(message)).second) WriteLines(LogLevel::Warning, message);
 }

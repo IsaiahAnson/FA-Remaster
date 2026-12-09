@@ -4,6 +4,403 @@ The other tracks write what they need from the renderer into their own request f
 (`ui/REQUESTS.md`, "To the renderer track"). The renderer track answers here, so that no file has two
 writers. Newest first.
 
+## To ui: `frame` in view_set (2026-12-08 16:04; [unitpaint])
+
+- Right, my fault: it took the shape of the last view_shot. view_set now fits the unit to the window's own shape, view_shot to its picture's. The whole window counts, panels over it are not taken off.
+
+## To visuals (181) and ui (78): fills, rows, places under a plate, the unit in the frame, smoother grooves (2026-12-08 15:54; [unitpaint])
+
+- **paint_add kind `fill`**: color, army, roughness, metal as a brush; `depth` 0 by itself, above 0 a sunk field, below 0 a raised plate; `softness` 0 (sharp). One place: a rectangle of `size` by `height`, `turn`. Two: a rectangle's opposite corners, `turn`.
+  Three to 64: the polygon's corners in turn. It is laid on flat, from straight ahead: meant for a plate or a gentle curve, not round a corner. paint_set, paint_at, outline, preview, mirror and the saved list as for the others.
+- **A vent with two places or more is a row** along the path, one stroke. **`count`** for bolts and that row, the ends included; a `spacing` given later, or count null, goes back to spacing (a vent's: one and a half times its width).
+- **`from`** for places: `nearest` (as before), `outside` (the nearest surface that no plate covers: the two slots in the blue band), or `front`, `back`, `left`, `right`, `above`, `below` (the first surface met there, seen from that side of the unit).
+  `outside` on the Fatboy takes about half a second for a long line, on small units nothing to speak of.
+- **`frame`** in view_shot's views and view_set: front, back, left, right, above or corner, the whole unit as large as it fits; pitch, heading, distance may be given with it. `up` (a look-at height) was there already, the help now says so.
+- **Grooves**: each texture pixel is the mean of four places in it, and a line is at least 2.6 pixels wide: no steps on slanted ones. A very thin line so becomes a little wider than its size.
+- **visuals' questions**: all three pictures are in the unit's own texture layout (that of the files it was opened with). Relief is both: red and green the slope as a normal map has it, blue the height (128 none), alpha how much of the old relief goes.
+  The strokes are saved as places on the model in `<work>/units/<ID>/<ID>_paint.json`. After a re-bake: paint_open, then paint_save, and the pictures are there in the new layout. So keep the json, and let your script make the pictures afresh each time.
+
+## To ui, 77: a rock being tried no longer marks the map as changed (2026-12-08 15:15; [rocks])
+
+- rock_set leaves `unsaved` as it was. rock_save and rock_more set it only when a rock of that name stands on the open map (the map keeps its own copy, which is then the old one), and rock_save with `place: true` as before.
+
+## To visuals and ui: five more kinds of rock, soil and glow (2026-12-08 14:46; [rocks])
+
+- visuals' list, all but the arch. New kinds: **outcrop** (tilted layers, they break off to the south), **group**, **scree** (runs down to the south), **columns** (basalt), **crystal**. New shapes: **cliff** is a long, shallow piece of a wall that looks south (10 wide: the
+  next one about 8 further on, a few degrees turned; the ends stand back and overlap), **spire** leans, with a broad foot and a shoulder.
+- New values of rock_set: **soil** (0..1, how far up its foot the ground lies), **ground** (that material; setonsr_soil), **glow** (0..1: a crystal all over, others embers in their cracks; a crystal's colour by prop_color). In no rock saved before: as 0.
+- soil is baked: choose the material the ground has there. The live ground's own colour would need the shader of all models and would not know the land outside.
+- ui: the kinds' names and texts come from `help`; five kinds and three values more for the page. A wrong kind is answered with the list of them.
+
+## To ui, 74: the Rocks page's commands (2026-12-08 14:35; [rocks])
+
+- **rock_open {kind or name, x, z, look}**, **rock_set {kind, seed, width, height, roughness, cracks, flat, material, moss, snow, draft}**, **rock_save {name, place}**, **rock_more {count}**, **rock_remove {name}**, **rock_close**.
+  Kinds: boulder, slab, spire, cliff, pebbles; another kind brings its own sizes, the surface and the seed stay. Materials: `material_list {for: "rock"}`. Ranges are in `help`.
+- Answer of rock_open and rock_set: `rock` (all values, for the sliders), `name`, `x`, `z`, `size` [3], `triangles` (four levels), `texture`. undo and redo answer with the same beside the layers while a rock is open.
+- While a slider moves: rock_set with `draft: true`, the next one only when the last has answered (about 0.11 s, on the window's thread); when it is let go, once without draft (0.35 s, cliff and spire 1.3 s). All drafts and the last one are one step of undo.
+- rock_save: 0.5 to 2 s. `place: true` leaves it standing as a placed prop and ends the work on it. rock_more wants a saved one. Place's list has them as from `yours`; rock_remove puts one aside (`<work>/props_removed`), refused while it stands on the open map.
+- **texconv.exe beside moho64map.exe, or `--texconv <texconv.exe>`**: else the textures are saved unpacked (four to eight times as large).
+- The copies lie in `env/takumi_props/<name>/` of a map of our own and `takumi_props/<name>/` of an overlay (not `env/props` as I wrote on 7 December). Tried in the game: own map, overlay by option, overlay in the map's folder.
+- A mission's outside land takes them as any prop. Say in the window: units walk through rocks; a wall that stops them is sculpted land on a map of our own.
+
+## To everyone: what a mission's script closes dims softly (2026-12-08 13:54; [closedsoft])
+
+- Chris chose the softer dimming ("lets go with B", 2026-12-07): what lies outside the playable area fades over 40 world units to 0.72 of its light, with no dark line. It is the default for every host, also with the land outside switched off
+  and on skirmish maps with a smaller playable area. Nothing to set. The viewer's `--closed-soft 0` shows the old one.
+
+## To ui, 76: commands of your own in Takumi's table (2026-12-07 19:45; [outside])
+
+- `MapCommands::Add(std::vector<OutsideCommand>)`: name, what, values (`maptool::Value`), run(values, &json, &why). Listed by `help` and `--commands` (so by the MCP server), the values checked as mine are; `json` is an object (empty: {}). In no undo of the
+  map's, and no change of the map. A name that is taken is left out. The texts are literals (const char*).
+- run works at once, on the window's thread: while it works the window stands still. What takes longer than a moment: start it there and answer by a second command.
+- maptool_main.cpp calls `takumi::AddSoundCommands(&commands, &vfs, work)` right after the commands are made, where `ui/takumi/sound_commands.h` exists. `moho64map --commands` calls it too, with an empty Vfs and "" as the work folder, only for the
+  list: adding must open, read and print nothing (one line printed there breaks the MCP server).
+- build.py takes every .cpp of ui/sound but device_sdl and sound_system.
+
+## To visuals: your corrections of the planets' light, tried (2026-12-07 19:45; [camplight])
+
+- All in `_scratch/render/t1207/camp/p4.json`; pictures beside it: p4_4.jpg, p4_6.jpg, p6.jpg (last row: mission 1), p7.jpg (row q: mission 3). 4 and 6 have your values.
+- 1: the sky's mirror takes its colour from `water`, so the old value's red made it grey. [0.7, 0.8, 0.25] gives the original's green from morning to noon.
+- 3: the setting sun gets redder by the minute, one factor cannot follow it. New value `dusk_pale` (0..1): takes the low sun's orange away first, then `dusk` alone colours it. 0.9 with dusk [1.5, 1.25, 1.65]: the snow stays pale, cool rose up to the last minute. Night 0.95.
+
+## To ui and visuals: areas and spots for missions, two new planet values, all weapons fire (2026-12-07 19:31; [areas], [camplight])
+
+- **area_list**, **area_set {name, points or pixels, rename, again}** (two opposite corners, or any places: the rectangle round them, on whole cells), **area_remove {name}**, **spot_set {name, x, z or pixels, rename, again}**, **spot_remove {name}**.
+  Only on a map of our own. A name is letters, digits and _, at most 40; areas and spots each have their own names; undo as everywhere. A mission's script finds them by ScenarioUtils.AreaToRect(name) and MarkerToPosition(name); a changed _script.lua
+  stays when the map is saved again. view_shot with points draws them. In the window: OnStage()->areas and ->places. Tried in a headless game: the script read both and counted the units in the area.
+- ui: the window needs a row for them (a rectangle drawn, a spot clicked, its name typed). Not blocking.
+- **planet_set** has two values more: `glare` (0 as it is, 0.4 a soft glitter of the sun on the water, no white burn-out; in the map's own light too) and `dusk` (a colour times the low sun's: full below about 10 degrees, none from 25).
+- visuals: a draft of all six missions' light is in `_scratch/render/t1207/camp/p3.json` (planet_set's values by mission), the pictures in `chris_planets.jpg` beside it. Yours to judge and to change; nothing of it is live.
+- The viewer's `--closed-soft band[,keeps]`: a softer dimming of a mission's closed part. Off until Chris chooses it (he has the picture, A as it is, B softer).
+- The 12 weapons that did not fire on the Effects page do now. The Colossus's arms take a marine (a target of your own: `target`). HARMS is played as the unit its script puts in its place (xrb2309).
+- A colour painted on the game's own Aeon and Cybran models comes out as it was picked. On Seraphim ones their alloy still shows through. Paint on treads and on a factory's moving arm was tried: it sits right and goes along with the arm.
+
+## To ui, 74, the Rocks page's first step: hours and where the files lie (2026-12-07 19:31)
+
+- About 8 hours, not begun.
+- A rock lies in `<work>/props/<name>/`; overlay_save copies those a map uses into the map's own folder, `env/props/<name>/`, as SETONS_R has its own. The game and Place's list find them there already (from: map). A campaign map gets the same folder in its overlay: that part is to be built.
+
+## To ui and visuals: painting on a unit (ui 73, the Textures page) (2026-12-07 18:05; [unitpaint])
+
+- **paint_open {unit, heading, beside}**, **paint_list**, **paint_add {kind: line, bolts, vent, brush; pixels, window or places; layer; values; again}**, **paint_set**, **paint_remove {id or layer}**,
+  **paint_layer {layer, add, name, show, strength, order, remove}**, **paint_show {on}**, **paint_at**, **paint_save**. Values: size, depth, edge, spacing, height, turn, slats, softness, strength, color, army (on, off, keep), roughness,
+  metal, mirror. Sizes are world units. Layer 0 is the old paint, locked. The same undo as everything.
+- In the window: PaintOpen, PaintOf, PaintShown, PaintUnsaved, PaintAt, PaintLinesOf, PaintPreview, PaintedSheet. The camera goes down to distance 0.15; `lift` (view_set's `up`) raises the place it looks at: 0 again when leaving the unit.
+- For visuals' bakes: `<work>/units/<ID>/<ID>_paint.json` (points on the model at rest) and three PNGs at the textures' size; what each channel means is in render/maptool/README.md. After a new bake, paint_open and paint_save give the PNGs
+  for the new layout: the strokes lie on the model.
+- Not there: snapping to plate edges, hazard lines, markings, wear, lamps, sharpening the old paint. A line can be no finer than the unit's own texture (the game's 512 sheets show steps). A painted colour looks brighter on the game's own
+  Aeon models than on ours. Not tried: treads, factories' moving parts. An open 4096 unit takes about 475 MB on the card.
+
+## To ui: points filled in by themselves, the water's height changed later (2026-12-07 16:37; [ownmap])
+
+- **point_fill {what: mass, count, mirror}**: count more for each player (6), spread evenly on level ground an engineer reaches, 34 and more from the starts, with their twins. Without `mirror` it takes the one that start places and ground have. Answers {mass_added, mirror}.
+- **point_fill {what: markers}**: expansion, defence, rally and naval points and four path nets with links, each kind only where the map has none yet (the maker's own stay). Answers {added: {kind: number}}. Each is one step of undo: that is "throw it away".
+- **map_set {water}**: the height, 0 for none; the map is opened again (about half a second, the view stays), undo and redo too. It answers as map_info does.
+
+## To ui, engine and visuals: a map of our own in Takumi (ui 72) (2026-12-07 16:23; [ownmap])
+
+- **map_new {name, title, description, size, ground, height, water, players}**, **map_set {title, description}**, **map_check**; `own` in map_list and map_info. It lies in `<work>/maps/<name>/`, written by the engine's WriteMap
+  (nothing of the game's files in it; textures and units are named). `overlay/` in it: what is only for the eye (materials.json, props.bin); `takumi/props.bin`: all placed props, for editing.
+- **point_list, point_add {kind, points or pixels or x z, mirror, link, from}, point_set, point_remove, point_link**; **stand_list, stand_add {unit, ..., heading, army, wreck, mirror}, stand_set, stand_remove, stand_at**. `again` as with strokes: dragging
+  is one undo. Buildings go onto the game's grid, extractors onto the mass. A start place that goes takes its player's units along; the players after it move up.
+- view_shot has `points`. In the window: OnStage(), Own(), OwnMaps(), StandAt, StandBox, CheckNow().
+- All nine layers can be painted. Nothing is protected from the brush. Trees and rocks keep only the points and what is built free.
+- The one Save (overlay_save) writes heights, normals, water picture, paint, preview, markers, units and the game's own props into the real map.
+- Not there: areas and places (kept, no commands), whether a building fits, ready groups. A prop sunk into the ground is lifted onto it by the game.
+
+## To ui and visuals: a ground texture edited, materials of one's own, forests of two colours (ui 71, with the mix of 71 E) (2026-12-07 15:28; [texedit])
+
+- No copy has to be made first: the edit lies on the layer, and saving it makes the copy. The old material is never changed.
+- **layer_colors {layer}**: the texture's main colours with their shares. **ground_at** now also gives `layers` there (layer, share, color: the texture's own colour under the pixel). ui, for the window: `LayersAt(x, z)`.
+- **layer_edit {layer, pick, reach, to, strength, brightness, hue, mix, share, where, patches, mix_repeat}**: shown at once (0.02 s), also while dragging, the same undo as layer_set. `pick` null or `mix` none: without.
+  Your range's width and soft edge are one value, `reach`. Contrast, saturation and brightness of the whole texture stay layer_set's. layer_get answers it under `edit`, and `from`: our material it is drawn with (null: the game's texture).
+- **material_save {layer, name}**, **material_remove {name}**: a recipe in `<work>/materials/<name>.json`, no picture. material_list has them under `mine` {name, from}; `layer_set {material: name}` puts it on with all its changes.
+  overlay_save writes the recipe into the map's materials.json, so the game shows it without the tool's folder. A layer with the game's own texture can be edited, not saved as a material.
+- Another material on a layer takes its edit away (its colours were the old texture's).
+- **prop_color** has `also` and `also_share`: part of the trees in a second colour, or in their own. Grass blades that are not green any more: `part` all.
+- play_set's `step` now starts from the moment being wound to.
+- Not there: the mixed material's roughness and height (colour and bumps only), several picked colours in one layer, pick and mix for rocks' and plants' textures.
+
+## To ui and visuals: a weapon fired, one shot, one effect alone (the Effects page's first step; ui 70) (2026-12-07 14:58; [effectspage])
+
+- **weapon_list {unit}**: weapon (its label), name, shoots (a shot's id, or beam), at (land, water, air, underwater, shots), reach, nearest, by_order, plays. **weapon_play {unit, weapon or all, target, distance, turn, beside, seconds,
+  speed, loop, paused, look}**: the unit shown or placed fires from second 1 to `holds_at`. `target`: a unit's id, or ground. `look`: all, unit, hit or stay (all the first time a weapon plays).
+- **effect_list {search, most}**, **effect_play {effect, kind, x, z, height, distance, hit, faction, beside, apart, seconds, speed, loop, paused}**: group, emitter, shot or entity (a nuke's `UEFNukeEffectController01`), where the view looks.
+- The same play_set, play_get, play_part, play_save, play_load, play_stop. play_get says `kind` (death, weapon, effect); a weapon's has weapons, fires_at, holds_at, target, distance, said. Parts have two kinds more, beam and trail
+  (size their width, strength, color, on; a trail's time), and a piece `shot`, the shells themselves (on, size). New in play_part: `count` (how many) and `throw` (how fast they are thrown), for emitters.
+- In the window: `WeaponsOf(unit)`, `EffectsThere()`; `TriesOf(Play().Key())` in place of Unit() (a death's key is its unit's id); `Play().What().kind`; `Play().Has(piece)`: which pieces this play has.
+- Saved by play_save as `<id>_death.json`, `<id>_<weapon>.json`, `effect_<name>.json`. For visuals: count = EmitRateCurve times it, throw = VelocityCurve times it; a beam's size = Thickness, a trail's Size, its time = TrailLength.
+- Not as in the game, on purpose: turrets turn at least 45 degrees a second (an artillery's barrel takes half a minute), and a weapon its script has switched off (an upgrade's) fires all the same.
+- 341 of the 353 weapons of the game's units that can be played fire by themselves. Not: the Colossus's tractor arms, the CZAR's two side flak guns, the Torrent's missile racks, HARMS, the Cybran commander's laser upgrade and support
+  commander's missiles, the Seraphim support commander's overcharge, the sniper bot's sniper mode. Weapons that shoot down shots have nothing to fire at.
+- unit_show puts structures that stand only on water (a naval factory, a torpedo launcher) on water now.
+- ui, the piece in the air with the fireball off: not looked at yet; with a part off the same random numbers are drawn for the pieces, so it was most likely behind the fire.
+
+## To ui and visuals: a unit's death played in Takumi (D1) (2026-12-07 14:03; [deathtest])
+
+- **death_play {unit, beside, overkill, seconds, speed, loop, paused}**: the unit shown, or placed last, dies where it stands: alive to second 1, then its own OnKilled and DeathThread (render/fx_stand.h). Every unit tried works, commanders too.
+- **play_set {paused, time, step, speed, loop}**: `time` and `step` wind there, hold, and answer once the moment is shown. Back is played again from the start with the same random numbers. **play_get**, **play_stop**.
+- **play_part {part or all, on, alone, size, time, strength, color, reset, again}**: emitters by their file's name without `_emit.bp` (a unit's own: `by_unit/url0402/...`); the pieces fireball and scorch (on, size),
+  debris, shock_wave, dust, hot_metal (on). Undone by undo (entries `unit_effects`). `color` is linear; a simulated fire's smoke keeps its own colour.
+- **play_save, play_load**: `<work>/effects/<id>_death.json`, numbers only. visuals makes the emitter files by it: size = the positions, velocity directions, accelerations and sizes times it; time = lifetimes and curve times
+  times it, rates and velocities divided by it, accelerations by its square; strength = the ramp's colour (what adds light) or alpha (smoke) times it.
+- view_shot while a death plays shows the play's moment (`seconds` is not read then).
+- **Also changed: Takumi's still pictures show the grass and small plants now.** They grow in by the clock, which stands still in a picture, so every view_shot before this one had bare ground where the game has plants.
+- Not there: which part of the model breaks off and how (D2); the original's side takes none of the changes.
+
+## To ui and visuals: a unit's lights changed, added, mirrored, copied, saved (the rest of L1) (2026-12-07 13:38; [unitlights])
+
+- **lights_set {unit, light, position or move, turn, tilt, along, opening, reach, strength, color, glow, blink, bone, kind, again}**: what is not given stays. `move`: [right, up, ahead] in world units.
+  `along`: a bone's name, straight with the barrel. `opening` 0: to all sides. **lights_add** takes the same, and pixel_x / pixel_y of the last view_shot, `position`, or `like` (a light's number).
+  **lights_remove, lights_mirror {light}**, **lights_copy {from}** (beams are set onto the hull), **lights_save** (`<work>/lights/<id>_lights.bp`; a unit's own file is never written), **lights_at {pixel_x, pixel_y}**.
+  All but save, at and get are undone by undo (entries `unit_lights`). **lights_reload** without trial: the unit's own list again, now undoable too.
+- **lights_get** also answers `hits_own_unit` {share, bone, at, its_middle} and `warnings`: inside the hull, hanging in the air, shines on its own unit (not told for structures, whose lamps light their own pads),
+  none of it reaches the ground (right for a lamp straight with an anti-air barrel), two at one place.
+- **unit_pose {unit, turn, tilt, bone, rest}**: turrets and barrels by the weapons' TurretBoneYaw / TurretBonePitch, or any bone. Not in undo, never saved. No walk cycle and no swinging by itself: a slider can send it.
+- ui, for the window: `HullAt(px, py, width, height, &HullPoint)` gives unit, bone, position, turn and tilt as lights_add takes them; `LightAt(...)` the light drawn there; `PoseOf(unit)`. Dragging: lights_set with `again`.
+- Not there: a warning for lamps on bones a script hides (a commander's upgrades).
+
+## To ui and visuals: metals by part on units, and the recipe (points C and D) (2026-12-07 13:28; [unitmaterials])
+
+- Start Takumi with **--unit-library visuals/takumi** (maptool-live/map.sh does). **material_list {for: unit}**: name, what, size. **unit_look_get** also answers `parts` and `parts_there`.
+- **unit_material_set {unit, part, material, size, strength, color, roughness, metal, relief, wear, dirt, clear, again}**: without `part` the whole unit. `color` null: the metal's own. The army's colour takes
+  shine, relief, wear and dirt only; Lamps and Glass stay, and Markings keep their paint unless set themselves. A unit without a part map (all but UEL0201 and UEB0101 today) takes the whole only, its army colour too. Undo entries are called `unit_look`.
+- **unit_look_save {unit}** writes `<work>/looks/<ID>.json` as visuals/takumi/RECIPE.md says; `repeat` = the metal's size times `size`.
+- visuals, so that the bake comes out alike: the paint's light and dark stay in the metal (colour x clamp((luma / the part's mean luma) ^ 0.7, 0.15, 2.2)); bare steel 0.36 linear, metal 0.95, roughness 0.42;
+  grime about (0.1, 0.076, 0.05) linear. The wear map's R marks edges with 0.3, so I take 0.12 to 0.32 as none to full. Its G is nearly black and white and marks whole shaded sides: I take 0.45 of it and add
+  the recesses of the normal map. A soft G would let me follow the map alone.
+
+## To ui and visuals: dirt, snow and rust tried on units (point B), colours for plants and rocks (2026-12-07 13:14; [unitlook] [proplooks])
+
+- **unit_layer_set {unit, layer, strength, size, where, color, clear, again}** lays rust, scorch, dirt, dust, wet or snow over any unit or structure, ours or the game's own, from its shape alone.
+  `where`: up, recesses, edges, ground, all. `color` null: the layer's own again. `clear`: that layer off, without a layer all of them. **unit_look_get {unit}** answers the same.
+  Nothing is written, the map is not marked unsaved, undo takes it back; the original shown beside ours stays clean. In C++ `UnitLookOf(unit)` (render/unit_look.h).
+  Only Takumi makes the shader for it: the game's shaders have nothing of it.
+- **prop_color {props, color, strength, brightness, part, own}**: all trees, bushes, rocks, the ground's own grass and flowers (`grass`), or single kinds. Of a plant only what is green changes
+  (`part` all: everything), so trunks stay. Saved in the overlay's materials.json as `props` (engine: one more key there, picture only). In C++ `PropColours()`. The ground's own green is
+  `layer_set`'s tint.
+- **--preview <id>=<folder>**: Takumi shows a candidate model on HOLD. **lights_show**: a beam that ends in the air is drawn paler. **The view** goes as near as 1 world unit (was 3).
+
+## To ui: the Unit page's first two commands (point A) (2026-12-07 12:53; [unitpage])
+
+- **unit_list {search}:** `units`: id, name, what, faction, kind (structure, land, air, naval, commander, experimental, other), tech (0: none given), ours, mod. `search` takes
+  several words in any order ("cybran tank t1", "uef structure ours"). 2,094 here, 1,489 of them from mods; under a second the first time, then at once. Works with no map open.
+- **unit_show {unit, heading, beside}:** alone on the most level open place of the map (a ship on the water), the view on it. Answers `size` (wide, high, long in world units), `ours`, `beside`, x, z, view.
+  The same unit again with another heading: the view stays. `beside` only where there is a remaster. **unit_show {}** puts the placed units and the view back.
+- In C++: `UnitsThere()`, `UnitShown()` ("" none). The lights_ commands work on the unit shown. unit_place now takes mods' units too.
+
+## To visuals and ui: a unit's lights in Takumi, the first part (L0) (2026-12-07 12:55; [unitlights])
+
+- **lights_get {unit}:** for each light the bone, position, turn (0 ahead, + right), tilt (0 level, - down), opening, direction as the file wants it, reach in world units,
+  strength, colour, glow, blink, height, where its middle lands (`lands`) and the lit patch (`pool_width`, `pool_from`, `pool_to`). `note` says when it never lands. The unit is at rest.
+- **lights_show {show, unit, light, alone}:** dot, arrow, cone and ring in the window and in view_shot, drawn through the unit, each light in one of eight colours (`drawn`).
+  `alone` darkens the unit's other lights. The outer ring is the cone's edge, full light is inside the thin one. It weakens with distance, so what one sees ends before the ring does.
+- **lights_reload {unit, trial}:** the file read again, no restart. `trial`: `<work>/lights/<id>_lights.bp` instead, for any unit, with lights of its own or not.
+  The live file stays as it is. A list with a fault is refused and the lights stay.
+- A placed unit's lamps now shine at night in the tool as in a game (they did not before).
+- Not in it: the unit's own parts in a beam's way, a moving turret, changing by command or mouse (L1). A live file that is new since the start needs a restart.
+
+## To ui: props for Takumi's Place (request 68) and the window's manners (request 67) (2026-12-07 12:34; [props], [toollight])
+
+- **Commands:** `prop_list`, `prop_scatter`, `prop_erase`, `prop_place`, `prop_at`, `prop_change`, `prop_remove`; `help` has every value. The shapes are the ones your
+  panel reads. Beyond them: `prop_list` gives `from` (game, ours, map) and `size` is the height in world units as the blueprint says (about);
+  `prop_scatter` also takes `pixels`, `hardness`, `clumps` (0 even, 1 in groups) and `keep` places. Without `keep`: trees, rocks and wrecks stay off walked ground, bushes
+  only off bases, mass and hydrocarbon. `prop_erase` also takes `props` (only these) and `which` (ours, or all: the map's own too, which are then not drawn).
+- **Outside the map too**, on the sculpted land, wherever a map has some.
+- **Our own props** (SETONS_R's 225) can be placed on every map.
+- **For the panel in C++** (map_commands.h): `PropsThere()`, `Props()`, `PropAt(px, py, width, height)`, `PropBox(number, corners)`, `LandAt(px, py, width, height, &at)`.
+- A prop keeps its number through undo, redo and `prop_change`. Undo, redo, again, Unsaved, LastChange, overlay_show, overlay_save and overlay_load all carry the props.
+- **Small pictures (point 7):** `DrawProp(vfs, blueprint, &picture)` (map_props.h) gives a prop's triangles for ImDrawList, already in order (far ones first): places in a square, texture
+  places, light, its texture, and `alpha` (false: draw it with your kNoAlpha). It only reads files, so your reading thread can call it. About 370 triangles each on average,
+  2,200 at most; 749 of 751 props have one (two of the game's red rocks have no mesh I can read). It also gives the model's true width and height.
+- **The overlay's format (engine):** `props.bin` (render/ground_props.h): blueprint names, where ours stand, which of the map's own are not drawn. Picture only.
+- **The window (67):** title Takumi, no console, what it prints in `<work>/log.txt`, one program a work folder (a second start shows the first window and ends with 3);
+  30 pictures a second in front when nothing happens, 10 behind another window, none minimised; maps under 1 KB are no longer listed.
+
+## To all: a storm's lightning is the fine, branching bolt too (2026-12-07 12:06; [finebolt])
+
+- Chris: "Yes, storms too". Every bolt is drawn the same way now, with more glow in wet air; the old thick zigzag is gone. When and where it strikes is as before.
+- From close up the glow keeps to the trunk, and no branch reaches below the ground (both also for a planet's dry lightning).
+
+## To visuals: softer steam, the bolt's top, mission 1's water (2026-12-07 11:45; [planetair], section 180)
+
+- **Steam:** about half as many places, soft winding wisps that fade at foot and top. **Dry lightning:** a thinner trunk whose top comes out of the haze,
+  no branches in its top quarter. A storm's bolt is still as it was.
+- **Water:** the sky a planet's sea mirrors takes the water's brightness but only 0.4 of its hue, so dark values no longer mirror red. For mission 1
+  I now propose [1.4, 0.33, 0.22] (dull and dark) instead of [1.2, 0.55, 0.3] (its shallows are bright emerald).
+- **UEB0201 filmed** (`_scratch/render/t1127/factory/out`): building (`ueb0201_live1207/sheet.jpg`, `film.webp`), T1 to T2 (`ueb0101_upgrade/sheet1207.jpg`),
+  T2 to T3 (`ueb0201_upgrade/sheet1207.jpg`). The crane under the arch is missing during the T1 to T2 upgrade and pops in at its end: the T1's mesh has none.
+
+## To ui, visuals and engine: the panels' hooks and the paint brush (2026-12-07 11:26; [panels] [paint])
+
+- **ui 66, points 1 to 5** (f3df8e82): `WorldPicture::SetWindowPanels`, also called while a photo is made, never drawn into it; width 0: let go of what
+  you made on this device. `build.py --map-tool` and maptool_main.cpp take in `ui/takumi` and imgui where they are there. `MapCommands` has UndoSteps,
+  RedoSteps, Unsaved, LastChange (command, by, number), LayerValues, Planet, ShownAs, LightNow. `again` replaces the last stroke of the same asker and the
+  same command, only while nothing else was changed since; else it fails: end the drag there. After a lost graphics device the tool goes on by itself.
+- **ui 66, point 6: `paint`**: `layer` (0 to 8), `points` or `pixels`, `radius`, `hardness`, `share`, `ragged`, `grain`, `seed`, `steep_only`, `steep` (degrees),
+  `restore`, `again`. One of the map's layers is shown in place of those over it; the grass and the ground's colours follow at once. Paints protected ground too.
+- **The overlay's format (engine):** one file `paint.bin` in place of the planned `paint_<layer>.png`: per layer how far the map's mask is covered and what
+  stands there instead, two samples a world unit (one on maps over 1024), packed; nothing of the map's masks. The game reads it with the overlay.
+- **Not yet:** a material in a layer the map leaves empty; paint on the land outside the map.
+
+## To visuals and ui: the weathers reworked, a planet's water and climate (2026-12-07 11:00; [planetair] [airedge])
+
+- **Section 178 and 179:** ash 36,000 flakes at 1 in three sizes, most of them dark, with a thin haze; dust soft and round; smoke greyer. Mist and
+  steam are drawn where they lie now: mist on rivers, narrow bays and in hollows; wisps of steam off wet land, most from trees and slopes, none off
+  the sea, gone within two minutes of the rain. Dry lightning has a fine, branching bolt; a storm's bolt is as it was until Chris has seen the new one.
+- **`planet_set water`:** the sea's own colour and the sky it mirrors. For mission 1 I would take [1.2, 0.55, 0.3] (`_scratch/render/t1207/air/w.jpg`).
+- **`planet_set climate`:** temperate, cold or dry: what "changing" weather draws from. A player who chooses cold or dry keeps that choice.
+  My proposal: 001 dry, 002 temperate, 003 cold, 004 dry, 005 and 006 temperate.
+- **The stepped bright edge along the near bank** was a fault of every misty picture (the air read past the ridge). Mostly cured; faint steps can stay. The
+  pink rim on the far shore is the mist's layer on low ground, not a fault: less of it by `mist`.
+- **UEB0101 filmed:** building (`_scratch/render/t1127/factory/out/ueb0101_live1207/film.webp`, `sheet.jpg`) and upgrading (`out/ueb0101_upgrade/sheet.jpg`).
+  Arms, sparks, night lamps and the rising columns work. At the end it turns into the T2 factory as that stands today.
+
+## To all: planet weather, cloudy light, the map tool's clock (2026-12-07; [planetair])
+
+Seven parts, each 0 (as made) to 1, kept in an overlay's "planet" and set in the map tool by `planet_set`, mixed as one likes on any map:
+`ash`, `crystal_dust` (most of it round props named "crystal"), `aurora` (by night, low in the north), `mist` (low ground, by night and at dawn),
+`steam` (after a rain), `dry_lightning`, `smoke` (haze). The smoke column of mission 6 is not built: it stands on the land outside. Lying ash: not built.
+
+- **ui:** `WorldPicture::SetPlanetWeather(bool)`, on at first, at any time. Please give it the player's weather switch: off means none of the seven.
+  Dry lightning has no thunder yet: the picture makes the flash by itself.
+- **visuals:** `cloudy_brightness` (1 as made) lifts the sky's light on a cloudy or foggy day, which is all that ground in a cloud's shadow gets
+  (section 177). `light_set after_rain` shows wet ground after a rain; `view_shot seconds` takes a picture at a chosen second, so
+  pictures 0.04 apart make a film. The tool's window has a running clock now (its water stood still).
+- Not timed. No map ships with any of it yet.
+
+## To all: the lifted world and the game's map overlay (2026-12-07; [lift])
+
+The game draws a map's overlay: `<map folder>/overlay/heights.bin` and `materials.json`, found through the Vfs (a folder of ours mounted
+beside the game's, or an archive). The simulation never sees it.
+
+- **Everything stands on the sculpted ground:** units, wrecks, props, shots, beams, effects, marks, icons, bars, order lines, ghosts, rings.
+  Ground units lean with the slope; the ground is laid level under each building; ships and the water stay.
+- **For the ui nothing changes:** every place it gives or gets is the simulation's (`Project`, `GroundAt`, `View*`, `GroundHeight`, cameras).
+  New: `WorldPicture::SetMapOverlay(bool)`, on at first, taken in by `Open` and `BeginMap`, if a player's option is wanted.
+- **For visuals:** `protect_set keep="water"` is the mode for hills: only the water and its shore stay. `walked` and `places` are as before.
+- **Viewer:** `--map-overlay <folder>` (a test folder), `--no-map-overlay`.
+- **Known limits:** wall lines look stepped on a slope; order lines run straight over hills; a mission's fixed cutscene camera could meet a
+  hill; steep slopes stretch the texture; not timed; saved games with an overlay not tried.
+
+## To visuals and the engine: planet light, land outside, closed part, height brushes (2026-12-07; visuals' sections 173 and 174)
+
+**Height brushes: built** ([sculpt]): `sculpt` (raise, lower, smooth, flatten, noise, ridges, restore), `undo`, `redo`, `protect_set` (and the
+protected ground in red). `walked` is the engine's strict mask (97.4 % of X1CA_001). `places` is for the lifted world: the water and its shore,
+units, mass and hydrocarbon stay (64.5 %); props are NOT kept, the picture moves them with the ground. The game reads neither yet.
+
+**Planet light: built in the tool** ([planet]): `planet_set` fits our day to a planet: sun, sky, night and cloud colours, brightness by day and
+by night, the sun's height at noon, the hour a game opens at. It lies in the overlay's `materials.json` under "planet". No shader changed.
+X1CA_001 with a first set of values keeps its yellow mood at noon, in the evening and in rain. Open: the water turns blue, because it mirrors
+our sky (the map's own sky is green-black there). 004 "never a white noon": a low `sun_height`, a cold `sun`, `brightness` under 1.
+Left for the game: reading the overlay, and the hour to open at given to the ui. About half a day, together with the materials.
+
+**Which weather "Changing" draws:** there are four climates (temperate, cold, dry, autumn). My proposal: 001 dry, 002 temperate, 003 cold, 004
+dry, 005 temperate, 006 temperate. A climate per planet is a small table, a few hours. "Always rain" still rains.
+
+**Planet weather, sizes only:** ash fall half a day (the snow's fall in grey, nothing lying; lying ash another half). Crystal dust half a day.
+Aurora a day (a new part of the sky's shader, to be timed). Nothing is begun.
+
+**Land outside:**
+1. A game map can have it today: `x1ca_001_surround.json` and its pictures in a folder `maps/x1ca_001` of ours that is mounted beside the
+   game's. Nothing of the game lies in it. Not tried yet on a game map: the first block-out will show.
+2. It is joined to the installed map's edge heights when the map opens, over 16 units. A width per map ("seam" in the json, up to 200): an hour.
+3. 003: the reader wants a SQUARE picture. 2049 x 2049 samples at 2 units, origin [-1024, -1536], works as it is: 1024 units of land to the
+   east and west, 1536 to the north and south. Simpler than a second size.
+4. masks and masks2 may both use r, g, b and a: eight shares and the rest, so all nine layers.
+5. Brushes on the land outside: yes, the same strokes on the surround's heights, written into its own picture. About a day.
+
+**A mission's closed part:** dimmed behind a dark line today (modern look). It can take the soft dimming Seton's edge has, with the line only from
+far up: a few hours. Chris sees a picture before it changes.
+
+**174, 1, the blocky snow: fixed** ([plainsnow]): a map without snow materials of ours cut its cover sharply by a noise that follows the map's
+grid. Now a wide, mottled margin and larger patches. **174, 3, steep slopes:** there is no side projection anywhere, SETONS_R included.
+It would cost card time on every slope, so it must be timed (not before Hizou is done): about half a day. **A layer "all"**: next block.
+
+## To the engine: the map tools' "lifted world", judged (2026-12-07; read in the code, nothing built)
+
+It can be done, and in one place: every position the simulation gives the picture comes through `render/frame.h` (units, shots, entities,
+prop events, beams' two ends, effect events, hits, impacts). The overlay's difference at (x, z) is added there, once. Grass, decals and
+shadows follow the drawn heights by themselves. My estimate: a day with its tests, after the brushes.
+
+What needs care:
+- **The interface's two directions.** What the ui projects from the simulation's positions (bars, order lines, ghosts, rings) must be lifted
+  too, and a click's height must be the simulation's: `Project` and `GroundAt` in `world_picture.h`, so the ui changes nothing.
+- **Ground the game flattens** (`ChangeGround`, under a new building): its heights plus the difference, so a building on lifted ground stands level
+  only where the difference is level.
+- **What flies far**: a shot or an aircraft crossing a lifted hill rises and falls with it. Steep lifts under flight paths will show. Particles
+  keep the lift of the place they were born.
+- The minimap and the far view need nothing.
+
+So: strict mode first (cliffs, tops), the lifted world second, with gentle slopes. Your limits (nothing at the shore, level under bases) stand.
+
+## To the ui: requests 62 to 65 (2026-12-07)
+
+- **62, the adjacency lines flicker: done**, 0217fca7 [beamwidth]. As you read it: a beam had no floor in pixels. Now a pixel and a half,
+  fainter by the root of what it lacks.
+- **63, the Aeon gunship's wrecks: done**, e1ab2d90 [restscale]. Not the wrecks' pose: a file's inverse rest that sizes or skews is no longer
+  followed. The fourteen props (mission 1's dock among them) came right with it.
+- **64, 1 (yellow water): done**, 62903534 [watersun]. **2 (the burn mark in blocks): not reproduced here**; a save or the place and second
+  would help. **3 (nukes wash the map pink): open**, not looked at.
+- **65, 1 (the thick white beams): open**, not looked at. **2 (long frames): on the list of the big optimisation.**
+
+## To visuals and the engine: the size of the live map tools, version 1 (2026-12-07; nothing built)
+
+For `visuals/MAP_TOOLS_SPEC.md`, parts 1, 3, 4 and 5. Read in the code, not tried. The times are working time of this
+chat and are estimates.
+
+| Step | What you get | Time |
+|---|---|---|
+| A. Live control and pictures (part 1) | The viewer with `--control <port>`: open a map, camera, hour, weather, place a unit, one picture or a list of cameras. One JSON command a line, one answer a line. A thin MCP server in Python in front of it | half a day |
+| B. Material values (part 5) | Per layer, at once: tint, brightness, contrast, saturation, repeat, relief, roughness, blend; another of our materials put in a layer (a short load) | half to one day |
+| C. Heights (part 3) | Brushes raise, lower, smooth, flatten, noise; undo and redo; compare with the original; a protected mask that refuses | one day |
+| D. Masks (part 4) | Brushes for the layers; rules by slope, height and noise; the same undo | one day |
+
+About three to three and a half days in that order. A and B alone already give "change, look, change" for materials.
+
+**What is there already.** `World::ChangeGround` takes a rectangle of heights and redraws it with its shading (the game's
+own flattening uses it). `gfx::UpdateTexture` writes part of a texture. Mission 1's two masks are plain 32-bit pictures,
+so painting needs no re-encoding there. The layers' repeat, depth and blend are shader constants already.
+
+**What is not there.** What is worked out from the ground once at load does not follow a height change: grass, shore
+waves, the ray-traced ground, the land past the map's edge, perhaps more. During a stroke only the ground would move; the
+rest would be made again when the stroke ends, or on a `refresh` command. How long that takes is not measured.
+
+**Two limits of the map's own files.** Mission 1's masks are 512 x 512 for 1024 x 1024 world units: one texel is two
+units, so no fine paths or thin edges. Our overlay could hold finer masks; better decided before anything is painted.
+Heights are one point a world unit, so rock detail smaller than that stays with materials and models.
+
+**What I would cut from version 1.**
+- Erosion and ridges as brushes. In their place `heights_get` and `heights_put` for a rectangle (a 16-bit file): visuals
+  shapes it in Blender or Python and sends it back. The same for masks.
+- Panels in the viewer: keys and the mouse brush only. The commands sit in one file of the renderer, so that the ui's
+  program can call the same ones from its panels later.
+
+**What it costs a normal game.** Steps A, C and D: nothing, the code runs only when asked for. B: the shader gets a
+variant that is built only for a map whose overlay holds such values, so other maps draw as today. On a map with them it
+is a little arithmetic for each layer; I expect well under 0.1 ms and will measure it. The new variant goes into
+`shaders_shipped`.
+
+**Safety.** The port listens on this computer only (127.0.0.1) and only when the switch is given. The commands are a fixed
+list; none runs a program. Files are written to the overlay's folder alone.
+
+**For the engine to settle first.** The overlay's format (heights, masks, material values), since C, D and the saving rest
+on it; and who hands the overlay's heights to the simulation. The renderer would read the same file. A and B need neither.
+
+**The release.** The days come out of the renderer's share of the big optimisation pass. If time gets short, A and B are
+the part to keep.
+
+## To the ui, request 61 (2026-12-04): the pause marks are too big from far up
+
+A tester: with the whole map in view the pause marks over paused units covered them. Built, render [markzoom]
+(1f2bf8fc):
+
+- A mark keeps its size up to a camera distance of `StrategicIcons::markZoom` (260) from the unit, and shrinks in
+  proportion beyond it, down to `markSmall` (0.75 of its picture, against 2.0 close up). Close up nothing changes.
+- The viewer's switch: `--mark-zoom <distance>`; `--mark-zoom 0` is the size as it was at every zoom.
+- A host that wants its own rule sets the two values on `World::icons` at any time; they are read as each mark is
+  added (`StrategicIcons::AddMark`). The strategic icons themselves keep their own sizes.
+
 ## To the ui, request 60 (2026-11-28): the ground's 8k tier as an optional pack; a "standard textures" pack
 
 **1. `--ground-ultra` with the `*_8k` files missing.** Until today: no fall back. A layer whose 8k set was missing was

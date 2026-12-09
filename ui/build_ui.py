@@ -187,13 +187,16 @@ def main():
         for f in sorted(glob.glob(os.path.join(ROOT, "render", "*.cpp"))):
             if os.path.basename(f) != "main.cpp" and (windows or os.path.basename(f) != "window_win32.cpp"):
                 add(f, ["-std=c++20", "-w", "-I", os.path.join(ROOT, "src")] + lua_inc + zlib_inc, True)
+    else:  # (its small JSON reader, for the book of sounds)
+        add(os.path.join(ROOT, "render", "json.cpp"), ["-std=c++20", "-w"], True)
     # (src/ai: our own AI's native core, the engine's, from its batch 25; none of it before that, so nothing to compile)
     for d in ("core", "script", "sim", "ai"):
         for f in sorted(glob.glob(os.path.join(ROOT, "src", d, "*.cpp"))):
             if os.path.basename(f) != "build_stamp.cpp":  # (added below, with the commit as its stamp)
                 add(f, cxxflags, True)
-    # the program's own new and delete on mimalloc too (src/app/new_delete.cpp, as tools/build_zig.py does for moho64;
-    # measured 2026-11-25, docs/benchmarks.md H1: the beat's picture update ~1 ms lower, frame p95 ~5 ms lower)
+    # The engine's operator new and delete (mimalloc, and the game's own block of memory: a saved game needs every object
+    # of the simulation in it, docs/save-load.md). (Ours had it first, 2026-11-25, docs/benchmarks.md H1: the beat's
+    # picture update ~1 ms lower, frame p95 ~5 ms lower.)
     add(os.path.join(ROOT, "src", "app", "new_delete.cpp"), cxxflags + mi_inc + ["-DMOHO64_MIMALLOC=1"], True)
     if a.tracy:  # Tracy's client, unchanged (third_party/tracy), once
         add(os.path.join(ROOT, "third_party", "tracy", "TracyClient.cpp"), ["-std=c++20", "-w"], True)
@@ -201,6 +204,8 @@ def main():
         if os.sep + "tests" + os.sep in f:  # (test programs of their own: ui/net/tests/udp_test.cpp)
             continue
         if os.sep + "installer" + os.sep in f:  # (the setup program: its own build, ui/installer/build_setup.py)
+            continue
+        if f.startswith((os.path.join(UI, "takumi") + os.sep, os.path.join(UI, "third_party", "imgui") + os.sep)):  # (the map tool's panels: render/build.py --map-tool)
             continue
         add(f, cxxflags, True)
     # The build's commit (written into each game's .seed file, so that a game's record says which build played it:
@@ -270,7 +275,15 @@ def main():
     if sdl and not windows and os.name == "nt" and not a.sdl_lib:
         print("build_ui: compiled for " + str(target) + "; not linked (SDL3 is linked on that system itself)")
         return
-    link = zig("c++", *tflag, *common, "-o", exe, *[j[1] for j in jobs])
+    # (ours, 2026-12-08: the objects by their path from the repository, linked from there. Whole paths passed Windows'
+    # 32,767-character command line once the map tool's files came, in a checkout as deep as a worktree's: WinError 206.)
+    def from_root(p):
+        try:
+            return os.path.relpath(p, ROOT)
+        except ValueError:  # (another drive: the whole path)
+            return os.path.abspath(p)
+    exe = os.path.abspath(exe)
+    link = zig("c++", *tflag, *common, "-o", exe, *[from_root(j[1]) for j in jobs])
     if a.tracy:
         link += ["-ldbghelp", "-ladvapi32", "-lsecur32", "-lws2_32"] if windows else ["-ldl", "-lpthread"]
     link += (["-lshell32", "-lgdi32", "-luser32", "-lwinmm", "-lole32", "-ld3d12", "-ldxgi", "-ld3dcompiler_47", "-lws2_32"]
@@ -295,9 +308,13 @@ def main():
         link.append("-Wl,--subsystem,windows")
     elif a.gui:
         print("build_ui: --gui is for Windows only: ignored for target " + str(target))
-    r = subprocess.run(link, capture_output=True, text=True)
+    r = subprocess.run(link, capture_output=True, text=True, cwd=ROOT)
     if r.returncode != 0:
         sys.exit("build_ui: link failed\n" + r.stderr)
+    if windows:  # (a saved game loads after the PC was started again: tools/fixed_base.py)
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        from fixed_base import fix_base
+        fix_base(exe)
     if windows and sdl and a.sdl_lib:  # (the test build's SDL3.dll beside it)
         dll = os.path.join(a.sdl_lib, "..", "bin", "SDL3.dll")
         if os.path.exists(dll):

@@ -27,7 +27,7 @@ do). Seven subcommands (publish and fetch at the end):
 
     py ui/tools/package.py packset --units <visuals/work> [--units-faf <visuals/work_mods/faf_base>] [--maps <visuals/maps>]
                                    --out <folder> [--workers 8] [--made <text>]
-        Today's whole set under fixed names: maps-setons_r, shared + shared-hd, ground-ultra (the ground's 8k tier,
+        Today's whole set under fixed names: maps-setons_r, shared (_effects, _terrain, _ui) + shared-hd, ground-ultra (the ground's 8k tier,
         optional, group "ultra"), units-<faction> + units-<faction>-hd for each faction that holds a unit, units-faf +
         units-faf-hd; a table of files, bytes, pack bytes, times; packset.json.
 
@@ -84,6 +84,8 @@ ROOT = os.path.dirname(UI)
 PRODUCT_EXE = "FA Remastered.exe"
 CHUNK = 4 * 1024 * 1024  # (the size of each read and write while copying, packing and hashing)
 PRIVATE = "mitsurugi"    # (Chris's own faction: never in any package)
+# (bought Fab / Quixel grounds and the map made with them: never in any package; docs/engine-distribution.md 3.6, retired 2026-12-08)
+BOUGHT = re.compile(r"setonsr_fab_|setons_?q(?![a-z])", re.I)
 
 # The LICENSE file of M28AI v326 as maudlin27 ships it (the copy in the lab's offline/vault/mods/M28AI, checked
 # 2026-11-28): the sha256 of its text with its line ends as LF, so that git's CRLF checkout of the same text passes.
@@ -541,6 +543,23 @@ def faction_doubt(folder, faction):
     return None
 
 
+def refuse_bought(entries):
+    """Stops when a chosen file is one of the bought ones, or one of our texts (a map's or an overlay's materials.json, the
+    ground's remap.json, a rock.json) names one: shipped without it, that ground would be missing."""
+    for src, arc in entries:
+        if BOUGHT.search(arc):
+            fail(f"{arc}: made from a bought Fab file: never in any package")
+        if arc.lower().endswith((".json", ".lua", ".bp")):
+            if isinstance(src, bytes):
+                text = src.decode("utf-8", "replace")
+            else:
+                with open(src, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            m = re.search(r"[\w/.]*(?:" + BOUGHT.pattern + r")\w*", text, re.I)
+            if m:
+                fail(f"{arc} names {m.group(0)}, made from a bought Fab file, which is in no package: give it another material")
+
+
 def select_files(a):
     """What one pack holds, by the kind's rules (nothing refused today slips in: --except, --files, --except-files and
     --faction only narrow what those rules let through). Returns (kind, arc_root, entries [(source path or bytes,
@@ -697,6 +716,7 @@ def select_files(a):
         say(f"--files {files_in_ or '(all)'} --except-files {files_out or '(none)'}: {len(entries)} of {before} files")
         extra["files"] = files_in_
         extra["except_files"] = files_out
+    refuse_bought(entries)
     if not entries:
         fail("no files to pack")
     return kind, arc_root, entries, extra
@@ -1278,6 +1298,11 @@ def make_pack2(a, kind, arc_root, entries, extra):
         info["textures"] = "standard"
         info["hd_pack"] = hd_name
         info["full_bytes"] = total
+    # (what the installer shows: a title for the player, and a label for the kind when the kind's word would mislead)
+    if getattr(a, "title", None):
+        info["title"] = a.title
+    if getattr(a, "label", None):
+        info["label"] = a.label
     info.update(extra)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     base = PackOut(out, info, made_dt)
@@ -1287,6 +1312,8 @@ def make_pack2(a, kind, arc_root, entries, extra):
                  "commit_date": date, "file_count": len(split_of),
                  "bytes": 0, "compression": "deflate", "deflate_level": level,
                  "filters": list(FILTERS), "group": "hd", "requires": [name], "base": name, "textures": "full"}
+        if getattr(a, "title", None):
+            hinfo["title"] = "Full textures: " + a.title
         # (the blobs' own bytes: header + level 0 of every file on the list)
         hd_blob_bytes = 0
         for src, arc in entries:
@@ -1646,7 +1673,10 @@ def cmd_publish(a):
         # (installed_bytes: what the install writes; for an hd pack the originals it rebuilds, each written whole
         # beside its reduced file before the renames: the space it needs)
         entries.append({
-            "name": name, "kind": p["info"]["kind"], "title": titles.get(name, name), "bytes": p["size"], "sha256": whole,
+            # (the title: --title, else the pack's own pack.json title, else its name; the label: pack.json's, the
+            # installer's word for the pack's kind when the kind's own word would mislead, e.g. "Shared")
+            "name": name, "kind": p["info"]["kind"], "title": titles.get(name, p["info"].get("title") or name),
+            **({"label": p["info"]["label"]} if p["info"].get("label") else {}), "bytes": p["size"], "sha256": whole,
             "installed_bytes": sum(int(f["full_bytes"] if "top_of" in f else f["bytes"]) for f in files), "file_count": len(files),
             "pack_made": p["info"].get("made", ""), "pack_commit": p["info"].get("commit", ""),
             "requires": requires.get(name, []), "optional": name in optional, "group": p["group"], "base": p["base"],
@@ -2503,9 +2533,19 @@ def cmd_fetch(a):
 def pack_args(**kw):
     d = {"kind": "units", "from": None, "out": None, "name": None, "only": None, "except_": None, "files": None,
          "except_files": None, "faction": None, "mods_json": None, "format": 2, "workers": 1, "level": DEFLATE_LEVEL,
-         "split_top": None, "hd_name": None, "group": None, "requires_pack": None, "made": None, "deflate": False}
+         "split_top": None, "hd_name": None, "group": None, "requires_pack": None, "made": None, "deflate": False,
+         "title": None, "label": None}
     d.update(kw)
     return argparse.Namespace(**d)
+
+
+# The set's titles (pack.json "title", carried into packs.json by publish) and the one label ("label": the installer's
+# word for a pack's kind where "Units" would mislead). Chris's first real install, 2026-12-04: the rows showed the
+# packs' file names.
+SET_TITLES = {"maps-setons_r": "Seton's Clutch, remastered", "shared": "Ground and effects", "units-uef": "UEF units",
+              "units-cybran": "Cybran units", "units-aeon": "Aeon units", "units-seraphim": "Seraphim units", "units-faf": "FAF's own units",
+              "units-other": "Other units", "ground-ultra": "Ultra ground (8k)"}
+SET_LABELS = {"shared": "Shared"}
 
 
 def cmd_packset(a):
@@ -2528,7 +2568,11 @@ def cmd_packset(a):
     plan = []
     if a.maps:
         plan.append(("maps-setons_r", pack_args(kind="maps", **{"from": os.path.abspath(a.maps)}, only="SETONS_R", **common), None))
-    plan.append(("shared", pack_args(kind="units", **{"from": units}, only="_effects,_terrain", except_files="*8k*.dds", **common),
+    # (the shared art: the effects, the ground and, once the visuals track has made it, the interface's own pictures,
+    # _ui: the factions' loading screens, 2026-12-04, which the program mounts from units/_ui/export/moho64 at
+    # /remaster_ui: ui/app/main.cpp. One level each, so whole in the base pack, nothing of them in shared-hd.)
+    shared_folders = ["_effects", "_terrain"] + (["_ui"] if os.path.isdir(os.path.join(units, "_ui")) else [])
+    plan.append(("shared", pack_args(kind="units", **{"from": units}, only=",".join(shared_folders), except_files="*8k*.dds", **common),
                  "shared-hd"))
     plan.append(("ground-ultra", pack_args(kind="units", **{"from": units}, only="_terrain", files="*8k*.dds", group="ultra",
                                            requires_pack="shared", **common), None))
@@ -2543,6 +2587,9 @@ def cmd_packset(a):
     for name, args, hd in plan:
         args.out = os.path.join(out, name + ".fapack")
         args.name = name
+        # (the player's words for each pack; an hd pack: "Full textures: " + its base's title)
+        args.title = SET_TITLES.get(name)
+        args.label = SET_LABELS.get(name)
         if hd:
             args.split_top = os.path.join(out, hd + ".fapack")
             args.hd_name = hd
@@ -2592,6 +2639,8 @@ def main():
     p.add_argument("--from", required=True, help="maps: visuals/maps; units: visuals/work; units-faf: visuals/work_mods/faf_base; units-mods: visuals/work_mods")
     p.add_argument("--out", required=True, help="the pack file (<name>.fapack)")
     p.add_argument("--name", help="the pack's name (default: the file's name)")
+    p.add_argument("--title", help="the pack's title for the installer (pack.json \"title\"; its hd pack: \"Full textures: \" + it)")
+    p.add_argument("--label", help="the installer's word for the pack's kind, when the kind's own word would mislead (pack.json \"label\")")
     p.add_argument("--only", help="only these map folders / unit ids / mod folders, comma-separated")
     p.add_argument("--except", dest="except_", help="not these map folders / unit folders, comma-separated (after the rules)")
     p.add_argument("--files", help="only files matching these patterns (fnmatch, case ignored, comma-separated): against the "
